@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.11.1
+
+- **Faster semantic search with WASM SIMD vector prefiltering.** A zero-dependency WebAssembly SIMD (`i32x4.dot_i16x8_s`) prefilter with exact error bounds accelerates vector worker scans by 4.4x at median (7.5x p95 on 100k x 3072 vectors) while keeping bit-exact Float64 parity, and pairs broad-query person-boost embeddings in a single round-trip.
+- **Much faster `catch_up`, `find_contact`, `list_contacts`, `search` and recent reads.** Batched SQLite scans, versioned read caches, ASCII fast-paths for folding and style detection, selective `votes`/`receipts` mark queries, and zero-I/O status summaries cut real-account `catch_up` latency by ~30x, `list_contacts` by 13x, `find_contact` by 2.7x, `search` by 38-54%, and `recent` first-page reads by 60-77%, while reducing RSS by ~20%.
+- **Faster CLI startup and DB ingest.** Decoupling lightweight formatting, credential and prompt helpers from Baileys and the MCP SDK speeds up `--help` by 4-6x and `--version` by 8x; batched ingest statements and direct single-chat lookups speed up 100k-message imports by >40%.
+- **Hardened LID folding, cache consistency and concurrent indexing.** `Merger.shareBarrier`, `Messages.raiseBarrier` and `clearChat`/`deleteChat` update and purge entire folding chat families cleanly; `Merger.mergeTwin` preserves `ocr_text` and `doc_text` with 4-field `contentHash` embedding migration; `VisualIndex.loadCache` validates cross-connection state via `PRAGMA data_version` inside a single read snapshot; `EmbedFeed` and `Vectors.queued` guard dequeues against concurrent edits and enrichments; and `htmlText`/`decodeText` handle indented HTML and multibyte UTF-8 BOM boundaries cleanly during document indexing.
+
 ## 1.11.0
 
 - **`new_since`, an opt-in change feed over every message (schema 11).** With `WAZAP_CHANGE_FEED=on` (off by default), a session that answers in JSON lists `new_since`: across every chat, each message that arrived or changed after a cursor, in its current state, with a stable `key`, `deleted: true` for a tombstone, and `through`, `more` and `epoch` to go on from. A new edit, transcript, OCR or document text, deletion, quote scrub or expiry lists a message again; reactions, receipts and media files do not. A location message carries its exact place (`location`: latitude and longitude at full precision, `live`, name and address), never on a `#private`, view-once, deleted or expired row. A call writes nothing. See "Syncing with new_since" in `docs/tools.md`.
