@@ -526,8 +526,11 @@ test("photos left during a helper's pause are indexed when it answers again, wit
   await timed.svc.visualIndexIdle();
   timed.add("T2", "1700000000001-2345bcde.jpeg");
   timed.heal();
-  await new Promise((resolve) => setTimeout(resolve, 120));
-  await timed.svc.visualIndexIdle();
+  const deadline = Date.now() + 5_000;
+  while (!timed.svc.db.visual.has(sid(false, PEER, "T2"), MODEL) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await timed.svc.visualIndexIdle();
+  }
   assert.equal(timed.svc.db.visual.has(sid(false, PEER, "T1"), MODEL), true);
   assert.equal(timed.svc.db.visual.has(sid(false, PEER, "T2"), MODEL), true, "kept during the pause, indexed when it ended");
 
@@ -540,4 +543,45 @@ test("photos left during a helper's pause are indexed when it answers again, wit
   await call("search_by_image", { data_base64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64") });
   await asked.svc.visualIndexIdle();
   assert.equal(asked.svc.db.visual.has(sid(false, PEER, "Q1"), MODEL), true);
+});
+
+test("a wakeup that comes a moment before the pause ends is set again, not lost", async (t) => {
+  const { svc } = visualService(t, "wazap-vis-early-");
+  let healthy = false;
+  svc.visualInfoRunner = async () => {
+    if (!healthy) throw new Error("swiftc: no such file");
+    return INFO;
+  };
+  const v = unitVec(16, [1, 0, 0, 0]);
+  svc.visualBatchRunner = async (paths) => paths.map((p) => ({ path: p, ok: true, model: MODEL, dims: 16, dhash: "aabbccddeeff0011", fullVec: v }));
+  svc.visualIndex.retryMs = 60;
+  const keptDir = join(svc.config.dataDir, "accounts", "default", "kept");
+  mkdirSync(keptDir, { recursive: true });
+  const file = join(keptDir, "1700000000003-4567def0.jpeg");
+  writeFileSync(file, Buffer.from("E1"));
+  svc.db.messages.upsert({ chatJid: PEER, keyId: "E1", fromMe: false, ts: Date.now() - 1_000, type: "image", text: "[image]" });
+  svc.db.messages.setMedia(sid(false, PEER, "E1"), "original", file);
+  svc.visualIndex.noteKept(sid(false, PEER, "E1"), file);
+  await svc.visualIndexIdle();
+  healthy = true;
+  // The clock reads a little before the pause's end when the timer fires.
+  const realNow = Date.now;
+  const index = svc.visualIndex;
+  const timer = index.retryTimer;
+  assert.notEqual(timer, null, "deferred work has a wakeup");
+  clearTimeout(timer);
+  index.retryTimer = null;
+  Date.now = () => index.retryAt - 1;
+  try {
+    index.kick();
+  } finally {
+    Date.now = realNow;
+  }
+  assert.notEqual(index.retryTimer, null, "the early wakeup set another one");
+  const deadline = Date.now() + 5_000;
+  while (!svc.db.visual.has(sid(false, PEER, "E1"), MODEL) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await svc.visualIndexIdle();
+  }
+  assert.equal(svc.db.visual.has(sid(false, PEER, "E1"), MODEL), true);
 });

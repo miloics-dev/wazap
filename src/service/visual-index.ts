@@ -435,7 +435,12 @@ export class AccountVisualIndex {
   }
 
   private kick(): void {
-    if (this.worker !== null || this.stopping || this.host.stopped() || Date.now() < this.retryAt) return;
+    if (this.worker !== null || this.stopping || this.host.stopped()) return;
+    if (Date.now() < this.retryAt) {
+      // A timer can fire a moment before the clock reaches the pause's end: deferred work keeps its wakeup.
+      if (this.backlogAfterRetry) this.deferToBacklog();
+      return;
+    }
     if (this.backlogAfterRetry) {
       this.backlogAfterRetry = false;
       this.backlogPending = true;
@@ -444,7 +449,7 @@ export class AccountVisualIndex {
       .catch((err: unknown) => logError("visual", err))
       .finally(() => {
         this.worker = null;
-        if (!this.stopping && !this.host.stopped() && (this.queue.length > 0 || this.backlogPending)) {
+        if (!this.stopping && !this.host.stopped() && (this.queue.length > 0 || this.backlogPending || this.backlogAfterRetry)) {
           this.kick();
         }
       });
