@@ -1157,12 +1157,27 @@ export interface ContactSyncResult {
   named_after: number;
 }
 
+/** Cheap in-memory status fields used on hot paths (no DB or FS I/O). */
+export interface AccountStatusSummary {
+  status: ConnectionStatus;
+  status_since: string;
+  sync: SyncState;
+  account: { id: string; name: string; number: string } | null;
+  account_id: string;
+  account_name: string;
+  enabled: boolean;
+  read_only: boolean;
+  last_message_received_at: string | null;
+}
+
 /**
  * The surface the MCP tools and the CLI use. Declared here so tools.ts compiles
  * against the contract rather than the implementation.
  */
 export interface WhatsAppApi {
   getStatus(): StatusInfo;
+  /** Cheap in-memory status summary (no DB or FS I/O); optional so test stubs need not implement it. */
+  statusSummary?(): AccountStatusSummary;
   /** catch_up (F2-2): the account's entries over a window, unbudgeted; see catchup-scan.ts. */
   catchUpScan?(request: CatchupScanRequest): Promise<CatchupScan>;
   /** Who this account tagged #private or #no-catchup, by jid, for the other accounts of a catch-up. */
@@ -1319,4 +1334,12 @@ export interface WhatsAppApi {
     value?: string,
     source?: MediaSource
   ): Promise<GroupActionResult>;
+}
+
+/** Cheap status summary when available and `getStatus` was not overridden on the instance; otherwise `getStatus()`. */
+export function statusSummaryOf(wa: WhatsAppApi): AccountStatusSummary {
+  if (typeof wa.statusSummary === "function" && !Object.prototype.hasOwnProperty.call(wa, "getStatus")) {
+    return wa.statusSummary();
+  }
+  return wa.getStatus();
 }

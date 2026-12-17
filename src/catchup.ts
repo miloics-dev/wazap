@@ -36,22 +36,17 @@ import type { AccountSource } from "./account-hub.js";
 import {
   CATCHUP_SECTIONS,
   WINDOW_FLOOR_MS,
-  type AddressedEntry,
-  type CallsEntry,
   type CatchupQuote,
   type CatchupScan,
   type CatchupSection,
   type CatchupTagJids,
   type CatchupWindow,
   type CatchupWindowSpec,
-  type DirectEntry,
-  type GroupEntry,
-  type WaitingEntry,
   type WindowBasis,
 } from "./catchup-scan.js";
 import { asWazapError, WazapError } from "./errors.js";
 import { logError } from "./logger.js";
-import { isoWithOffset } from "./messages.js";
+import { durationLabel, isoWithOffset } from "./format.js";
 import { signalsOf, type Signal } from "./signals.js";
 import type { AnswerFormat } from "./client-name.js";
 import type { ToolResult } from "./tool-runtime.js";
@@ -315,25 +310,37 @@ export interface CatchupContext {
 
 // ---------------------------------------------------------------- formatting
 
+const WEEKDAY_FMT = new Intl.DateTimeFormat("en-GB", { weekday: "short" });
+const MONTH_FMT = new Intl.DateTimeFormat("en-GB", { month: "short" });
+const WS_RE = /\s+/g;
+
+function twoDigit(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
 function clock(ms: number, now: number): string {
   const at = new Date(ms);
-  const time = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+  const time = `${twoDigit(at.getHours())}:${twoDigit(at.getMinutes())}`;
   const today = new Date(now);
-  if (at.toDateString() === today.toDateString()) return time;
+  if (at.getFullYear() === today.getFullYear() && at.getMonth() === today.getMonth() && at.getDate() === today.getDate()) {
+    return time;
+  }
   const days = (now - ms) / 86_400_000;
-  const weekday = at.toLocaleDateString("en-GB", { weekday: "short" });
-  if (days < 6 && days > -1) return `${weekday} ${time}`;
-  return `${at.getDate()} ${at.toLocaleDateString("en-GB", { month: "short" })} ${time}`;
+  if (days < 6 && days > -1) return `${WEEKDAY_FMT.format(at)} ${time}`;
+  return `${at.getDate()} ${MONTH_FMT.format(at)} ${time}`;
 }
 
 /** "Wed 12:29 – Thu 12:29": an end on another day than the start says its day too, even today. */
 function span(from: number, to: number, now: number): string {
   const start = clock(from, now);
-  if (new Date(from).toDateString() === new Date(to).toDateString()) return `${start} – ${clock(to, now)}`;
+  const a = new Date(from);
   const end = new Date(to);
-  const time = `${String(end.getHours()).padStart(2, "0")}:${String(end.getMinutes()).padStart(2, "0")}`;
+  if (a.getFullYear() === end.getFullYear() && a.getMonth() === end.getMonth() && a.getDate() === end.getDate()) {
+    return `${start} – ${clock(to, now)}`;
+  }
+  const time = `${twoDigit(end.getHours())}:${twoDigit(end.getMinutes())}`;
   const day = (now - to) / 86_400_000;
-  const label = day < 6 && day > -1 ? end.toLocaleDateString("en-GB", { weekday: "short" }) : `${end.getDate()} ${end.toLocaleDateString("en-GB", { month: "short" })}`;
+  const label = day < 6 && day > -1 ? WEEKDAY_FMT.format(end) : `${end.getDate()} ${MONTH_FMT.format(end)}`;
   return `${start} – ${label} ${time}`;
 }
 
@@ -347,7 +354,7 @@ function age(ms: number, now: number): string {
 
 /** Whitespace, line breaks included, as single spaces: what someone else wrote stays on its line. */
 function flat(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return text.replace(WS_RE, " ").trim();
 }
 
 /** The tags the user filed someone under, after their name: " #client #autopeloc", or "". Stored tags hold no whitespace. */
@@ -355,21 +362,20 @@ function tagsLabel(tags: readonly string[] | undefined): string {
   return tags?.length ? ` ${tags.map((tag) => `#${tag}`).join(" ")}` : "";
 }
 
+function codePointLen(s: string): number {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) >= 0xd800) return [...s].length;
+  return s.length;
+}
+
 function cut(text: string, max: number): string {
   const line = flat(text);
+  if (line.length <= max) return line;
   const chars = [...line];
   return chars.length <= max ? line : `${chars.slice(0, max - 1).join("")}…`;
 }
 
 function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
-}
-
-function durationLabel(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  return minutes % 60 === 0 ? `${minutes / 60}h` : `${Math.floor(minutes / 60)}h ${minutes % 60} min`;
 }
 
 const MEDIA_WORDS: Record<string, [string, string]> = {
@@ -489,34 +495,10 @@ const THEN_MIN = 20;
 function composeQuote(ask: string, then: string | null, level: number): { text: string; then?: string } {
   if (then === null) return { text: cut(ask, level) };
   if (ask === "") return { text: "", then: cut(then, level) };
-  const thenChars = [...then].length;
+  const thenChars = codePointLen(then);
   const askText = cut(ask, level - Math.min(thenChars, Math.floor(level / 3)));
-  const room = level - [...askText].length;
+  const room = level - codePointLen(askText);
   return room < THEN_MIN ? { text: askText } : { text: askText, then: cut(then, room) };
-}
-
-/**
- * The scan with every name, note and title others control — a group's
- * subject, a push name, a poll's question — on one line, so none of them can
- * start a line of the answer.
- */
-function flatScan(scan: CatchupScan): CatchupScan {
-  const note = <T extends { note?: string }>(entry: T): T => (entry.note === undefined ? entry : { ...entry, note: flat(entry.note) });
-  return {
-    ...scan,
-    waiting: scan.waiting.map((entry) => note({ ...entry, name: flat(entry.name), ...(entry.from === undefined ? {} : { from: flat(entry.from) }) })),
-    addressed: scan.addressed.map((entry) => ({
-      ...entry,
-      name: flat(entry.name),
-      from: flat(entry.from),
-      ...(entry.title === undefined ? {} : { title: flat(entry.title) }),
-    })),
-    calls: scan.calls.map((entry) => ({ ...entry, name: flat(entry.name), ...(entry.group === undefined ? {} : { group: flat(entry.group) }) })),
-    direct: scan.direct.map((entry) => note({ ...entry, name: flat(entry.name) })),
-    groups: scan.groups.map((entry) => ({ ...entry, name: flat(entry.name), top: entry.top.map(flat) })),
-    mutedGroups: scan.mutedGroups === null ? null : { ...scan.mutedGroups, names: scan.mutedGroups.names.map(flat) },
-    stories: scan.stories === null ? null : { ...scan.stories, authors: scan.stories.authors.map(flat) },
-  };
 }
 
 /** With ids: the message an entry names, after its chat in the line. */
@@ -529,226 +511,283 @@ function mediaSuffix(ids: readonly string[] | undefined): string {
   return ids === undefined || ids.length === 0 ? "" : ` · media ${ids.join(" ")}`;
 }
 
-function itemsOf(view: AccountView, multi: boolean, now: number, ids = false): Item[] {
-  const scan = flatScan(view.scan!);
+function itemsBySectionOf(view: AccountView, multi: boolean, now: number, ids = false): Record<CatchupSection, Item[]> {
+  const scan = view.scan!;
   const account = view.id;
   const tag = multi ? { acct: account } : {};
   const key = (chat: string): string => `${account}|${chat}`;
-  const items: Item[] = [];
+  const buckets: Record<CatchupSection, Item[]> = {
+    waiting: [],
+    addressed: [],
+    calls: [],
+    direct: [],
+    groups: [],
+    stories: [],
+  };
   // An explicit window still lists every open ask of the 14 days; the ones asked before it say so.
   const explicit = scan.window.basis === "hours" || scan.window.basis === "since";
 
-  scan.waiting.forEach((entry: WaitingEntry) => {
+  for (const entry of scan.waiting) {
     const before = explicit && !entry.newSinceLast;
-    items.push({
+    const name = flat(entry.name);
+    const note = entry.note === undefined ? undefined : flat(entry.note);
+    const from = entry.from === undefined ? undefined : flat(entry.from);
+    const atLabel = clock(entry.ask.ts, now);
+    const callAfterAt = entry.callAfter ? clock(entry.callAfter.ts, now) : undefined;
+    const who = `${name}${tagsLabel(entry.tags)}${note ? ` (${note})` : ""}${entry.group ? " [group]" : ""}${entry.business ? " [business]" : entry.unknown ? " [not saved]" : ""}`;
+    const parts = [
+      `- ${who}`,
+      ...(from ? [`${from} asks`] : []),
+      `since ${atLabel} (${age(entry.ask.ts, now)})`,
+      ...(entry.sinceYou > 1 ? [`${entry.sinceYou} msgs since you`] : []),
+      ...(entry.newSinceLast ? ["new"] : []),
+      ...(before ? ["from before this window"] : []),
+      ...(entry.private ? ["private"] : []),
+      ...(entry.ask.type === "voice" || entry.ask.type === "audio"
+        ? [`voice${entry.ask.voice ? ` ${entry.ask.voice}` : ""}${entry.ask.transcribed ? "" : ", not transcribed"}`]
+        : []),
+      ...(entry.signals.length > 0 ? [entry.signals.join(",")] : []),
+      ...(entry.callAfter
+        ? [
+            `then ${entry.callAfter.outgoing ? "you called" : "they called"} ${callAfterAt}${entry.callAfter.seconds ? ` (${durationLabel(entry.callAfter.seconds)})` : ""}`,
+          ]
+        : []),
+    ];
+    const linePrefix = parts.join(" · ");
+    const askId = ids && !entry.private ? entry.ask.sid : undefined;
+    const lineTail = ` · ${entry.chat}${idSuffix(askId)}`;
+    const baseData: Record<string, unknown> = {
+      ...tag,
+      chat: entry.chat,
+      name,
+      ...(note ? { note } : {}),
+      ...(entry.tags ? { tags: entry.tags } : {}),
+      ...(entry.group ? { group: true, from } : {}),
+      ...(entry.business ? { business: true } : {}),
+      ...(entry.unknown ? { unknown: true } : {}),
+      at: atLabel,
+      ...(entry.sinceYou > 1 ? { n: entry.sinceYou } : {}),
+      ...(entry.newSinceLast ? { new: true } : {}),
+      ...(before ? { before_window: true } : {}),
+      ...(entry.private ? { private: true } : {}),
+      ...(entry.ask.type === "text" ? {} : { type: entry.ask.type }),
+      ...(entry.ask.voice ? { voice: entry.ask.voice } : {}),
+      ...(entry.ask.type === "voice" || entry.ask.type === "audio" ? { transcribed: entry.ask.transcribed } : {}),
+      ...(entry.signals.length > 0 ? { sig: entry.signals.join(",") } : {}),
+      ...(entry.callAfter
+        ? {
+            call_after: {
+              at: callAfterAt,
+              ...(entry.callAfter.outgoing ? { outgoing: true } : {}),
+              ...(entry.callAfter.seconds ? { seconds: entry.callAfter.seconds } : {}),
+            },
+          }
+        : {}),
+      ...(ids && !entry.private ? { id: entry.ask.sid } : {}),
+    };
+    buckets.waiting.push({
       section: "waiting",
       account,
       ...(before ? { beforeWindow: true as const } : {}),
       chatKey: key(entry.chat),
       quoteId: entry.private || (entry.ask.type === "voice" && !entry.ask.transcribed) ? null : entry.ask.id,
       thenId: entry.thenId ?? null,
-      line: (quote) => {
-        const who = `${entry.name}${tagsLabel(entry.tags)}${entry.note ? ` (${entry.note})` : ""}${entry.group ? " [group]" : ""}${entry.business ? " [business]" : entry.unknown ? " [not saved]" : ""}`;
-        const parts = [
-          `- ${who}`,
-          ...(entry.from ? [`${entry.from} asks`] : []),
-          `since ${clock(entry.ask.ts, now)} (${age(entry.ask.ts, now)})`,
-          ...(entry.sinceYou > 1 ? [`${entry.sinceYou} msgs since you`] : []),
-          ...(entry.newSinceLast ? ["new"] : []),
-          ...(before ? ["from before this window"] : []),
-          ...(entry.private ? ["private"] : []),
-          ...(entry.ask.type === "voice" || entry.ask.type === "audio"
-            ? [`voice${entry.ask.voice ? ` ${entry.ask.voice}` : ""}${entry.ask.transcribed ? "" : ", not transcribed"}`]
-            : []),
-          ...(entry.signals.length > 0 ? [entry.signals.join(",")] : []),
-          ...(entry.callAfter
-            ? [
-                `then ${entry.callAfter.outgoing ? "you called" : "they called"} ${clock(entry.callAfter.ts, now)}${entry.callAfter.seconds ? ` (${durationLabel(entry.callAfter.seconds)})` : ""}`,
-              ]
-            : []),
-        ];
-        const askId = ids && !entry.private ? entry.ask.sid : undefined;
-        return `${parts.join(" · ")}${quoteSuffix(quote, false)} · ${entry.chat}${idSuffix(askId)}${idSuffix(ids ? quote?.thenId : undefined, "then id")}`;
-      },
-      data: (quote) => ({
-        ...tag,
-        chat: entry.chat,
-        name: entry.name,
-        ...(entry.note ? { note: entry.note } : {}),
-        ...(entry.tags ? { tags: entry.tags } : {}),
-        ...(entry.group ? { group: true, from: entry.from } : {}),
-        ...(entry.business ? { business: true } : {}),
-        ...(entry.unknown ? { unknown: true } : {}),
-        at: clock(entry.ask.ts, now),
-        ...(entry.sinceYou > 1 ? { n: entry.sinceYou } : {}),
-        ...(entry.newSinceLast ? { new: true } : {}),
-        ...(before ? { before_window: true } : {}),
-        ...(entry.private ? { private: true } : {}),
-        ...(entry.ask.type === "text" ? {} : { type: entry.ask.type }),
-        ...(entry.ask.voice ? { voice: entry.ask.voice } : {}),
-        ...(entry.ask.type === "voice" || entry.ask.type === "audio" ? { transcribed: entry.ask.transcribed } : {}),
-        ...(entry.signals.length > 0 ? { sig: entry.signals.join(",") } : {}),
-        ...(entry.callAfter
-          ? {
-              call_after: {
-                at: clock(entry.callAfter.ts, now),
-                ...(entry.callAfter.outgoing ? { outgoing: true } : {}),
-                ...(entry.callAfter.seconds ? { seconds: entry.callAfter.seconds } : {}),
-              },
-            }
-          : {}),
-        ...(quote && quote.text !== "" ? { q: quote.text } : {}),
-        ...(quote?.then === undefined ? {} : { then: quote.then }),
-        ...(ids && !entry.private ? { id: entry.ask.sid } : {}),
-        ...(ids && quote?.thenId !== undefined ? { then_id: quote.thenId } : {}),
-      }),
+      line: (quote) => `${linePrefix}${quoteSuffix(quote, false)}${lineTail}${idSuffix(ids ? quote?.thenId : undefined, "then id")}`,
+      data: (quote) =>
+        quote === null
+          ? baseData
+          : {
+              ...baseData,
+              ...(quote.text !== "" ? { q: quote.text } : {}),
+              ...(quote.then === undefined ? {} : { then: quote.then }),
+              ...(ids && quote.thenId !== undefined ? { then_id: quote.thenId } : {}),
+            },
     });
-  });
+  }
 
-  scan.addressed.forEach((entry: AddressedEntry) => {
+  for (const entry of scan.addressed) {
+    const name = flat(entry.name);
+    const from = flat(entry.from);
+    const title = entry.title === undefined ? undefined : cut(entry.title, TITLE_CHARS);
+    const atLabel = clock(entry.ts, now);
     const verb =
       entry.kind === "mention" ? "mentioned you" : entry.kind === "reply" ? "replied to you" : entry.kind === "poll" ? "asks for your vote" : "invites you";
-    items.push({
+    const linePrefix = `- ${name} · ${from} ${verb} · ${atLabel}${entry.more > 0 ? ` (+${entry.more} more)` : ""}${
+      title ? `: ${JSON.stringify(title)}` : ""
+    }${entry.private ? " · private" : ""}`;
+    const lineTail = ` · ${entry.chat}${idSuffix(ids && !entry.private ? entry.sid : undefined)}`;
+    const baseData: Record<string, unknown> = {
+      ...tag,
+      chat: entry.chat,
+      name,
+      kind: entry.kind,
+      from,
+      at: atLabel,
+      ...(entry.more > 0 ? { more: entry.more } : {}),
+      ...(title ? { title } : {}),
+      ...(entry.private ? { private: true } : {}),
+      ...(ids && !entry.private ? { id: entry.sid } : {}),
+    };
+    buckets.addressed.push({
       section: "addressed",
       account,
       chatKey: key(entry.chat),
       quoteId: !entry.private && (entry.kind === "mention" || entry.kind === "reply") ? entry.id : null,
       thenId: null,
-      line: (quote) =>
-        `- ${entry.name} · ${entry.from} ${verb} · ${clock(entry.ts, now)}${entry.more > 0 ? ` (+${entry.more} more)` : ""}${
-          entry.title ? `: ${JSON.stringify(cut(entry.title, TITLE_CHARS))}` : ""
-        }${entry.private ? " · private" : ""}${quoteSuffix(quote, true)} · ${entry.chat}${idSuffix(ids && !entry.private ? entry.sid : undefined)}`,
-      data: (quote) => ({
-        ...tag,
-        chat: entry.chat,
-        name: entry.name,
-        kind: entry.kind,
-        from: entry.from,
-        at: clock(entry.ts, now),
-        ...(entry.more > 0 ? { more: entry.more } : {}),
-        ...(entry.title ? { title: cut(entry.title, TITLE_CHARS) } : {}),
-        ...(entry.private ? { private: true } : {}),
-        ...(quote ? { q: quote.text, ...sigOf(quote) } : {}),
-        ...(ids && !entry.private ? { id: entry.sid } : {}),
-      }),
+      line: (quote) => `${linePrefix}${quoteSuffix(quote, true)}${lineTail}`,
+      data: (quote) => (quote === null ? baseData : { ...baseData, q: quote.text, ...sigOf(quote) }),
     });
-  });
+  }
 
-  scan.calls.forEach((entry: CallsEntry) => {
-    items.push({
+  for (const entry of scan.calls) {
+    const name = flat(entry.name);
+    const group = entry.group === undefined ? undefined : flat(entry.group);
+    const lastLabel = clock(entry.lastTs, now);
+    const lineText = `- ${name}${group ? ` (in ${group})` : ""} · ${entry.count} missed ${entry.video ? "video" : "voice"} call${entry.count === 1 ? "" : "s"} · last ${lastLabel}${
+      entry.calledBack ? " · you called back" : ""
+    }${entry.wroteAfter ? " · you wrote after" : ""} · ${entry.chat}`;
+    const dataObj: Record<string, unknown> = {
+      ...tag,
+      chat: entry.chat,
+      name,
+      n: entry.count,
+      ...(entry.video ? { video: true } : {}),
+      last: lastLabel,
+      ...(group ? { group } : {}),
+    };
+    buckets.calls.push({
       section: "calls",
       account,
       chatKey: key(entry.chat),
       quoteId: null,
       thenId: null,
-      line: () =>
-        `- ${entry.name}${entry.group ? ` (in ${entry.group})` : ""} · ${entry.count} missed ${entry.video ? "video" : "voice"} call${entry.count === 1 ? "" : "s"} · last ${clock(entry.lastTs, now)}${
-          entry.calledBack ? " · you called back" : ""
-        }${entry.wroteAfter ? " · you wrote after" : ""} · ${entry.chat}`,
-      data: () => ({
-        ...tag,
-        chat: entry.chat,
-        name: entry.name,
-        n: entry.count,
-        ...(entry.video ? { video: true } : {}),
-        last: clock(entry.lastTs, now),
-        ...(entry.group ? { group: entry.group } : {}),
-      }),
+      line: () => lineText,
+      data: () => dataObj,
     });
-  });
+  }
 
-  scan.direct.forEach((entry: DirectEntry) => {
+  for (const entry of scan.direct) {
+    const name = flat(entry.name);
+    const note = entry.note === undefined ? undefined : flat(entry.note);
+    const atLabel = clock(entry.newestTs, now);
     const media = mediaLabel(entry.media, entry.polls);
-    items.push({
+    const who = `${name}${tagsLabel(entry.tags)}${note ? ` (${note})` : ""}${entry.business ? " [business]" : entry.unknown ? " [not saved]" : ""}${entry.muted ? " [muted]" : ""}`;
+    const linePrefix = `- ${who} · ${entry.count} new · ${atLabel}${media ? ` · ${media}` : ""}${entry.private ? " · private" : ""}`;
+    const mediaSuf = mediaSuffix(ids ? entry.mediaIds : undefined);
+    const hasMedia = Object.keys(entry.media).length > 0;
+    const baseData: Record<string, unknown> = {
+      ...tag,
+      chat: entry.chat,
+      name,
+      ...(note ? { note } : {}),
+      ...(entry.tags ? { tags: entry.tags } : {}),
+      n: entry.count,
+      at: atLabel,
+      ...(hasMedia ? { media: entry.media } : {}),
+      ...(entry.polls > 0 ? { polls: entry.polls } : {}),
+      ...(entry.business ? { business: true } : {}),
+      ...(entry.unknown ? { unknown: true } : {}),
+      ...(entry.muted ? { muted: true } : {}),
+      ...(entry.private ? { private: true } : {}),
+      ...(ids && entry.mediaIds !== undefined && entry.mediaIds.length > 0 ? { media_ids: entry.mediaIds } : {}),
+    };
+    buckets.direct.push({
       section: "direct",
       account,
       chatKey: key(entry.chat),
       quoteId: entry.quoteId,
       thenId: null,
       line: (quote) => {
-        const who = `${entry.name}${tagsLabel(entry.tags)}${entry.note ? ` (${entry.note})` : ""}${entry.business ? " [business]" : entry.unknown ? " [not saved]" : ""}${entry.muted ? " [muted]" : ""}`;
         const more = quote !== null && entry.count > 1 ? ` (+${entry.count - 1} more)` : "";
-        return `- ${who} · ${entry.count} new · ${clock(entry.newestTs, now)}${media ? ` · ${media}` : ""}${entry.private ? " · private" : ""}${quoteSuffix(quote, true)}${more} · ${entry.chat}${idSuffix(ids ? quote?.id : undefined)}${mediaSuffix(ids ? entry.mediaIds : undefined)}`;
+        return `${linePrefix}${quoteSuffix(quote, true)}${more} · ${entry.chat}${idSuffix(ids ? quote?.id : undefined)}${mediaSuf}`;
       },
-      data: (quote) => ({
-        ...tag,
-        chat: entry.chat,
-        name: entry.name,
-        ...(entry.note ? { note: entry.note } : {}),
-        ...(entry.tags ? { tags: entry.tags } : {}),
-        n: entry.count,
-        at: clock(entry.newestTs, now),
-        ...(Object.keys(entry.media).length > 0 ? { media: entry.media } : {}),
-        ...(entry.polls > 0 ? { polls: entry.polls } : {}),
-        ...(entry.business ? { business: true } : {}),
-        ...(entry.unknown ? { unknown: true } : {}),
-        ...(entry.muted ? { muted: true } : {}),
-        ...(entry.private ? { private: true } : {}),
-        ...(quote
-          ? { q: quote.text, ...sigOf(quote), ...(entry.count > 1 ? { more_in_chat: entry.count - 1 } : {}) }
-          : {}),
-        ...(ids && quote?.id !== undefined ? { id: quote.id } : {}),
-        ...(ids && entry.mediaIds !== undefined && entry.mediaIds.length > 0 ? { media_ids: entry.mediaIds } : {}),
-      }),
+      data: (quote) =>
+        quote === null
+          ? baseData
+          : {
+              ...baseData,
+              q: quote.text,
+              ...sigOf(quote),
+              ...(entry.count > 1 ? { more_in_chat: entry.count - 1 } : {}),
+              ...(ids && quote.id !== undefined ? { id: quote.id } : {}),
+            },
     });
-  });
+  }
 
-  scan.groups.forEach((entry: GroupEntry) => {
+  for (const entry of scan.groups) {
+    const name = flat(entry.name);
+    const top = entry.top.map(flat);
+    const atLabel = clock(entry.newestTs, now);
     const media = mediaLabel(entry.media, entry.polls);
-    items.push({
+    const linePrefix = `- ${name} · ${entry.count} new from ${entry.senders}${top.length > 0 ? ` (${top.join(", ")})` : ""}${media ? ` · ${media}` : ""}${
+      entry.addressed ? " · addresses you" : ""
+    }`;
+    const mediaSuf = mediaSuffix(ids ? entry.mediaIds : undefined);
+    const hasMedia = Object.keys(entry.media).length > 0;
+    const baseData: Record<string, unknown> = {
+      ...tag,
+      chat: entry.chat,
+      name,
+      n: entry.count,
+      senders: entry.senders,
+      top,
+      at: atLabel,
+      ...(hasMedia ? { media: entry.media } : {}),
+      ...(entry.polls > 0 ? { polls: entry.polls } : {}),
+      ...(entry.addressed ? { addressed: true } : {}),
+      ...(ids && entry.mediaIds !== undefined && entry.mediaIds.length > 0 ? { media_ids: entry.mediaIds } : {}),
+    };
+    buckets.groups.push({
       section: "groups",
       account,
       chatKey: key(entry.chat),
       quoteId: entry.hotId,
       thenId: null,
-      line: (quote) =>
-        `- ${entry.name} · ${entry.count} new from ${entry.senders}${entry.top.length > 0 ? ` (${entry.top.join(", ")})` : ""}${media ? ` · ${media}` : ""}${
-          entry.addressed ? " · addresses you" : ""
-        }${quoteSuffix(quote, true)} · ${entry.chat}${idSuffix(ids ? quote?.id : undefined)}${mediaSuffix(ids ? entry.mediaIds : undefined)}`,
-      data: (quote) => ({
-        ...tag,
-        chat: entry.chat,
-        name: entry.name,
-        n: entry.count,
-        senders: entry.senders,
-        top: entry.top,
-        at: clock(entry.newestTs, now),
-        ...(Object.keys(entry.media).length > 0 ? { media: entry.media } : {}),
-        ...(entry.polls > 0 ? { polls: entry.polls } : {}),
-        ...(entry.addressed ? { addressed: true } : {}),
-        ...(quote ? { hot: quote.text, ...sigOf(quote) } : {}),
-        ...(ids && quote?.id !== undefined ? { id: quote.id } : {}),
-        ...(ids && entry.mediaIds !== undefined && entry.mediaIds.length > 0 ? { media_ids: entry.mediaIds } : {}),
-      }),
+      line: (quote) => `${linePrefix}${quoteSuffix(quote, true)} · ${entry.chat}${idSuffix(ids ? quote?.id : undefined)}${mediaSuf}`,
+      data: (quote) =>
+        quote === null
+          ? baseData
+          : {
+              ...baseData,
+              hot: quote.text,
+              ...sigOf(quote),
+              ...(ids && quote.id !== undefined ? { id: quote.id } : {}),
+            },
     });
-  });
+  }
 
   const muted = scan.mutedGroups;
   if (muted !== null) {
-    items.push({
+    const names = muted.names.map(flat);
+    const lineText = `- Muted or archived: ${plural(muted.groups, "group")}, ${muted.count} new (${names.join(", ")}${muted.groups > names.length ? ", …" : ""})`;
+    const dataObj: Record<string, unknown> = { ...tag, muted_or_archived: true, groups: muted.groups, n: muted.count, names };
+    buckets.groups.push({
       section: "groups",
       account,
       chatKey: key("#muted"),
       quoteId: null,
       thenId: null,
-      line: () => `- Muted or archived: ${plural(muted.groups, "group")}, ${muted.count} new (${muted.names.join(", ")}${muted.groups > muted.names.length ? ", …" : ""})`,
-      data: () => ({ ...tag, muted_or_archived: true, groups: muted.groups, n: muted.count, names: muted.names }),
+      line: () => lineText,
+      data: () => dataObj,
     });
   }
 
   const stories = scan.stories;
   if (stories !== null) {
-    items.push({
+    const authors = stories.authors.map(flat);
+    const lineText = `- ${plural(stories.count, "story", "stories")} from ${authors.join(", ")}${stories.more > 0 ? ` +${stories.more}` : ""}`;
+    const dataObj: Record<string, unknown> = { ...tag, n: stories.count, authors, ...(stories.more > 0 ? { more: stories.more } : {}) };
+    buckets.stories.push({
       section: "stories",
       account,
       chatKey: key("#stories"),
       quoteId: null,
       thenId: null,
-      line: () => `- ${plural(stories.count, "story", "stories")} from ${stories.authors.join(", ")}${stories.more > 0 ? ` +${stories.more}` : ""}`,
-      data: () => ({ ...tag, n: stories.count, authors: stories.authors, ...(stories.more > 0 ? { more: stories.more } : {}) }),
+      line: () => lineText,
+      data: () => dataObj,
     });
   }
-  return items;
+  return buckets;
 }
 
 // ---------------------------------------------------------------- snapshots
@@ -873,16 +912,23 @@ export async function taggedAcross(targets: ReadonlyArray<{ wa: WhatsAppApi }>):
   let complete = true;
   const privateJids = new Set<string>();
   const noCatchup = new Set<string>();
-  for (const target of targets) {
-    try {
-      const tagged = await target.wa.catchUpTags?.();
-      if (tagged === undefined) complete = false;
-      for (const jid of tagged?.private ?? []) privateJids.add(jid);
-      for (const jid of tagged?.noCatchup ?? []) noCatchup.add(jid);
-    } catch {
+  const results = await Promise.all(
+    targets.map(async (target) => {
+      try {
+        return await target.wa.catchUpTags?.();
+      } catch {
+        // Its scan reports what is wrong with it.
+        return undefined;
+      }
+    })
+  );
+  for (const tagged of results) {
+    if (tagged === undefined) {
       complete = false;
-      // Its scan reports what is wrong with it.
+      continue;
     }
+    for (const jid of tagged.private) privateJids.add(jid);
+    for (const jid of tagged.noCatchup) noCatchup.add(jid);
   }
   return { private: [...privateJids], noCatchup: [...noCatchup], complete };
 }
@@ -1008,8 +1054,13 @@ export async function runCatchUp(args: CatchupArgs, ctx: CatchupContext): Promis
   if (answered.length === 0) throw views[0]!.error ?? missingSupport(targets[0]!.id);
 
   // Every entry in section order; within a section, account by account.
-  const byAccount = answered.map((view) => itemsOf(view, multi, now, ids));
-  const items: Item[] = CATCHUP_SECTIONS.flatMap((section) => byAccount.flatMap((each) => each.filter((item) => item.section === section)));
+  const byAccount = answered.map((view) => itemsBySectionOf(view, multi, now, ids));
+  const items: Item[] = [];
+  for (const section of CATCHUP_SECTIONS) {
+    for (const buckets of byAccount) {
+      for (const item of buckets[section]) items.push(item);
+    }
+  }
   const snapshot: Snapshot = { client: ctx.client, include, ids, now, multi, views, answered, items, cursors: new Set(), marks: null, usedAt: asked };
   return givePage(snapshot, 0, budget * CHARS_PER_TOKEN, ctx, asked);
 }
@@ -1049,7 +1100,7 @@ async function givePage(snapshot: Snapshot, start: number, budgetChars: number, 
       }).length
     : linesChars(header);
   const footerChars = json ? JSON.stringify(footerData(answered, multi)).length : footer.length === 0 ? 0 : linesChars(footer) + 1;
-  const skeletonChars = new Map(all.map((item) => [item, cost(item, null)]));
+  const skeletonChars = new Map(rest.map((item) => [item, cost(item, null)]));
   const longestName = Math.max(...answered.map((view) => view.name.length));
   // The structured answer has no headings: its sections are keys, already in headerChars.
   const headingChars = (item: Item): number => (json ? 0 : `## ${SECTION_TITLES[item.section]}${multi ? ` · ${"x".repeat(longestName)}` : ""} (99)`.length + 1);
@@ -1104,25 +1155,18 @@ async function givePage(snapshot: Snapshot, start: number, budgetChars: number, 
     }
   }
   const texts = await readQuotes(candidates, answered);
-  type Placed = { item: Item; full: string; then: string | null; signals: Signal[]; level: number; id?: string; thenId?: string };
-  const placed: Placed[] = [];
-  for (const item of candidates) {
-    const full = item.quoteId === null ? "" : (texts.get(`${item.account}|${item.quoteId}`)?.text ?? "");
-    const then = item.thenId === null ? "" : (texts.get(`${item.account}|${item.thenId}`)?.text ?? "");
-    if (full === "" && then === "") continue;
-    const id = item.quoteId === null || full === "" ? undefined : texts.get(`${item.account}|${item.quoteId}`)?.sid;
-    const thenId = item.thenId === null || then === "" ? undefined : texts.get(`${item.account}|${item.thenId}`)?.sid;
-    placed.push({
-      item,
-      full,
-      then: then === "" ? null : then,
-      signals: item.section === "waiting" ? [] : [...signalsOf(full)],
-      level: QUOTE_CAPS[item.section]!,
-      ...(id === undefined ? {} : { id }),
-      ...(thenId === undefined ? {} : { thenId }),
-    });
-  }
-  const quoteAt = (entry: Placed, level: number): Quoted => {
+  type Placed = {
+    item: Item;
+    full: string;
+    then: string | null;
+    signals: Signal[];
+    level: number;
+    id?: string;
+    thenId?: string;
+    quoted: Quoted;
+    extraCost: number;
+  };
+  const quoteAt = (entry: Omit<Placed, "quoted" | "extraCost">, level: number): Quoted => {
     if (level === 0) return null;
     const composed = composeQuote(entry.full, entry.then, level);
     // An id rides with the words it names: the quote's message, and what followed only while it is quoted too.
@@ -1133,28 +1177,59 @@ async function givePage(snapshot: Snapshot, start: number, budgetChars: number, 
       ...(entry.thenId === undefined || composed.then === undefined ? {} : { thenId: entry.thenId }),
     };
   };
-  const extra = (entry: Placed, level: number): number => cost(entry.item, quoteAt(entry, level)) - skeletonChars.get(entry.item)!;
-  let spent = placed.reduce((n, entry) => n + extra(entry, entry.level), 0);
+  const placed: Placed[] = [];
+  let spent = 0;
+  for (const item of candidates) {
+    const full = item.quoteId === null ? "" : (texts.get(`${item.account}|${item.quoteId}`)?.text ?? "");
+    const then = item.thenId === null ? "" : (texts.get(`${item.account}|${item.thenId}`)?.text ?? "");
+    if (full === "" && then === "") continue;
+    const id = item.quoteId === null || full === "" ? undefined : texts.get(`${item.account}|${item.quoteId}`)?.sid;
+    const thenId = item.thenId === null || then === "" ? undefined : texts.get(`${item.account}|${item.thenId}`)?.sid;
+    const level = QUOTE_CAPS[item.section]!;
+    const base = {
+      item,
+      full,
+      then: then === "" ? null : then,
+      signals: item.section === "waiting" ? [] : [...signalsOf(full)],
+      level,
+      ...(id === undefined ? {} : { id }),
+      ...(thenId === undefined ? {} : { thenId }),
+    };
+    const quoted = quoteAt(base, level);
+    const extraCost = cost(item, quoted) - skeletonChars.get(item)!;
+    spent += extraCost;
+    placed.push({ ...base, quoted, extraCost });
+  }
   // 3. Too long: the lowest-priority quotes shrink to 80 characters, then go.
   for (let i = placed.length - 1; i >= 0 && spent > spare; i--) {
     const entry = placed[i]!;
     if (entry.level <= SHORT_QUOTE) continue;
-    spent -= extra(entry, entry.level) - extra(entry, SHORT_QUOTE);
+    const shrunk = quoteAt(entry, SHORT_QUOTE);
+    const nextExtra = cost(entry.item, shrunk) - skeletonChars.get(entry.item)!;
+    spent -= entry.extraCost - nextExtra;
     entry.level = SHORT_QUOTE;
+    entry.quoted = shrunk;
+    entry.extraCost = nextExtra;
   }
   for (let i = placed.length - 1; i >= 0 && spent > spare; i--) {
     const entry = placed[i]!;
-    spent -= extra(entry, entry.level);
+    spent -= entry.extraCost;
     entry.level = 0;
+    entry.quoted = null;
+    entry.extraCost = 0;
   }
-  const quotes = new Map(placed.filter((entry) => entry.level > 0).map((entry) => [entry.item, quoteAt(entry, entry.level)]));
+  const quotes = new Map<Item, Quoted>();
+  for (const entry of placed) {
+    if (entry.level > 0) quotes.set(entry.item, entry.quoted);
+  }
 
   // The marks, once every entry was given: settled by the last page, and the same when it is asked for again.
   const marks = new Map<string, Mark>();
   if (!final) for (const view of answered) marks.set(view.id, { moved: false, why: "more_pages" });
   else if (snapshot.marks !== null) for (const [id, mark] of snapshot.marks) marks.set(id, mark);
   else {
-    for (const view of answered) marks.set(view.id, await settleMark(view, ctx.client, complete));
+    const settled = await Promise.all(answered.map((view) => settleMark(view, ctx.client, complete)));
+    for (let i = 0; i < answered.length; i++) marks.set(answered[i]!.id, settled[i]!);
     snapshot.marks = marks;
   }
 
@@ -1236,13 +1311,24 @@ function accountEntries(views: readonly AccountView[], multi: boolean, markOf: (
 
 async function readQuotes(candidates: readonly Item[], views: readonly AccountView[]): Promise<Map<string, CatchupQuote>> {
   const out = new Map<string, CatchupQuote>();
-  for (const view of views) {
-    const ids = candidates
-      .filter((item) => item.account === view.id)
-      .flatMap((item) => [item.quoteId, item.thenId].filter((id): id is number => id !== null));
-    if (ids.length === 0 || typeof view.source.catchUpQuotes !== "function") continue;
-    for (const quote of await view.source.catchUpQuotes(ids)) out.set(`${view.id}|${quote.id}`, quote);
+  const byAccount = new Map<string, number[]>();
+  for (const item of candidates) {
+    if (item.quoteId === null && item.thenId === null) continue;
+    let ids = byAccount.get(item.account);
+    if (ids === undefined) {
+      ids = [];
+      byAccount.set(item.account, ids);
+    }
+    if (item.quoteId !== null) ids.push(item.quoteId);
+    if (item.thenId !== null) ids.push(item.thenId);
   }
+  await Promise.all(
+    views.map(async (view) => {
+      const ids = byAccount.get(view.id);
+      if (ids === undefined || ids.length === 0 || typeof view.source.catchUpQuotes !== "function") return;
+      for (const quote of await view.source.catchUpQuotes(ids)) out.set(`${view.id}|${quote.id}`, quote);
+    })
+  );
   return out;
 }
 

@@ -15,7 +15,7 @@
  * the service (interrupt). The key never changes: a retraction or a tombstone
  * makes it dead for good (see the retracted table).
  */
-import type { Connection } from "./connection.js";
+import { sqlLimit, type Connection } from "./connection.js";
 import type { SQLInputValue } from "./sqlite.js";
 
 export type SendState = "draft" | "sending" | "sent" | "unknown";
@@ -82,7 +82,20 @@ function recordOf(row: SendRow): SendRecord {
 }
 
 export class Sends {
+  private unknownCache: { writeVersion: number; hasAny: boolean } | null = null;
   constructor(private readonly c: Connection) {}
+
+  /** Fast check for whether any send is currently in `unknown` state, cached per writeVersion outside transactions on writable DBs. */
+  hasAnyUnknown(): boolean {
+    this.c.assertOpen();
+    const canCache = !this.c.readOnly && !this.c.db.isTransaction;
+    if (canCache && this.unknownCache !== null && this.unknownCache.writeVersion === this.c.writeVersion) {
+      return this.unknownCache.hasAny;
+    }
+    const hasAny = this.c.get("SELECT 1 FROM sends WHERE state = 'unknown' LIMIT 1") !== undefined;
+    if (canCache) this.unknownCache = { writeVersion: this.c.writeVersion, hasAny };
+    return hasAny;
+  }
 
   /**
    * Stores a draft. The owner keeps at most `cap` drafts and the account at
@@ -196,12 +209,20 @@ export class Sends {
 
   /** The sends to these chats whose outcome is unknown, oldest first. */
   unknownIn(chatJids: readonly string[], limit: number): SendRecord[] {
-    if (chatJids.length === 0) return [];
+    if (chatJids.length === 0 || !this.hasAnyUnknown()) return [];
+    const cap = Math.max(0, Math.floor(limit));
+    if (chatJids.length === 1) {
+      return this.c
+        .all<SendRow>(
+          `SELECT ${COLUMNS} FROM sends WHERE state = 'unknown' AND chat_jid = ?||'' ORDER BY updated_at, draft_id LIMIT ${sqlLimit(cap)}`,
+          chatJids[0]!
+        )
+        .map(recordOf);
+    }
     return this.c
       .all<SendRow>(
-        `SELECT ${COLUMNS} FROM sends WHERE state = 'unknown' AND chat_jid IN (${chatJids.map(() => "?").join(", ")}) ORDER BY updated_at, draft_id LIMIT ?`,
-        ...chatJids,
-        limit
+        `SELECT ${COLUMNS} FROM sends WHERE state = 'unknown' AND chat_jid IN (SELECT value FROM json_each(?)) ORDER BY updated_at, draft_id LIMIT ${sqlLimit(cap)}`,
+        JSON.stringify(chatJids)
       )
       .map(recordOf);
   }

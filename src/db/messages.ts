@@ -14,17 +14,27 @@ import { performance } from "node:perf_hooks";
 import { sqlLimit, type Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
 import { checkInstant, checkTimestamp, firstIdOfSecond, idLowerBound, idUpperBound, SEQ_SPAN } from "./ids.js";
-import { parseSid, sidOf, type Identity, type MessageKey } from "./identity.js";
+import { chatKindOf, normalizeJid, parseSid, sidOf, type ChatMeta, type Identity, type MessageKey } from "./identity.js";
 import {
   chatFromRow,
   MESSAGE_COLUMNS,
+  MESSAGE_COLUMNS_LIGHT,
+  MESSAGE_COLUMNS_SIMPLE,
+  MESSAGE_COLUMNS_SIMPLE_LIGHT,
   MESSAGE_FROM,
+  MESSAGE_FROM_SIMPLE,
   messageFromRow,
   RECOMPUTE_LAST,
+  SINGLE_CHAT_COLUMNS,
+  SINGLE_CHAT_COLUMNS_LIGHT,
+  SINGLE_CHAT_SIMPLE_COLUMNS,
+  SINGLE_CHAT_SIMPLE_COLUMNS_LIGHT,
+  singleChatMessageFromRow,
   transcriptInfoJson,
   VISIBLE,
   type ChatRow,
   type MessageRow,
+  type SingleChatMessageRow,
 } from "./rows.js";
 import { NEXT_CHANGE_SEQ } from "./schema.js";
 import { styleOf, type StyleStats } from "./style.js";
@@ -152,6 +162,18 @@ const CHANGE_SEQ_TOP = `max(
 const CHANGED_FROM = MESSAGE_FROM.replace("messages m ", "messages m INDEXED BY messages_changed ");
 /** The stored_seq a message stored now takes: one past every one handed out. */
 const NEXT_STORED_SEQ = `(${STORED_SEQ_TOP} + 1)`;
+const INSERT_DIRECT_SQL = `
+INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, quoted_sid, quoted_from_me, quoted_key_id, status,
+  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, raw, content_hash, flags, stored_seq)
+VALUES (:id, :chat_id, :key_id, :from_me, :sender_id, :ts, :type, :quoted_sid, :quoted_from_me, :quoted_key_id, :status,
+  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :raw, :content_hash, :flags, :stored_seq)`;
+
+const INSERT_SINGLE_SQL = `
+INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, quoted_sid, quoted_from_me, quoted_key_id, status,
+  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, raw, content_hash, flags, stored_seq)
+VALUES (:id, :chat_id, :key_id, :from_me, :sender_id, :ts, :type, :quoted_sid, :quoted_from_me, :quoted_key_id, :status,
+  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :raw, :content_hash, :flags, ${NEXT_STORED_SEQ})`;
+
 const UPSERT_SQL = `
 INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, quoted_sid, quoted_from_me, quoted_key_id, status,
   edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, raw, content_hash, flags, stored_seq)
@@ -220,10 +242,18 @@ export interface MessageRefRow {
   type: string;
 }
 
-function pageOf(items: StoredMessage[], limit: number): Page<StoredMessage> {
-  const hasMore = items.length > limit;
-  const kept = hasMore ? items.slice(0, limit) : items;
-  return { items: kept, hasMore, nextBefore: hasMore ? kept[kept.length - 1]!.id : null };
+function pageOfRows(rows: MessageRow[], limit: number): Page<StoredMessage> {
+  const hasMore = rows.length > limit;
+  const kept = hasMore ? rows.slice(0, limit) : rows;
+  const items = kept.map(messageFromRow);
+  return { items, hasMore, nextBefore: hasMore ? items[items.length - 1]!.id : null };
+}
+
+function pageOfSingleChatRows(rows: SingleChatMessageRow[], chatId: number, chatJid: string, limit: number): Page<StoredMessage> {
+  const hasMore = rows.length > limit;
+  const kept = hasMore ? rows.slice(0, limit) : rows;
+  const items = kept.map((row) => singleChatMessageFromRow(row, chatId, chatJid));
+  return { items, hasMore, nextBefore: hasMore ? items[items.length - 1]!.id : null };
 }
 
 function idsJson(ids: readonly number[]): string {
@@ -233,7 +263,7 @@ function idsJson(ids: readonly number[]): string {
 /** `m.chat_id` against one chat, or against a chat and the chats still folding into it. */
 export function chatCondition(ids: readonly number[]): { sql: string; params: Array<number | string> } {
   return ids.length === 1
-    ? { sql: "m.chat_id = ?", params: [ids[0]!] }
+    ? { sql: "m.chat_id = ?+0", params: [ids[0]!] }
     : { sql: "m.chat_id IN (SELECT value FROM json_each(?))", params: [JSON.stringify(ids)] };
 }
 
@@ -247,10 +277,27 @@ function foldTwinCondition(family: readonly number[], canonicalId: number): { sq
   if (family.length <= 1) return { sql: "", params: [] };
   return {
     sql: `AND NOT EXISTS (SELECT 1 FROM messages t WHERE t.chat_id IN (SELECT value FROM json_each(?)) AND t.chat_id <> m.chat_id
-            AND t.from_me = m.from_me AND t.key_id = m.key_id AND (t.deleted_at IS NOT NULL OR t.chat_id = ?))`,
+            AND t.from_me = m.from_me AND t.key_id = m.key_id AND (t.deleted_at IS NOT NULL OR t.chat_id = ?+0))`,
     params: [JSON.stringify(family), canonicalId],
   };
 }
+
+/** Transaction-scoped caches valid for the duration of a single `upsertMany` write lock. */
+interface UpsertBatch {
+  hasMergingChats: boolean;
+  hasRetracted: boolean;
+  hasSentKeys: boolean;
+  hasIdHigh: boolean;
+  storedSeq: number | null;
+  chats: Map<string, ChatMeta>;
+  senders: Map<string, number>;
+  families: Map<number, number[]>;
+  lastIdBySecond: Map<number, number>;
+  /** Keys already inserted into chats that were created fresh inside this batch (capped to keep memory bounded). */
+  freshChatKeys: Map<number, Set<string>>;
+}
+
+const FRESH_KEY_SET_CAP = 100_000;
 
 export class Messages {
   constructor(
@@ -264,28 +311,98 @@ export class Messages {
    * The next id in the message's second: past the newest row and past every
    * id the second ever handed out, so an id freed by a purge is never reused.
    */
-  allocateId(ts: number): number {
+  allocateId(ts: number, batch: UpsertBatch | null = null): number {
+    const second = Math.floor(ts / 1000);
     const base = firstIdOfSecond(ts);
     const top = base + SEQ_SPAN;
-    const newest =
-      this.c.get<{ id: number }>("SELECT id FROM messages WHERE id >= ? AND id < ? ORDER BY id DESC LIMIT 1", base, top)?.id ?? -1;
-    const high = this.c.get<{ top: number }>("SELECT top FROM id_high WHERE second = ?", Math.floor(ts / 1000))?.top ?? -1;
-    const next = Math.max(newest, high) + 1;
-    if (next < base) return base;
-    if (next < top) return next;
-    throw new StorageError("ID_SPACE_EXHAUSTED", `Second ${Math.floor(ts / 1000)} already handed out ${SEQ_SPAN} ids.`);
+    if (batch !== null) {
+      const prev = batch.lastIdBySecond.get(second);
+      if (prev !== undefined) {
+        const next = prev + 1;
+        if (next < top) {
+          batch.lastIdBySecond.set(second, next);
+          return next;
+        }
+        throw new StorageError("ID_SPACE_EXHAUSTED", `Second ${second} already handed out ${SEQ_SPAN} ids.`);
+      }
+    }
+    let highest: number;
+    if (batch !== null && !batch.hasIdHigh) {
+      highest =
+        this.c.get<{ id: number }>("SELECT id FROM messages WHERE id >= ?+0 AND id < ?+0 ORDER BY id DESC LIMIT 1", base, top)?.id ?? -1;
+    } else {
+      highest = this.c.get<{ top: number }>(
+        `SELECT max(
+           coalesce((SELECT id FROM messages WHERE id >= ?+0 AND id < ?+0 ORDER BY id DESC LIMIT 1), -1),
+           coalesce((SELECT top FROM id_high WHERE second = ?+0), -1)
+         ) AS top`,
+        base,
+        top,
+        second
+      )!.top;
+    }
+    const next = highest + 1;
+    if (next < base) {
+      if (batch !== null) batch.lastIdBySecond.set(second, base);
+      return base;
+    }
+    if (next < top) {
+      if (batch !== null) batch.lastIdBySecond.set(second, next);
+      return next;
+    }
+    throw new StorageError("ID_SPACE_EXHAUSTED", `Second ${second} already handed out ${SEQ_SPAN} ids.`);
   }
 
   upsert(input: MessageInput): UpsertResult {
-    return this.c.write(() => this.upsertOne(input));
+    return this.c.write(() => this.upsertOne(input, null));
   }
 
   /** Many messages in one transaction: the import and history-sync path. */
   upsertMany(inputs: readonly MessageInput[]): UpsertResult[] {
-    return this.c.write(() => inputs.map((input) => this.upsertOne(input)));
+    if (inputs.length === 0) return [];
+    if (inputs.length === 1) return [this.c.write(() => this.upsertOne(inputs[0]!, null))];
+    return this.c.write(() => {
+      const batch: UpsertBatch = {
+        hasMergingChats: this.c.hasMergingChats(),
+        hasRetracted: this.c.get("SELECT 1 FROM retracted LIMIT 1") !== undefined,
+        hasSentKeys: this.c.get("SELECT 1 FROM sent_keys LIMIT 1") !== undefined,
+        hasIdHigh: this.c.get("SELECT 1 FROM id_high LIMIT 1") !== undefined,
+        storedSeq: this.c.get<{ top: number }>(`SELECT ${STORED_SEQ_TOP} AS top`)!.top,
+        chats: new Map(),
+        senders: new Map(),
+        families: new Map(),
+        lastIdBySecond: new Map(),
+        freshChatKeys: new Map(),
+      };
+      const results: UpsertResult[] = new Array(inputs.length);
+      for (let i = 0; i < inputs.length; i++) results[i] = this.upsertOne(inputs[i]!, batch);
+      return results;
+    });
   }
 
-  private upsertOne(input: MessageInput): UpsertResult {
+  private familyOf(chat: ChatMeta, batch: UpsertBatch | null): number[] {
+    if (batch === null) return this.identity.chatIdsOf(chat);
+    if (!batch.hasMergingChats) return [chat.id];
+    let family = batch.families.get(chat.id);
+    if (family === undefined) {
+      family = this.identity.chatIdsOf(chat);
+      batch.families.set(chat.id, family);
+    }
+    return family;
+  }
+
+  private nextBatchStoredSeq(batch: UpsertBatch): number {
+    if (batch.storedSeq === null) {
+      batch.storedSeq = this.c.get<{ top: number }>(`SELECT ${STORED_SEQ_TOP} AS top`)!.top;
+    }
+    return ++batch.storedSeq;
+  }
+
+  private wasKeySent(keyId: string): boolean {
+    return this.c.get("SELECT 1 FROM sent_keys WHERE key_id = ?||''", keyId) !== undefined;
+  }
+
+  private upsertOne(input: MessageInput, batch: UpsertBatch | null): UpsertResult {
     const ts = checkTimestamp(input.ts, "ts");
     const expiresAt = checkInstant(input.expiresAt, "expiresAt");
     checkInstant(input.observedExpiresAt, "observedExpiresAt");
@@ -294,62 +411,126 @@ export class Messages {
       throw new StorageError("INVALID_INPUT", "A message needs a chat jid, a key id, a direction and a type.");
     }
     const now = this.c.now();
-    let chat = this.identity.chat(input.chatJid);
-    const existing = chat === null ? null : this.identity.findByKey(chat, input.fromMe, input.keyId);
-    if (existing !== null) return this.mergeExisting(existing, input, expiresAt, editedAt, now);
+    let chat: ChatMeta | null = batch?.chats.get(input.chatJid) ?? null;
+    if (chat === null) {
+      chat = this.identity.chatMeta(input.chatJid);
+      if (chat !== null && batch !== null) batch.chats.set(input.chatJid, chat);
+    }
+    const freshKeys = chat !== null && batch !== null ? batch.freshChatKeys.get(chat.id) : undefined;
+    const compositeKey = freshKeys !== undefined ? `${input.fromMe ? 1 : 0}:${input.keyId}` : "";
+    const existing =
+      chat === null
+        ? null
+        : freshKeys !== undefined && !freshKeys.has(compositeKey)
+          ? null
+          : this.identity.findByKey(chat, input.fromMe, input.keyId, this.familyOf(chat, batch));
+    if (existing !== null) return this.mergeExisting(existing, input, expiresAt, editedAt, now, batch);
 
     if (chat !== null && chat.clearedThroughTs !== null && ts <= chat.clearedThroughTs) {
       return { outcome: "cleared", id: null, sid: null };
     }
-    chat ??= this.identity.ensureChat(input.chatJid);
+    let createdFreshSet: Set<string> | undefined = freshKeys;
+    if (chat === null) {
+      chat = this.identity.ensureChatMeta(input.chatJid);
+      if (batch !== null) {
+        batch.chats.set(input.chatJid, chat);
+        // Only mark fresh when no existing messages can live in this chat (newly inserted row has clearedThroughTs=null and no folds).
+        if (!batch.hasMergingChats) {
+          createdFreshSet = new Set<string>();
+          batch.freshChatKeys.set(chat.id, createdFreshSet);
+        }
+      }
+    }
     const sid = sidOf(input.fromMe, chat.jid, input.keyId);
-    const id = this.allocateId(ts);
-    const senderId = this.senderIdFor(input, chat);
+    const id = this.allocateId(ts, batch);
+    const senderId = this.senderIdFor(input, chat, batch);
 
-    const gone = this.wasRetracted(chat, input.fromMe, input.keyId);
+    const gone = batch !== null && !batch.hasRetracted ? null : this.wasRetracted(chat, input.fromMe, input.keyId, batch);
     // The status feed keeps no tombstones: its retraction record is the barrier, and a story's day is a hard end.
     if (gone !== null && chat.kind === "status") return { outcome: "deleted", id: null, sid };
     if (gone !== null) {
       // Its tombstone was purged with a clear, but the message stays gone.
-      this.c.run(
-        `INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, deleted_at, observed_expires_at, stored_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${NEXT_STORED_SEQ})`,
-        id,
-        chat.id,
-        input.keyId,
-        input.fromMe ? 1 : 0,
-        senderId,
-        ts,
-        input.type,
-        gone,
-        input.observedExpiresAt ?? null
-      );
+      if (batch !== null) {
+        this.c.run(
+          "INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, deleted_at, observed_expires_at, stored_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          id,
+          chat.id,
+          input.keyId,
+          input.fromMe ? 1 : 0,
+          senderId,
+          ts,
+          input.type,
+          gone,
+          input.observedExpiresAt ?? null,
+          this.nextBatchStoredSeq(batch)
+        );
+      } else {
+        this.c.run(
+          `INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, deleted_at, observed_expires_at, stored_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${NEXT_STORED_SEQ})`,
+          id,
+          chat.id,
+          input.keyId,
+          input.fromMe ? 1 : 0,
+          senderId,
+          ts,
+          input.type,
+          gone,
+          input.observedExpiresAt ?? null
+        );
+      }
+      if (createdFreshSet !== undefined) this.rememberFreshKey(batch!, chat.id, createdFreshSet, input.fromMe, input.keyId);
       return { outcome: "deleted", id, sid };
     }
 
     if (expiresAt !== null && expiresAt <= now && chat.kind === "status") {
       this.recordRetracted(chat.id, input.fromMe, input.keyId, now);
+      if (batch !== null) batch.hasRetracted = true;
       return { outcome: "expired", id: null, sid };
     }
     if (expiresAt !== null && expiresAt <= now) {
-      this.c.run(
-        `INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, expires_at, observed_expires_at, deleted_at, stored_seq)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${NEXT_STORED_SEQ})`,
-        id,
-        chat.id,
-        input.keyId,
-        input.fromMe ? 1 : 0,
-        senderId,
-        ts,
-        input.type,
-        expiresAt,
-        input.observedExpiresAt ?? null,
-        now
-      );
+      if (batch !== null) {
+        this.c.run(
+          "INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, expires_at, observed_expires_at, deleted_at, stored_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          id,
+          chat.id,
+          input.keyId,
+          input.fromMe ? 1 : 0,
+          senderId,
+          ts,
+          input.type,
+          expiresAt,
+          input.observedExpiresAt ?? null,
+          now,
+          this.nextBatchStoredSeq(batch)
+        );
+        batch.hasRetracted = true;
+      } else {
+        this.c.run(
+          `INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, expires_at, observed_expires_at, deleted_at, stored_seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${NEXT_STORED_SEQ})`,
+          id,
+          chat.id,
+          input.keyId,
+          input.fromMe ? 1 : 0,
+          senderId,
+          ts,
+          input.type,
+          expiresAt,
+          input.observedExpiresAt ?? null,
+          now
+        );
+      }
       this.recordRetracted(chat.id, input.fromMe, input.keyId, now);
+      if (createdFreshSet !== undefined) this.rememberFreshKey(batch!, chat.id, createdFreshSet, input.fromMe, input.keyId);
       return { outcome: "expired", id, sid };
     }
 
-    this.c.stmt(UPSERT_SQL).run({
+    let flags = flagBits(input.flags);
+    if (input.fromMe && (batch === null || batch.hasSentKeys) && this.wasKeySent(input.keyId)) {
+      flags |= MESSAGE_FLAGS.viaWazap;
+    }
+    const quote = quoteColumns(input.quotedSid ?? null);
+    const params = {
       id,
       chat_id: chat.id,
       key_id: input.keyId,
@@ -357,7 +538,7 @@ export class Messages {
       sender_id: senderId,
       ts,
       type: input.type,
-      ...quoteColumns(input.quotedSid ?? null),
+      ...quote,
       status: input.status ?? null,
       edited_at: editedAt,
       expires_at: expiresAt,
@@ -365,10 +546,24 @@ export class Messages {
       text: input.text ?? null,
       transcript: input.transcript ?? null,
       transcript_info: input.transcript ? transcriptInfoJson(input.transcriptInfo) : null,
-      ...this.rawColumns(input),
-      flags: flagBits(input.flags),
-    });
+      ...this.rawColumns(input, quote, batch),
+      flags,
+    };
+    if (batch !== null) {
+      this.c.stmt(INSERT_DIRECT_SQL).run({ ...params, stored_seq: this.nextBatchStoredSeq(batch) });
+      if (createdFreshSet !== undefined) this.rememberFreshKey(batch, chat.id, createdFreshSet, input.fromMe, input.keyId);
+    } else {
+      this.c.stmt(INSERT_SINGLE_SQL).run(params);
+    }
     return { outcome: "inserted", id, sid };
+  }
+
+  private rememberFreshKey(batch: UpsertBatch, chatId: number, set: Set<string>, fromMe: boolean, keyId: string): void {
+    if (set.size >= FRESH_KEY_SET_CAP) {
+      batch.freshChatKeys.delete(chatId);
+      return;
+    }
+    set.add(`${fromMe ? 1 : 0}:${keyId}`);
   }
 
   private mergeExisting(
@@ -376,7 +571,8 @@ export class Messages {
     input: MessageInput,
     expiresAt: number | null,
     editedAt: number | null,
-    now: number
+    now: number,
+    batch: UpsertBatch | null
   ): UpsertResult {
     if (existing.deleted_at !== null) return { outcome: "deleted", id: existing.id, sid: existing.sid };
     const chat = existing.chat;
@@ -388,20 +584,21 @@ export class Messages {
       if (input.observedExpiresAt != null) this.observeExpiry(existing.sid, input.observedExpiresAt);
       // Past its deadline: the expiry sweep tombstones it and hands back its files.
       if (deadline !== existing.expires_at) {
-        this.c.run("UPDATE messages SET expires_at = ? WHERE id = ?", deadline, existing.id);
+        this.c.run("UPDATE messages SET expires_at = ? WHERE id = ?+0", deadline, existing.id);
       }
       return { outcome: "expired", id: existing.id, sid: existing.sid };
     }
     const stale = existing.edited_at !== null && (editedAt === null || editedAt < existing.edited_at);
+    const quote = quoteColumns(input.quotedSid ?? null);
     this.c.stmt(UPSERT_SQL).run({
       id: existing.id,
       chat_id: existing.chat_id,
       key_id: existing.key_id,
       from_me: existing.from_me,
-      sender_id: this.senderIdFor(input, chat),
+      sender_id: this.senderIdFor(input, chat, batch),
       ts: existing.ts,
       type: input.type,
-      ...quoteColumns(input.quotedSid ?? null),
+      ...quote,
       status: input.status ?? null,
       edited_at: editedAt,
       expires_at: expiresAt,
@@ -409,22 +606,31 @@ export class Messages {
       text: input.text ?? null,
       transcript: input.transcript ?? null,
       transcript_info: input.transcript ? transcriptInfoJson(input.transcriptInfo) : null,
-      ...this.rawColumns(input),
+      ...this.rawColumns(input, quote, batch),
       flags: flagBits(input.flags),
     });
+    if (batch !== null) batch.storedSeq = null;
     return { outcome: stale ? "stale" : "updated", id: existing.id, sid: existing.sid };
   }
 
-  private senderIdFor(input: MessageInput, chat: ChatRecord): number | null {
-    if (input.senderJid) return this.identity.ensureContact(input.senderJid);
+  private senderIdFor(input: MessageInput, chat: ChatMeta, batch: UpsertBatch | null): number | null {
+    if (input.senderJid) {
+      if (batch === null) return this.identity.ensureContact(input.senderJid);
+      let id = batch.senders.get(input.senderJid);
+      if (id === undefined) {
+        id = this.identity.ensureContact(input.senderJid);
+        batch.senders.set(input.senderJid, id);
+      }
+      return id;
+    }
     return !input.fromMe && chat.kind === "direct" ? chat.contactId : null;
   }
 
   /** When the message with this key in this chat was deleted, retracted or expired; null when it never was. */
-  private wasRetracted(chat: ChatRecord, fromMe: boolean, keyId: string): number | null {
-    const inChat = chatCondition(this.identity.chatIdsOf(chat));
+  private wasRetracted(chat: ChatMeta, fromMe: boolean, keyId: string, batch: UpsertBatch | null): number | null {
+    const inChat = chatCondition(this.familyOf(chat, batch));
     const row = this.c.get<{ at: number }>(
-      `SELECT at FROM retracted m WHERE key_id = ? AND from_me = ? AND ${inChat.sql} LIMIT 1`,
+      `SELECT at FROM retracted m WHERE key_id = ?||'' AND from_me = ?+0 AND ${inChat.sql} LIMIT 1`,
       keyId,
       fromMe ? 1 : 0,
       ...inChat.params
@@ -449,64 +655,92 @@ export class Messages {
    * address spelled it; stanza ids are random enough that the chat is not
    * needed, and a false match only ever removes a copy.
    */
-  private scrubbedRaw(raw: Uint8Array | null, quotedSid: string | null): Uint8Array | null {
+  private scrubbedRaw(
+    raw: Uint8Array | null,
+    quotedSid: string | null,
+    quote: { quoted_from_me: number | null; quoted_key_id: string | null },
+    batch: UpsertBatch | null
+  ): Uint8Array | null {
     if (raw === null || quotedSid === null || this.scrubQuote === null) return raw;
-    const { quoted_from_me: fromMe, quoted_key_id: keyId } = quoteColumns(quotedSid);
+    if (batch !== null && !batch.hasRetracted) return raw;
+    const { quoted_from_me: fromMe, quoted_key_id: keyId } = quote;
     if (keyId === null) return raw;
     const gone =
       fromMe === null
-        ? this.c.get("SELECT 1 FROM retracted WHERE key_id = ? LIMIT 1", keyId)
-        : this.c.get("SELECT 1 FROM retracted WHERE key_id = ? AND from_me = ? LIMIT 1", keyId, fromMe);
+        ? this.c.get("SELECT 1 FROM retracted WHERE key_id = ?||'' LIMIT 1", keyId)
+        : this.c.get("SELECT 1 FROM retracted WHERE key_id = ?||'' AND from_me = ?+0 LIMIT 1", keyId, fromMe);
     return gone === undefined ? raw : this.scrubQuote(raw, quotedSid);
   }
 
   /** The protobuf as stored (a quote of a deleted message scrubbed) and the hash of its content. */
-  private rawColumns(input: MessageInput): { raw: Uint8Array | null; content_hash: string | null } {
-    const raw = this.scrubbedRaw(input.raw ?? null, input.quotedSid ?? null);
+  private rawColumns(
+    input: MessageInput,
+    quote: { quoted_from_me: number | null; quoted_key_id: string | null },
+    batch: UpsertBatch | null
+  ): { raw: Uint8Array | null; content_hash: string | null } {
+    const raw = this.scrubbedRaw(input.raw ?? null, input.quotedSid ?? null, quote, batch);
     return { raw, content_hash: raw === null ? null : (this.hashContent?.(raw) ?? null) };
   }
 
-  /** Every live quote of `messageId`, however its address was spelled, loses its embedded copy of it. */
-  private scrubQuotesOf(messageId: number): void {
+  /** Every live quote of `(keyId, fromMe)`, however its address was spelled, loses its embedded copy of it. */
+  private scrubQuotesByKey(keyId: string, fromMe: number): void {
     if (this.scrubQuote === null) return;
-    const target = this.c.get<{ from_me: number; key_id: string }>("SELECT from_me, key_id FROM messages WHERE id = ?", messageId);
-    if (target === undefined) return;
     const quoting = this.c.all<{ id: number; raw: Uint8Array; quoted_sid: string }>(
       `SELECT id, raw, quoted_sid FROM messages
-       WHERE quoted_key_id = ? AND (quoted_from_me IS NULL OR quoted_from_me = ?) AND raw IS NOT NULL AND deleted_at IS NULL`,
-      target.key_id,
-      target.from_me
+       WHERE quoted_key_id = ?||'' AND (quoted_from_me IS NULL OR quoted_from_me = ?+0) AND raw IS NOT NULL AND deleted_at IS NULL`,
+      keyId,
+      fromMe
     );
     for (const row of quoting) {
       const scrubbed = this.scrubQuote(row.raw, row.quoted_sid);
       if (scrubbed !== null && Buffer.from(scrubbed).equals(row.raw)) continue;
-      this.c.run("UPDATE messages SET raw = ?, content_hash = ? WHERE id = ?", scrubbed, scrubbed === null ? null : (this.hashContent?.(scrubbed) ?? null), row.id);
+      this.c.run(
+        "UPDATE messages SET raw = ?, content_hash = ? WHERE id = ?+0",
+        scrubbed,
+        scrubbed === null ? null : (this.hashContent?.(scrubbed) ?? null),
+        row.id
+      );
       // A row stored without a hash never reads as changed by the trigger; this copy of the quote going is a change.
-      this.c.run(`UPDATE messages SET change_seq = ${NEXT_CHANGE_SEQ} WHERE id = ?`, row.id);
+      this.c.run(`UPDATE messages SET change_seq = ${NEXT_CHANGE_SEQ} WHERE id = ?+0`, row.id);
     }
+  }
+
+  /** The row becomes a tombstone (and is deleted directly when `dropRow` is true for stories); returns released files. Call inside write(). */
+  private tombstoneRow(messageId: number, at: number, dropRow: boolean): string[] {
+    const paths = (
+      this.c.arrayStmt("SELECT path FROM media WHERE message_id = ?+0").all(messageId) as unknown as [string][]
+    ).map((r) => r[0]);
+    if (paths.length > 0) this.c.run("DELETE FROM media WHERE message_id = ?+0", messageId);
+    let target = this.c.get<{ chat_id: number; from_me: number; key_id: string }>(
+      `UPDATE messages SET deleted_at = ?, flags = flags & ~1, text = NULL, transcript = NULL, transcript_info = NULL, ocr_text = NULL, doc_text = NULL, raw = NULL, content_hash = NULL
+       WHERE id = ?+0 AND deleted_at IS NULL RETURNING chat_id, from_me, key_id`,
+      at,
+      messageId
+    );
+    if (target === undefined) {
+      target = this.c.get<{ chat_id: number; from_me: number; key_id: string }>(
+        "SELECT chat_id, from_me, key_id FROM messages WHERE id = ?+0",
+        messageId
+      );
+    }
+    if (target !== undefined) {
+      this.recordRetracted(target.chat_id, target.from_me, target.key_id, at);
+      this.scrubQuotesByKey(target.key_id, target.from_me);
+    }
+    if (dropRow) this.c.run("DELETE FROM messages WHERE id = ?+0", messageId);
+    return paths.length === 0 ? [] : this.released(paths);
   }
 
   /** The row becomes a tombstone; returns the derived files to unlink after commit. Call inside write(). */
   tombstone(messageId: number, at: number): string[] {
-    const paths = this.c.all<{ path: string }>("SELECT path FROM media WHERE message_id = ?", messageId).map((r) => r.path);
-    this.c.run("DELETE FROM media WHERE message_id = ?", messageId);
-    this.c.run(
-      "UPDATE messages SET deleted_at = ?, text = NULL, transcript = NULL, transcript_info = NULL, ocr_text = NULL, doc_text = NULL, raw = NULL, content_hash = NULL WHERE id = ? AND deleted_at IS NULL",
-      at,
-      messageId
-    );
-    this.c.run(
-      "INSERT OR IGNORE INTO retracted(key_id, from_me, chat_id, at) SELECT key_id, from_me, chat_id, ? FROM messages WHERE id = ?",
-      at,
-      messageId
-    );
-    this.scrubQuotesOf(messageId);
-    return this.released(paths);
+    return this.tombstoneRow(messageId, at, false);
   }
 
   /** The paths no media row references any more: the ones the delete queued for unlinking. */
   private released(paths: readonly string[]): string[] {
-    return [...new Set(paths)].filter((path) => this.c.get("SELECT 1 FROM media WHERE path = ?", path) === undefined);
+    if (paths.length === 0) return [];
+    const seen = paths.length === 1 ? paths : [...new Set(paths)];
+    return seen.filter((path) => this.c.get("SELECT 1 FROM media WHERE path = ?||''", path) === undefined);
   }
 
   /**
@@ -530,20 +764,19 @@ export class Messages {
           : this.identity.findMessage(sid);
       if (existing !== null) {
         if (existing.deleted_at !== null) return { outcome: "already", id: existing.id, mediaPaths: [] };
-        const mediaPaths = this.tombstone(existing.id, at);
         // The status feed keeps no tombstones: the retraction record is its barrier.
-        if (existing.chat.kind === "status") this.c.run("DELETE FROM messages WHERE id = ?", existing.id);
+        const mediaPaths = this.tombstoneRow(existing.id, at, existing.chat.kind === "status");
         return { outcome: "deleted", id: existing.id, mediaPaths };
       }
       if (chatJid === undefined || keyId === undefined || fromMe === undefined) {
         throw new StorageError("INVALID_INPUT", `A tombstone for the unseen ${sid} needs its chat, key and direction.`);
       }
       const ts = checkTimestamp(options.ts, "ts");
-      let chat = this.identity.chat(chatJid);
+      let chat = this.identity.chatMeta(chatJid);
       if (chat !== null && chat.clearedThroughTs !== null && ts <= chat.clearedThroughTs) {
         return { outcome: "cleared", id: null, mediaPaths: [] };
       }
-      chat ??= this.identity.ensureChat(chatJid);
+      chat ??= this.identity.ensureChatMeta(chatJid);
       if (chat.kind === "status") {
         this.recordRetracted(chat.id, fromMe, keyId, at);
         return { outcome: "placeholder", id: null, mediaPaths: [] };
@@ -559,7 +792,7 @@ export class Messages {
         at
       );
       this.recordRetracted(chat.id, fromMe, keyId, at);
-      this.scrubQuotesOf(id);
+      this.scrubQuotesByKey(keyId, fromMe ? 1 : 0);
       return { outcome: "placeholder", id, mediaPaths: [] };
     });
     if (result.outcome === "deleted") this.c.scheduleCheckpoint();
@@ -568,12 +801,12 @@ export class Messages {
 
   /** Whether this direction of the key has a row, a tombstone or a retraction record: the message arrived or was retracted. */
   knows(chatJid: string, fromMe: boolean, keyId: string): boolean {
-    const chat = this.identity.chat(chatJid);
-    return chat !== null && (this.identity.findByKey(chat, fromMe, keyId) !== null || this.wasRetracted(chat, fromMe, keyId) !== null);
+    const chat = this.identity.chatMeta(chatJid);
+    return chat !== null && (this.identity.findByKey(chat, fromMe, keyId) !== null || this.wasRetracted(chat, fromMe, keyId, null) !== null);
   }
 
   private findKey(chatJid: string, fromMe: boolean, keyId: string): MessageKey | null {
-    const chat = this.identity.chat(chatJid);
+    const chat = this.identity.chatMeta(chatJid);
     return chat === null ? null : this.identity.findByKey(chat, fromMe, keyId);
   }
 
@@ -611,11 +844,10 @@ export class Messages {
        CROSS JOIN chats c ON c.id = m.chat_id
        LEFT JOIN chats ck ON ck.id = c.merged_into
        WHERE md.kind = 'original' AND m.type = 'image' AND ${VISIBLE}
-         AND m.ocr_text IS NULL AND m.id < ?
-       ORDER BY m.id DESC LIMIT ?`,
+         AND m.ocr_text IS NULL AND md.message_id < ?+0
+       ORDER BY md.message_id DESC LIMIT ${sqlLimit(clampLimit(limit))}`,
       this.c.now(),
-      before ?? NO_UPPER_BOUND,
-      clampLimit(limit)
+      before ?? NO_UPPER_BOUND
     );
   }
 
@@ -624,7 +856,7 @@ export class Messages {
     return this.c.write(() => {
       const key = this.visibleKey(sid);
       if (key === null) return false;
-      return this.c.run("UPDATE messages SET doc_text = ? WHERE id = ? AND deleted_at IS NULL", docText, key.id) > 0;
+      return this.c.run("UPDATE messages SET doc_text = ? WHERE id = ?+0 AND deleted_at IS NULL", docText, key.id) > 0;
     });
   }
 
@@ -637,11 +869,10 @@ export class Messages {
        CROSS JOIN chats c ON c.id = m.chat_id
        LEFT JOIN chats ck ON ck.id = c.merged_into
        WHERE md.kind = 'original' AND m.type = 'document' AND ${VISIBLE}
-         AND m.doc_text IS NULL AND m.id < ?
-       ORDER BY m.id DESC LIMIT ?`,
+         AND m.doc_text IS NULL AND md.message_id < ?+0
+       ORDER BY md.message_id DESC LIMIT ${sqlLimit(clampLimit(limit))}`,
       this.c.now(),
-      before ?? NO_UPPER_BOUND,
-      clampLimit(limit)
+      before ?? NO_UPPER_BOUND
     );
   }
 
@@ -798,27 +1029,31 @@ export class Messages {
   markReadSelf(sid: string): { moved: boolean; chatJid: string | null; readThroughId: number | null } {
     return this.c.write(() => {
       const parsed = parseSid(sid);
-      const chat = parsed === null ? null : this.identity.chat(parsed.chatJid);
+      const chat = parsed === null ? null : this.identity.chatMeta(parsed.chatJid);
       if (parsed === null || chat === null) return { moved: false, chatJid: null, readThroughId: null };
       // A story viewed is not a chat read.
       if (chat.kind === "status") return { moved: false, chatJid: chat.jid, readThroughId: chat.readThroughId };
       // Only someone else's message is read; a receipt naming one of the account's own moves nothing.
-      const key = parsed.fromMe === true ? null : this.identity.findByKey(chat, false, parsed.keyId);
+      const family = this.identity.chatIdsOf(chat);
+      const key = parsed.fromMe === true ? null : this.identity.findByKey(chat, false, parsed.keyId, family);
       if (key === null) {
-        const own = parsed.fromMe === false ? null : this.identity.findByKey(chat, true, parsed.keyId);
+        const own = parsed.fromMe === false ? null : this.identity.findByKey(chat, true, parsed.keyId, family);
         return own === null
           ? { moved: false, chatJid: null, readThroughId: null }
           : { moved: false, chatJid: chat.jid, readThroughId: chat.readThroughId };
       }
+      if (chat.readThroughId !== null && chat.readThroughId >= key.id) {
+        return { moved: false, chatJid: key.chat.jid, readThroughId: chat.readThroughId };
+      }
       const moved =
         this.c.run(
-          "UPDATE chats SET read_through_id = ? WHERE id = ? AND (read_through_id IS NULL OR read_through_id < ?)",
+          "UPDATE chats SET read_through_id = ? WHERE id = ?+0 AND (read_through_id IS NULL OR read_through_id < ?+0)",
           key.id,
           key.chat.id,
           key.id
         ) > 0;
-      const through = this.c.get<{ read_through_id: number | null }>("SELECT read_through_id FROM chats WHERE id = ?", key.chat.id);
-      return { moved, chatJid: key.chat.jid, readThroughId: through?.read_through_id ?? null };
+      const through = moved ? key.id : (this.c.get<{ read_through_id: number | null }>("SELECT read_through_id FROM chats WHERE id = ?+0", key.chat.id)?.read_through_id ?? null);
+      return { moved, chatJid: key.chat.jid, readThroughId: through };
     });
   }
 
@@ -889,26 +1124,28 @@ export class Messages {
     return this.c.bulk(async () => {
       const result: BulkDeleteResult = { count: 0, sids: [], mediaPaths: [] };
       await this.pruneExpiredRemovals();
+      let fetchLimit = Math.min(this.c.chunkSize, 32);
       await this.c.chunked(() => {
         const now = this.c.now();
         const started = performance.now();
         const due = this.c.all<{ id: number; sid: string; kind: string }>(
           `SELECT m.id, ${SID_EXPR} AS sid, c.kind FROM messages m INDEXED BY messages_expiry
              JOIN chats c ON c.id = m.chat_id LEFT JOIN chats ck ON ck.id = c.merged_into
-           WHERE m.expires_at IS NOT NULL AND m.deleted_at IS NULL AND m.expires_at <= ? ORDER BY m.expires_at LIMIT ?`,
-          now,
-          this.c.chunkSize
+           WHERE m.expires_at IS NOT NULL AND m.deleted_at IS NULL AND m.expires_at <= ?+0 ORDER BY m.expires_at LIMIT ${sqlLimit(fetchLimit)}`,
+          now
         );
         let done = 0;
         for (const row of due) {
-          result.mediaPaths.push(...this.tombstone(row.id, now));
-          if (row.kind === "status") this.c.run("DELETE FROM messages WHERE id = ?", row.id);
+          const released = this.tombstoneRow(row.id, now, row.kind === "status");
+          if (released.length > 0) result.mediaPaths.push(...released);
           result.sids.push(row.sid);
           done++;
           if (performance.now() - started > this.c.chunkBudgetMs) break;
         }
         result.count += done;
-        return due.length === this.c.chunkSize || done < due.length;
+        const more = due.length === fetchLimit || done < due.length;
+        if (more) fetchLimit = Math.min(this.c.chunkSize, Math.max(8, done < due.length ? done * 2 : fetchLimit * 2));
+        return more;
       });
       if (result.count > 0) this.c.checkpoint();
       return result;
@@ -923,7 +1160,7 @@ export class Messages {
     const through = checkTimestamp(throughTs, "throughTs");
     // Raised now, not when the queued purge starts: from this call on nothing at or before it is accepted.
     const chat = this.raiseBarrier(chatJid, through);
-    return this.c.bulk(() => this.purgeCleared(chat.id));
+    return this.c.bulk(() => this.purgeFamily(chat));
   }
 
   /**
@@ -942,7 +1179,19 @@ export class Messages {
       }
       return raised;
     });
-    return this.c.bulk(() => this.purgeCleared(chat.id));
+    return this.c.bulk(() => this.purgeFamily(chat));
+  }
+
+  /** Purges cleared rows across the canonical chat and every sibling still folding into it. Runs inside bulk(). */
+  private async purgeFamily(chat: ChatRecord): Promise<BulkDeleteResult> {
+    const result: BulkDeleteResult = { count: 0, sids: [], mediaPaths: [] };
+    for (const chatId of this.identity.chatIdsOf(chat)) {
+      const purged = await this.purgeCleared(chatId);
+      result.count += purged.count;
+      result.sids.push(...purged.sids);
+      result.mediaPaths.push(...purged.mediaPaths);
+    }
+    return result;
   }
 
   /**
@@ -954,8 +1203,13 @@ export class Messages {
   private raiseBarrier(chatJid: string, through: number): ChatRecord {
     return this.c.write(() => {
       const chat = this.identity.ensureChat(chatJid);
-      for (const chatId of this.identity.chatIdsOf(chat)) {
+      const ids = this.identity.chatIdsOf(chat);
+      for (const chatId of ids) {
         this.c.run("UPDATE chats SET cleared_through_ts = max(coalesce(cleared_through_ts, 0), ?) WHERE id = ?", through, chatId);
+      }
+      // Recompute last_* only after every sibling's barrier is raised, because
+      // RECOMPUTE_LAST reads each family member's cleared_through_ts.
+      for (const chatId of ids) {
         this.c.run(RECOMPUTE_LAST, chatId);
       }
       return chat;
@@ -984,21 +1238,24 @@ export class Messages {
     this.c.assertWritable();
     return this.c.bulk(async () => {
       const result: BulkDeleteResult = { count: 0, sids: [], mediaPaths: [] };
+      let fetchLimit = Math.min(this.c.chunkSize, 32);
       await this.c.chunked(() => {
         const rows = this.c.all<{ id: number; sid: string }>(
           `SELECT m.id, ${SID_EXPR} AS sid FROM messages m JOIN chats c ON c.id = m.chat_id
              LEFT JOIN chats ck ON ck.id = c.merged_into
-           WHERE m.deleted_at IS NULL ORDER BY m.id LIMIT ?`,
-          this.c.chunkSize
+           WHERE m.deleted_at IS NULL ORDER BY m.id LIMIT ${sqlLimit(fetchLimit)}`
         );
         const started = performance.now();
         let done = 0;
         while (done < rows.length) {
-          this.deleteRows([rows[done]!], result);
+          const row = rows[done]!;
+          this.deleteRow(row.id, row.sid, result);
           done++;
           if (performance.now() - started > this.c.chunkBudgetMs) break;
         }
-        return rows.length === this.c.chunkSize || done < rows.length;
+        const more = rows.length === fetchLimit || done < rows.length;
+        if (more) fetchLimit = Math.min(this.c.chunkSize, Math.max(8, done < rows.length ? done * 2 : fetchLimit * 2));
+        return more;
       });
       if (result.count > 0) this.c.checkpoint();
       return result;
@@ -1028,46 +1285,61 @@ export class Messages {
   /** Deletes every row of the chat at or before its barrier, tombstones included. Runs inside bulk(). */
   async purgeCleared(chatId: number): Promise<BulkDeleteResult> {
     const result: BulkDeleteResult = { count: 0, sids: [], mediaPaths: [] };
+    let fetchLimit = Math.min(this.c.chunkSize, 32);
     await this.c.chunked(() => {
-      const barrier = this.c.get<{ through: number | null }>(
-        "SELECT cleared_through_ts AS through FROM chats WHERE id = ?",
+      const chat = this.c.get<{ jid: string; through: number | null }>(
+        `SELECT coalesce(ck.jid, c.jid) AS jid, c.cleared_through_ts AS through
+         FROM chats c LEFT JOIN chats ck ON ck.id = c.merged_into WHERE c.id = ?+0`,
         chatId
-      )?.through;
-      if (barrier === null || barrier === undefined) return false;
-      const rows = this.c.all<{ id: number; sid: string }>(
-        `SELECT m.id, ${SID_EXPR} AS sid FROM messages m JOIN chats c ON c.id = m.chat_id
-           LEFT JOIN chats ck ON ck.id = c.merged_into
-         WHERE m.chat_id = ? AND m.id < ? AND m.ts <= ? ORDER BY m.id LIMIT ?`,
-        chatId,
-        idUpperBound(barrier),
-        barrier,
-        this.c.chunkSize
       );
+      if (chat === undefined || chat.through === null) return false;
+      const rows = this.c
+        .arrayStmt(
+          `SELECT id, from_me, key_id FROM messages
+           WHERE chat_id = ?+0 AND id < ?+0 AND ts <= ?+0 ORDER BY id LIMIT ${sqlLimit(fetchLimit)}`
+        )
+        .all(chatId, idUpperBound(chat.through), chat.through) as unknown as [number, number, string][];
       const started = performance.now();
       let done = 0;
       // One row per statement: the budget is checked between rows, because
       // one indexed row can cost milliseconds on a large account.
       while (done < rows.length) {
-        this.deleteRows([rows[done]!], result);
+        const [id, fromMe, keyId] = rows[done]!;
+        this.deleteRow(id, sidOf(fromMe === 1, chat.jid, keyId), result);
         done++;
         if (performance.now() - started > this.c.chunkBudgetMs) break;
       }
-      return rows.length === this.c.chunkSize || done < rows.length;
+      const more = rows.length === fetchLimit || done < rows.length;
+      if (more) fetchLimit = Math.min(this.c.chunkSize, Math.max(8, done < rows.length ? done * 2 : fetchLimit * 2));
+      return more;
     });
     if (result.count > 0) this.c.checkpoint();
     return result;
   }
 
+  /** Fast single-row physical delete without json_each overhead. */
+  private deleteRow(id: number, sid: string, into: BulkDeleteResult): void {
+    const paths = (this.c.arrayStmt("SELECT path FROM media WHERE message_id = ?+0").all(id) as unknown as [string][]).map((r) => r[0]);
+    this.c.run("DELETE FROM messages WHERE id = ?+0", id);
+    if (paths.length > 0) into.mediaPaths.push(...this.released(paths));
+    into.count++;
+    into.sids.push(sid);
+  }
+
   /** Physically removes rows; cascades take reactions, votes, receipts, media rows and embeddings. */
   deleteRows(rows: ReadonlyArray<{ id: number; sid: string }>, into: BulkDeleteResult): void {
     if (rows.length === 0) return;
+    if (rows.length === 1) {
+      this.deleteRow(rows[0]!.id, rows[0]!.sid, into);
+      return;
+    }
     const ids = idsJson(rows.map((row) => row.id));
     const paths = this.c
       .all<{ path: string }>("SELECT path FROM media WHERE message_id IN (SELECT value FROM json_each(?))", ids)
       .map((row) => row.path);
     // A clear is not a retraction: quotes of cleared messages keep their copy, as they do on the phone.
     this.c.run("DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?))", ids);
-    into.mediaPaths.push(...this.released(paths));
+    if (paths.length > 0) into.mediaPaths.push(...this.released(paths));
     into.count += rows.length;
     for (const row of rows) into.sids.push(row.sid);
   }
@@ -1217,53 +1489,94 @@ export class Messages {
    * messages uses instead of three lookups per message. The ids come from a
    * read that already checked they are visible.
    */
-  marksOf(ids: readonly number[]): { reactions: Map<number, Reaction[]>; votes: Map<number, Vote[]>; receipts: Map<number, Receipt[]> } {
+  marksOf(
+    ids: readonly number[],
+    options: { votes?: boolean; receiptsIds?: readonly number[] } = {}
+  ): { reactions: Map<number, Reaction[]>; votes: Map<number, Vote[]>; receipts: Map<number, Receipt[]> } {
     const reactions = new Map<number, Reaction[]>();
     const votes = new Map<number, Vote[]>();
     const receipts = new Map<number, Receipt[]>();
     if (ids.length === 0) return { reactions, votes, receipts };
-    const list = JSON.stringify(ids);
+    const single = ids.length === 1;
+    const list = single ? null : JSON.stringify(ids);
     const push = <T>(map: Map<number, T[]>, id: number, item: T): void => {
       const items = map.get(id);
       if (items === undefined) map.set(id, [item]);
       else items.push(item);
     };
-    for (const row of this.c.all<{ message_id: number; contact_id: number; jid: string | null; emoji: string; ts: number }>(
-      `SELECT r.message_id, r.contact_id, coalesce(k.phone_jid, k.lid) AS jid, r.emoji, r.ts
-       FROM reactions r JOIN contacts k ON k.id = r.contact_id
-       WHERE r.message_id IN (SELECT value FROM json_each(?)) AND r.emoji <> '' ORDER BY r.message_id, r.ts, r.rowid`,
-      list
-    )) {
+    const reactionRows = single
+      ? this.c.all<{ message_id: number; contact_id: number; jid: string | null; emoji: string; ts: number }>(
+          `SELECT r.message_id, r.contact_id, coalesce(k.phone_jid, k.lid) AS jid, r.emoji, r.ts
+           FROM reactions r JOIN contacts k ON k.id = r.contact_id
+           WHERE r.message_id = ?+0 AND r.emoji <> '' ORDER BY r.ts, r.rowid`,
+          ids[0]!
+        )
+      : this.c.all<{ message_id: number; contact_id: number; jid: string | null; emoji: string; ts: number }>(
+          `SELECT r.message_id, r.contact_id, coalesce(k.phone_jid, k.lid) AS jid, r.emoji, r.ts
+           FROM reactions r JOIN contacts k ON k.id = r.contact_id
+           WHERE r.message_id IN (SELECT value FROM json_each(?)) AND r.emoji <> '' ORDER BY r.message_id, r.ts, r.rowid`,
+          list!
+        );
+    for (const row of reactionRows) {
       push(reactions, row.message_id, { contactId: row.contact_id, jid: row.jid, emoji: row.emoji, ts: row.ts });
     }
-    for (const row of this.c.all<{ message_id: number; contact_id: number; jid: string | null; choice: string; ts: number }>(
-      `SELECT v.message_id, v.contact_id, coalesce(k.phone_jid, k.lid) AS jid, v.choice, v.ts
-       FROM votes v JOIN contacts k ON k.id = v.contact_id
-       WHERE v.message_id IN (SELECT value FROM json_each(?)) ORDER BY v.message_id, v.ts, v.rowid`,
-      list
-    )) {
-      push(votes, row.message_id, { contactId: row.contact_id, jid: row.jid, choice: row.choice, ts: row.ts });
+    if (options.votes !== false) {
+      const voteRows = single
+        ? this.c.all<{ message_id: number; contact_id: number; jid: string | null; choice: string; ts: number }>(
+            `SELECT v.message_id, v.contact_id, coalesce(k.phone_jid, k.lid) AS jid, v.choice, v.ts
+             FROM votes v JOIN contacts k ON k.id = v.contact_id
+             WHERE v.message_id = ?+0 ORDER BY v.ts, v.rowid`,
+            ids[0]!
+          )
+        : this.c.all<{ message_id: number; contact_id: number; jid: string | null; choice: string; ts: number }>(
+            `SELECT v.message_id, v.contact_id, coalesce(k.phone_jid, k.lid) AS jid, v.choice, v.ts
+             FROM votes v JOIN contacts k ON k.id = v.contact_id
+             WHERE v.message_id IN (SELECT value FROM json_each(?)) ORDER BY v.message_id, v.ts, v.rowid`,
+            list!
+          );
+      for (const row of voteRows) {
+        push(votes, row.message_id, { contactId: row.contact_id, jid: row.jid, choice: row.choice, ts: row.ts });
+      }
     }
-    for (const row of this.c.all<{
-      message_id: number;
-      contact_id: number;
-      jid: string | null;
-      delivered_at: number | null;
-      read_at: number | null;
-      played_at: number | null;
-    }>(
-      `SELECT r.message_id, r.contact_id, coalesce(k.phone_jid, k.lid) AS jid, r.delivered_at, r.read_at, r.played_at
-       FROM receipts r JOIN contacts k ON k.id = r.contact_id
-       WHERE r.message_id IN (SELECT value FROM json_each(?)) ORDER BY r.message_id, r.contact_id`,
-      list
-    )) {
-      push(receipts, row.message_id, {
-        contactId: row.contact_id,
-        jid: row.jid,
-        deliveredAt: row.delivered_at,
-        readAt: row.read_at,
-        playedAt: row.played_at,
-      });
+    const receiptIds = options.receiptsIds ?? ids;
+    if (receiptIds.length > 0) {
+      const receiptRows =
+        receiptIds.length === 1
+          ? this.c.all<{
+              message_id: number;
+              contact_id: number;
+              jid: string | null;
+              delivered_at: number | null;
+              read_at: number | null;
+              played_at: number | null;
+            }>(
+              `SELECT r.message_id, r.contact_id, coalesce(k.phone_jid, k.lid) AS jid, r.delivered_at, r.read_at, r.played_at
+               FROM receipts r JOIN contacts k ON k.id = r.contact_id
+               WHERE r.message_id = ?+0 ORDER BY r.contact_id`,
+              receiptIds[0]!
+            )
+          : this.c.all<{
+              message_id: number;
+              contact_id: number;
+              jid: string | null;
+              delivered_at: number | null;
+              read_at: number | null;
+              played_at: number | null;
+            }>(
+              `SELECT r.message_id, r.contact_id, coalesce(k.phone_jid, k.lid) AS jid, r.delivered_at, r.read_at, r.played_at
+               FROM receipts r JOIN contacts k ON k.id = r.contact_id
+               WHERE r.message_id IN (SELECT value FROM json_each(?)) ORDER BY r.message_id, r.contact_id`,
+              receiptIds === ids && list !== null ? list : JSON.stringify(receiptIds)
+            );
+      for (const row of receiptRows) {
+        push(receipts, row.message_id, {
+          contactId: row.contact_id,
+          jid: row.jid,
+          deliveredAt: row.delivered_at,
+          readAt: row.read_at,
+          playedAt: row.played_at,
+        });
+      }
     }
     return { reactions, votes, receipts };
   }
@@ -1307,6 +1620,21 @@ export class Messages {
     return this.c
       .all<{ path: string; created_at: number }>("SELECT path, created_at FROM media WHERE kind = ? ORDER BY created_at, path", kind)
       .map((row) => ({ path: row.path, createdAt: row.created_at }));
+  }
+
+  /** Paths of preview files currently attached to visible messages, in one query. */
+  visiblePreviewPaths(): Set<string> {
+    const out = new Set<string>();
+    const rows = this.c
+      .arrayStmt(
+        `SELECT md.path FROM media md
+         CROSS JOIN messages m ON m.id = md.message_id
+         CROSS JOIN chats c ON c.id = m.chat_id
+         WHERE md.kind = 'preview' AND ${VISIBLE}`
+      )
+      .all(this.c.now()) as unknown as [string][];
+    for (const row of rows) out.add(row[0]);
+    return out;
   }
 
   /**
@@ -1367,32 +1695,94 @@ export class Messages {
   }
 
   /** A message by any sid spelling; tombstones and expired rows only when asked for. */
-  get(sid: string, options: { includeHidden?: boolean } = {}): StoredMessage | null {
+  get(sid: string, options: { includeHidden?: boolean; light?: boolean } = {}): StoredMessage | null {
+    const parsed = parseSid(sid);
+    if (parsed === null) return null;
+    const includeHidden = options.includeHidden === true;
+    const light = options.light === true;
+    if (parsed.fromMe !== null && !this.c.hasMergingChats()) {
+      const normalized = normalizeJid(parsed.chatJid);
+      const canonical = chatKindOf(normalized) === "direct" ? this.identity.canonicalJid(normalized) : normalized;
+      const simpleContacts = !this.c.hasMergingContacts();
+      const rawCol = light ? "NULL AS raw" : "m.raw";
+      const cols = simpleContacts
+        ? (light ? MESSAGE_COLUMNS_SIMPLE_LIGHT : MESSAGE_COLUMNS_SIMPLE)
+        : `m.id, c.id AS chat_id, c.jid AS chat_jid,
+           (CASE WHEN m.from_me = 1 THEN 'true' ELSE 'false' END) || '_' || c.jid || '_' || m.key_id AS sid,
+           m.key_id, m.from_me, coalesce(sk.id, s.id) AS sender_id,
+           coalesce(s.phone_jid, s.lid, sk.phone_jid, sk.lid) AS sender_jid, m.ts, m.type, m.quoted_sid, m.status, m.edited_at,
+           m.expires_at, m.deleted_at, m.text, m.transcript, m.transcript_info, m.ocr_text, m.doc_text, ${rawCol}, m.flags`;
+      const contactJoins = simpleContacts
+        ? "LEFT JOIN contacts s ON s.id = m.sender_id"
+        : "LEFT JOIN contacts s ON s.id = m.sender_id LEFT JOIN contacts sk ON sk.id = s.merged_into";
+      const from = `chats c JOIN messages m ON m.chat_id = c.id AND m.from_me = ?+0 AND m.key_id = ?||'' ${contactJoins}`;
+      const row = includeHidden
+        ? this.c.get<MessageRow>(`SELECT ${cols} FROM ${from} WHERE c.jid = ?||''`, parsed.fromMe ? 1 : 0, parsed.keyId, canonical)
+        : this.c.get<MessageRow>(
+            `SELECT ${cols} FROM ${from} WHERE c.jid = ?||'' AND ${VISIBLE}`,
+            parsed.fromMe ? 1 : 0,
+            parsed.keyId,
+            canonical,
+            this.c.now()
+          );
+      if (row !== undefined) return messageFromRow(row);
+      if (canonical === normalized) return null;
+    }
     const key = this.identity.findMessage(sid);
     if (key === null) return null;
-    const row =
-      options.includeHidden === true
-        ? this.c.get<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM} WHERE m.id = ?`, key.id)
-        : this.c.get<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM} WHERE m.id = ? AND ${VISIBLE}`, key.id, this.c.now());
+    const cols = light ? MESSAGE_COLUMNS_LIGHT : MESSAGE_COLUMNS;
+    const row = includeHidden
+      ? this.c.get<MessageRow>(`SELECT ${cols} FROM ${MESSAGE_FROM} WHERE m.id = ?+0`, key.id)
+      : this.c.get<MessageRow>(`SELECT ${cols} FROM ${MESSAGE_FROM} WHERE m.id = ?+0 AND ${VISIBLE}`, key.id, this.c.now());
     return row === undefined ? null : messageFromRow(row);
   }
 
+  private chatScope(chatJid: string): { chat: ChatMeta; family: number[] } | null {
+    const chat = this.identity.chatMeta(chatJid);
+    if (chat === null) return null;
+    return { chat, family: this.identity.chatIdsOf(chat) };
+  }
+
+  private singleChatFrom(simpleContacts: boolean): string {
+    return simpleContacts
+      ? "messages m LEFT JOIN contacts s ON s.id = m.sender_id"
+      : "messages m LEFT JOIN contacts s ON s.id = m.sender_id LEFT JOIN contacts sk ON sk.id = s.merged_into";
+  }
+
+  private messageReadParts(light: boolean): { cols: string; from: string } {
+    const simple = !this.c.hasMergingChats() && !this.c.hasMergingContacts();
+    if (simple) {
+      return {
+        cols: light ? MESSAGE_COLUMNS_SIMPLE_LIGHT : MESSAGE_COLUMNS_SIMPLE,
+        from: MESSAGE_FROM_SIMPLE,
+      };
+    }
+    return {
+      cols: light ? MESSAGE_COLUMNS_LIGHT : MESSAGE_COLUMNS,
+      from: MESSAGE_FROM,
+    };
+  }
+
   /** Visible messages by id, newest first. */
-  byIds(ids: readonly number[], options: { chatJid?: string } = {}): StoredMessage[] {
+  byIds(ids: readonly number[], options: { chatJid?: string; light?: boolean } = {}): StoredMessage[] {
     if (ids.length === 0) return [];
+    const { cols, from } = this.messageReadParts(options.light === true);
+    if (ids.length === 1 && options.chatJid === undefined) {
+      const row = this.c.get<MessageRow>(`SELECT ${cols} FROM ${from} WHERE m.id = ?+0 AND ${VISIBLE}`, ids[0]!, this.c.now());
+      return row === undefined ? [] : [messageFromRow(row)];
+    }
     let scope = { sql: "", params: [] as Array<number | string> };
     let once = { sql: "", params: [] as Array<number | string> };
     if (options.chatJid !== undefined) {
-      const chat = this.identity.chat(options.chatJid);
-      if (chat === null) return [];
-      const family = this.identity.chatIdsOf(chat);
-      const inChat = chatCondition(family);
+      const resolved = this.chatScope(options.chatJid);
+      if (resolved === null) return [];
+      const inChat = chatCondition(resolved.family);
       scope = { sql: `AND ${inChat.sql}`, params: inChat.params };
-      once = foldTwinCondition(family, chat.id);
+      once = foldTwinCondition(resolved.family, resolved.chat.id);
     }
     return this.c
       .all<MessageRow>(
-        `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
+        `SELECT ${cols} FROM ${from}
          WHERE m.id IN (SELECT value FROM json_each(?)) AND ${VISIBLE} ${scope.sql} ${once.sql} ORDER BY m.id DESC`,
         idsJson(ids),
         this.c.now(),
@@ -1402,47 +1792,99 @@ export class Messages {
       .map(messageFromRow);
   }
 
+  /** Visible messages by id omitting raw protobuf blobs, newest first. */
+  byIdsLight(ids: readonly number[], options: { chatJid?: string } = {}): StoredMessage[] {
+    return this.byIds(ids, { ...options, light: true });
+  }
+
   /** One page of a chat, newest first; `before` is the previous page's nextBefore. */
-  chatPage(chatJid: string, options: { before?: number; limit: number; since?: number }): Page<StoredMessage> {
+  chatPage(chatJid: string, options: { before?: number; limit: number; since?: number; light?: boolean }): Page<StoredMessage> {
     const limit = clampLimit(options.limit);
-    const chat = this.identity.chat(chatJid);
-    if (chat === null) return { items: [], hasMore: false, nextBefore: null };
-    const family = this.identity.chatIdsOf(chat);
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return { items: [], hasMore: false, nextBefore: null };
+    const { chat, family } = resolved;
+    const since = options.since === undefined ? null : checkTimestamp(options.since, "since");
+    const light = options.light === true;
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const lower = Math.max(since === null ? 0 : idLowerBound(since), cleared > 0 ? idLowerBound(cleared) : 0);
+      const simpleContacts = !this.c.hasMergingContacts();
+      const cols = simpleContacts
+        ? (light ? SINGLE_CHAT_SIMPLE_COLUMNS_LIGHT : SINGLE_CHAT_SIMPLE_COLUMNS)
+        : (light ? SINGLE_CHAT_COLUMNS_LIGHT : SINGLE_CHAT_COLUMNS);
+      const rows = this.c.all<SingleChatMessageRow>(
+        `SELECT ${cols} FROM ${this.singleChatFrom(simpleContacts)}
+         WHERE m.chat_id = ?+0 AND m.id < ?+0 AND m.id >= ?+0 AND m.ts >= ?+0 AND m.ts > ?+0
+           AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0)
+         ORDER BY m.id DESC LIMIT ${sqlLimit(limit + 1)}`,
+        chat.id,
+        options.before ?? NO_UPPER_BOUND,
+        lower,
+        since ?? 0,
+        cleared,
+        this.c.now()
+      );
+      return pageOfSingleChatRows(rows, chat.id, chat.jid, limit);
+    }
     const inChat = chatCondition(family);
     const once = foldTwinCondition(family, chat.id);
-    const since = options.since === undefined ? null : checkTimestamp(options.since, "since");
     const rows = this.c.all<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
-       WHERE ${inChat.sql} AND m.id < ? AND m.id >= ? AND m.ts >= ? AND ${VISIBLE} ${once.sql} ORDER BY m.id DESC LIMIT ?`,
+      `SELECT ${light ? MESSAGE_COLUMNS_LIGHT : MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
+       WHERE ${inChat.sql} AND m.id < ?+0 AND m.id >= ?+0 AND m.ts >= ?+0 AND ${VISIBLE} ${once.sql} ORDER BY m.id DESC LIMIT ${sqlLimit(limit + 1)}`,
       ...inChat.params,
       options.before ?? NO_UPPER_BOUND,
       since === null ? 0 : idLowerBound(since),
       since ?? 0,
       this.c.now(),
-      ...once.params,
-      limit + 1
+      ...once.params
     );
-    return pageOf(rows.map(messageFromRow), limit);
+    return pageOfRows(rows, limit);
   }
 
   /** One page of a chat, oldest first; `after` is the exclusive lower id bound from the previous page. */
   chatPageForward(
     chatJid: string,
-    options: { after?: number; before?: number; limit: number; since?: number; until?: number }
+    options: { after?: number; before?: number; limit: number; since?: number; until?: number; light?: boolean }
   ): { items: StoredMessage[]; hasMore: boolean; nextAfter: number | null } {
     const limit = clampLimit(options.limit);
-    const chat = this.identity.chat(chatJid);
-    if (chat === null) return { items: [], hasMore: false, nextAfter: null };
-    const family = this.identity.chatIdsOf(chat);
-    const inChat = chatCondition(family);
-    const once = foldTwinCondition(family, chat.id);
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return { items: [], hasMore: false, nextAfter: null };
+    const { chat, family } = resolved;
     const since = options.since === undefined ? null : checkTimestamp(options.since, "since");
     const until = options.until === undefined ? null : checkTimestamp(options.until, "until");
-    const lower = since === null ? 0 : idLowerBound(since);
     const upper = Math.min(options.before ?? NO_UPPER_BOUND, until === null ? NO_UPPER_BOUND : idUpperBound(until));
+    const light = options.light === true;
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const lower = Math.max(since === null ? 0 : idLowerBound(since), cleared > 0 ? idLowerBound(cleared) : 0);
+      const simpleContacts = !this.c.hasMergingContacts();
+      const cols = simpleContacts
+        ? (light ? SINGLE_CHAT_SIMPLE_COLUMNS_LIGHT : SINGLE_CHAT_SIMPLE_COLUMNS)
+        : (light ? SINGLE_CHAT_COLUMNS_LIGHT : SINGLE_CHAT_COLUMNS);
+      const rows = this.c.all<SingleChatMessageRow>(
+        `SELECT ${cols} FROM ${this.singleChatFrom(simpleContacts)}
+         WHERE m.chat_id = ?+0 AND m.id > ?+0 AND m.id >= ?+0 AND m.id < ?+0 AND m.ts >= ?+0 AND m.ts > ?+0 AND m.ts <= ?+0
+           AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0)
+         ORDER BY m.id ASC LIMIT ${sqlLimit(limit + 1)}`,
+        chat.id,
+        options.after ?? -1,
+        lower,
+        upper,
+        since ?? 0,
+        cleared,
+        until ?? NO_UPPER_BOUND,
+        this.c.now()
+      );
+      const hasMore = rows.length > limit;
+      const items = (hasMore ? rows.slice(0, limit) : rows).map((row) => singleChatMessageFromRow(row, chat.id, chat.jid));
+      return { items, hasMore, nextAfter: hasMore ? items[items.length - 1]!.id : null };
+    }
+    const inChat = chatCondition(family);
+    const once = foldTwinCondition(family, chat.id);
+    const lower = since === null ? 0 : idLowerBound(since);
     const rows = this.c.all<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
-       WHERE ${inChat.sql} AND m.id > ? AND m.id >= ? AND m.id < ? AND m.ts >= ? AND m.ts <= ? AND ${VISIBLE} ${once.sql} ORDER BY m.id ASC LIMIT ?`,
+      `SELECT ${light ? MESSAGE_COLUMNS_LIGHT : MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
+       WHERE ${inChat.sql} AND m.id > ?+0 AND m.id >= ?+0 AND m.id < ?+0 AND m.ts >= ?+0 AND m.ts <= ?+0 AND ${VISIBLE} ${once.sql} ORDER BY m.id ASC LIMIT ${sqlLimit(limit + 1)}`,
       ...inChat.params,
       options.after ?? -1,
       lower,
@@ -1450,8 +1892,7 @@ export class Messages {
       since ?? 0,
       until ?? NO_UPPER_BOUND,
       this.c.now(),
-      ...once.params,
-      limit + 1
+      ...once.params
     );
     const hasMore = rows.length > limit;
     const items = (hasMore ? rows.slice(0, limit) : rows).map(messageFromRow);
@@ -1557,25 +1998,210 @@ export class Messages {
    */
   chatRefs(chatJid: string, options: { before?: number; limit: number; since?: number }): Page<MessageRefRow> {
     const limit = clampLimit(options.limit);
-    const chat = this.identity.chat(chatJid);
-    if (chat === null) return { items: [], hasMore: false, nextBefore: null };
-    const family = this.identity.chatIdsOf(chat);
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return { items: [], hasMore: false, nextBefore: null };
+    const { chat, family } = resolved;
+    const since = options.since === undefined ? null : checkTimestamp(options.since, "since");
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const lower = Math.max(since === null ? 0 : idLowerBound(since), cleared > 0 ? idLowerBound(cleared) : 0);
+      const rows = this.c
+        .arrayStmt(
+          `SELECT id, key_id, from_me, ts, type FROM messages
+           WHERE chat_id = ?+0 AND id < ?+0 AND id >= ?+0 AND ts >= ?+0 AND ts > ?+0
+             AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?+0)
+           ORDER BY id DESC LIMIT ${sqlLimit(limit + 1)}`
+        )
+        .all(chat.id, options.before ?? NO_UPPER_BOUND, lower, since ?? 0, cleared, this.c.now()) as unknown as [
+        number,
+        string,
+        number,
+        number,
+        string,
+      ][];
+      const hasMore = rows.length > limit;
+      const kept = hasMore ? rows.slice(0, limit) : rows;
+      const items = kept.map(([id, keyId, fromMe, ts, type]) => ({ id, keyId, fromMe: fromMe === 1, ts, type }));
+      return { items, hasMore, nextBefore: hasMore ? items[items.length - 1]!.id : null };
+    }
     const inChat = chatCondition(family);
     const once = foldTwinCondition(family, chat.id);
-    const since = options.since === undefined ? null : checkTimestamp(options.since, "since");
-    const rows = this.c.all<{ id: number; key_id: string; from_me: number; ts: number; type: string }>(
-      `SELECT m.id, m.key_id, m.from_me, m.ts, m.type FROM ${MESSAGE_FROM}
-       WHERE ${inChat.sql} AND m.id < ? AND m.id >= ? AND m.ts >= ? AND ${VISIBLE} ${once.sql} ORDER BY m.id DESC LIMIT ${sqlLimit(limit + 1)}`,
-      ...inChat.params,
-      options.before ?? NO_UPPER_BOUND,
-      since === null ? 0 : idLowerBound(since),
-      since ?? 0,
-      this.c.now(),
-      ...once.params
-    );
+    const rows = this.c
+      .arrayStmt(
+        `SELECT m.id, m.key_id, m.from_me, m.ts, m.type FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+         WHERE ${inChat.sql} AND m.id < ?+0 AND m.id >= ?+0 AND m.ts >= ?+0 AND ${VISIBLE} ${once.sql}
+         ORDER BY m.id DESC LIMIT ${sqlLimit(limit + 1)}`
+      )
+      .all(
+        ...inChat.params,
+        options.before ?? NO_UPPER_BOUND,
+        since === null ? 0 : idLowerBound(since),
+        since ?? 0,
+        this.c.now(),
+        ...once.params
+      ) as unknown as [number, string, number, number, string][];
     const hasMore = rows.length > limit;
-    const items = (hasMore ? rows.slice(0, limit) : rows).map((row) => ({ id: row.id, keyId: row.key_id, fromMe: row.from_me === 1, ts: row.ts, type: row.type }));
+    const kept = hasMore ? rows.slice(0, limit) : rows;
+    const items = kept.map(([id, keyId, fromMe, ts, type]) => ({ id, keyId, fromMe: fromMe === 1, ts, type }));
     return { items, hasMore, nextBefore: hasMore ? items[items.length - 1]!.id : null };
+  }
+
+  /**
+   * Batched recent-message cursor refs for eligible chats in `[since, ∞)`, newest first per chat.
+   * Uses a single sequential PK scan when no chats are folding and the eligible set is broad,
+   * falling back seamlessly to per-chat `(chat_id, id)` index scans if wasted rows exceed a cap
+   * or the eligible set is tiny. Returns null when chats are mid-fold so the caller falls back to chatRefs.
+   */
+  recentRefsSince(
+    chats: ReadonlyArray<{ id: number; jid: string; clearedThroughTs: number | null }>,
+    since: number,
+    perChatCap: number,
+    options: { includeSystem: boolean; types: ReadonlySet<string> | null }
+  ): Array<{ chatId: number; jid: string; lastTs: number; ids: Array<{ id: number; key: string; from_me: boolean }> }> | null {
+    if (chats.length === 0) return [];
+    if (this.c.hasMergingChats()) return null;
+    const floorTs = checkTimestamp(since, "since");
+    const floorId = idLowerBound(floorTs);
+    const now = this.c.now();
+    const includeSystem = options.includeSystem;
+    const wanted = options.types;
+
+    interface Bucket {
+      chatId: number;
+      jid: string;
+      cleared: number;
+      seen: number;
+      lastTs: number;
+      ids: Array<{ id: number; key: string; from_me: boolean }>;
+    }
+    const buckets = new Map<number, Bucket>();
+    for (const chat of chats) {
+      buckets.set(chat.id, {
+        chatId: chat.id,
+        jid: chat.jid,
+        cleared: chat.clearedThroughTs ?? 0,
+        seen: 0,
+        lastTs: -1,
+        ids: [],
+      });
+    }
+
+    let remaining = buckets.size;
+    let handoffBefore = NO_UPPER_BOUND;
+    const usePkScan = buckets.size > 4;
+
+    if (usePkScan) {
+      let wasted = 0;
+      const WASTED_LIMIT = 8_192;
+      const stmt = this.c.arrayStmt(
+        `SELECT chat_id, id, key_id, from_me, ts, type FROM messages
+         WHERE id >= ?+0 AND ts >= ?+0 AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?+0)
+         ORDER BY id DESC`
+      );
+      for (const row of stmt.iterate(floorId, floorTs, now) as IterableIterator<
+        [number, number, string, number, number, string]
+      >) {
+        const bucket = buckets.get(row[0]);
+        if (bucket === undefined) {
+          if (++wasted > WASTED_LIMIT) {
+            handoffBefore = row[1];
+            break;
+          }
+          continue;
+        }
+        const ts = row[4];
+        if (bucket.seen >= perChatCap || ts <= bucket.cleared) {
+          if (++wasted > WASTED_LIMIT) {
+            handoffBefore = row[1];
+            break;
+          }
+          continue;
+        }
+        bucket.seen++;
+        if (bucket.seen === perChatCap) remaining--;
+        const type = row[5];
+        if ((includeSystem || type !== "system") && (wanted === null || wanted.has(type))) {
+          if (bucket.lastTs === -1) bucket.lastTs = ts;
+          bucket.ids.push({ id: row[1], key: row[2], from_me: row[3] === 1 });
+        }
+        if (remaining === 0) break;
+      }
+    }
+
+    if (!usePkScan || (handoffBefore !== NO_UPPER_BOUND && remaining > 0)) {
+      const cap = Math.max(1, Math.floor(perChatCap));
+      const stmt = this.c.arrayStmt(
+        `SELECT id, key_id, from_me, ts, type FROM messages
+         WHERE chat_id = ?+0 AND id < ?+0 AND id >= ?+0 AND ts >= ?+0 AND ts > ?+0
+           AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?+0)
+         ORDER BY id DESC LIMIT ${sqlLimit(cap)}`
+      );
+      for (const bucket of buckets.values()) {
+        if (bucket.seen >= perChatCap) continue;
+        const lower = Math.max(floorId, bucket.cleared > 0 ? idLowerBound(bucket.cleared) : 0);
+        for (const row of stmt.iterate(bucket.chatId, handoffBefore, lower, floorTs, bucket.cleared, now) as IterableIterator<
+          [number, string, number, number, string]
+        >) {
+          bucket.seen++;
+          const type = row[4];
+          if ((includeSystem || type !== "system") && (wanted === null || wanted.has(type))) {
+            if (bucket.lastTs === -1) bucket.lastTs = row[3];
+            bucket.ids.push({ id: row[0], key: row[1], from_me: row[2] === 1 });
+          }
+          if (bucket.seen >= perChatCap) break;
+        }
+      }
+    }
+
+    const out: Array<{ chatId: number; jid: string; lastTs: number; ids: Array<{ id: number; key: string; from_me: boolean }> }> = [];
+    for (const bucket of buckets.values()) {
+      if (bucket.ids.length > 0) {
+        out.push({ chatId: bucket.chatId, jid: bucket.jid, lastTs: bucket.lastTs, ids: bucket.ids });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Whether `chatJid` has any visible inbound message among its newest 200 messages,
+   * without reading protobuf blobs or joining contacts.
+   */
+  hasInbound(chatJid: string, window = 200): boolean {
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return false;
+    const { chat, family } = resolved;
+    const cap = clampLimit(window);
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const lower = cleared > 0 ? idLowerBound(cleared) : 0;
+      return (
+        this.c.get(
+          `SELECT 1 FROM (
+             SELECT from_me FROM messages
+             WHERE chat_id = ?+0 AND id >= ?+0 AND ts > ?+0 AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?+0)
+             ORDER BY id DESC LIMIT ${sqlLimit(cap)}
+           ) WHERE from_me = 0 LIMIT 1`,
+          chat.id,
+          lower,
+          cleared,
+          this.c.now()
+        ) !== undefined
+      );
+    }
+    const inChat = chatCondition(family);
+    const once = foldTwinCondition(family, chat.id);
+    return (
+      this.c.get(
+        `SELECT 1 FROM (
+           SELECT m.from_me FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+           WHERE ${inChat.sql} AND ${VISIBLE} ${once.sql}
+           ORDER BY m.id DESC LIMIT ${sqlLimit(cap)}
+         ) WHERE from_me = 0 LIMIT 1`,
+        ...inChat.params,
+        this.c.now(),
+        ...once.params
+      ) !== undefined
+    );
   }
 
   /**
@@ -1584,26 +2210,68 @@ export class Messages {
    * Folds, tombstones, expiry and clear barriers have the same meaning here
    * as on a chat page. The anchor is read again, not trusted from a search.
    */
-  around(sid: string, options: { radius?: number; spanMs?: number; since?: number; until?: number } = {}): StoredMessage[] {
-    const anchor = this.get(sid);
+  around(sid: string, options: { radius?: number; spanMs?: number; since?: number; until?: number; light?: boolean } = {}): StoredMessage[] {
+    const light = options.light === true;
+    const anchor = this.get(sid, { light });
     if (anchor === null) return [];
-    const chat = this.identity.chat(anchor.chatJid);
-    if (chat === null) return [];
+    const resolved = this.chatScope(anchor.chatJid);
+    if (resolved === null) return [];
+    const { chat, family } = resolved;
     const radius = Math.max(0, Math.min(3, Math.floor(options.radius ?? 3)));
     const span = Math.max(0, Math.min(30 * 60_000, options.spanMs ?? 15 * 60_000));
     const since = Math.max(options.since ?? 0, anchor.ts - span);
     const until = Math.min(options.until ?? NO_UPPER_BOUND, anchor.ts + span);
     if (anchor.ts < since || anchor.ts > until) return [];
-    const family = this.identity.chatIdsOf(chat);
+    if (radius === 0) return [anchor];
+    const now = this.c.now();
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const lower = Math.max(idLowerBound(since), cleared > 0 ? idLowerBound(cleared) : 0);
+      const upper = idUpperBound(until);
+      const simpleContacts = !this.c.hasMergingContacts();
+      const cols = simpleContacts
+        ? (light ? SINGLE_CHAT_SIMPLE_COLUMNS_LIGHT : SINGLE_CHAT_SIMPLE_COLUMNS)
+        : (light ? SINGLE_CHAT_COLUMNS_LIGHT : SINGLE_CHAT_COLUMNS);
+      const from = this.singleChatFrom(simpleContacts);
+      const side = (older: boolean): StoredMessage[] =>
+        this.c
+          .all<SingleChatMessageRow>(
+            `SELECT ${cols} FROM ${from}
+             WHERE m.chat_id = ?+0 AND m.id ${older ? "<" : ">"} ?+0 AND m.id >= ?+0 AND m.id < ?+0
+               AND m.ts >= ?+0 AND m.ts > ?+0 AND m.ts <= ?+0
+               AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0)
+             ORDER BY m.id ${older ? "DESC" : "ASC"} LIMIT ${sqlLimit(radius)}`,
+            chat.id,
+            anchor.id,
+            lower,
+            upper,
+            since,
+            cleared,
+            until,
+            now
+          )
+          .map((row) => singleChatMessageFromRow(row, chat.id, chat.jid));
+      return [...side(true).reverse(), anchor, ...side(false)];
+    }
     const inChat = chatCondition(family);
     const once = foldTwinCondition(family, chat.id);
-    const side = (older: boolean): StoredMessage[] => this.c.all<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
-       WHERE ${inChat.sql} AND m.id ${older ? "<" : ">"} ? AND m.id >= ? AND m.id < ?
-         AND m.ts >= ? AND m.ts <= ? AND ${VISIBLE} ${once.sql}
-       ORDER BY m.id ${older ? "DESC" : "ASC"} LIMIT ?`,
-      ...inChat.params, anchor.id, idLowerBound(since), idUpperBound(until), since, until, this.c.now(), ...once.params, radius
-    ).map(messageFromRow);
+    const side = (older: boolean): StoredMessage[] =>
+      this.c
+        .all<MessageRow>(
+          `SELECT ${light ? MESSAGE_COLUMNS_LIGHT : MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
+           WHERE ${inChat.sql} AND m.id ${older ? "<" : ">"} ?+0 AND m.id >= ?+0 AND m.id < ?+0
+             AND m.ts >= ?+0 AND m.ts <= ?+0 AND ${VISIBLE} ${once.sql}
+           ORDER BY m.id ${older ? "DESC" : "ASC"} LIMIT ${sqlLimit(radius)}`,
+          ...inChat.params,
+          anchor.id,
+          idLowerBound(since),
+          idUpperBound(until),
+          since,
+          until,
+          now,
+          ...once.params
+        )
+        .map(messageFromRow);
     return [...side(true).reverse(), anchor, ...side(false)];
   }
 
@@ -1612,24 +2280,58 @@ export class Messages {
    * first and at most `limit`: what a search hit's chat said later. Same
    * folds, tombstones and barriers as `around`; never asks the phone.
    */
-  later(sid: string, options: { limit: number; since?: number; until?: number }): StoredMessage[] {
-    const anchor = this.get(sid);
+  later(sid: string, options: { limit: number; since?: number; until?: number; light?: boolean }): StoredMessage[] {
+    const light = options.light === true;
+    const anchor = this.get(sid, { light });
     if (anchor === null) return [];
-    const chat = this.identity.chat(anchor.chatJid);
-    if (chat === null) return [];
+    const resolved = this.chatScope(anchor.chatJid);
+    if (resolved === null) return [];
+    const { chat, family } = resolved;
     const since = Math.max(options.since ?? 0, anchor.ts);
     const until = options.until ?? NO_UPPER_BOUND;
     if (since > until) return [];
-    const family = this.identity.chatIdsOf(chat);
+    const limit = clampLimit(options.limit);
+    const now = this.c.now();
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const simpleContacts = !this.c.hasMergingContacts();
+      const cols = simpleContacts
+        ? (light ? SINGLE_CHAT_SIMPLE_COLUMNS_LIGHT : SINGLE_CHAT_SIMPLE_COLUMNS)
+        : (light ? SINGLE_CHAT_COLUMNS_LIGHT : SINGLE_CHAT_COLUMNS);
+      return this.c
+        .all<SingleChatMessageRow>(
+          `SELECT ${cols} FROM ${this.singleChatFrom(simpleContacts)}
+           WHERE m.chat_id = ?+0 AND m.id > ?+0 AND m.id < ?+0
+             AND m.ts >= ?+0 AND m.ts > ?+0 AND m.ts <= ?+0
+             AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0)
+           ORDER BY m.id DESC LIMIT ${sqlLimit(limit)}`,
+          chat.id,
+          anchor.id,
+          idUpperBound(until),
+          since,
+          cleared,
+          until,
+          now
+        )
+        .map((row) => singleChatMessageFromRow(row, chat.id, chat.jid));
+    }
     const inChat = chatCondition(family);
     const once = foldTwinCondition(family, chat.id);
-    return this.c.all<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
-       WHERE ${inChat.sql} AND m.id > ? AND m.id < ?
-         AND m.ts >= ? AND m.ts <= ? AND ${VISIBLE} ${once.sql}
-       ORDER BY m.id DESC LIMIT ?`,
-      ...inChat.params, anchor.id, idUpperBound(until), since, until, this.c.now(), ...once.params, clampLimit(options.limit)
-    ).map(messageFromRow);
+    return this.c
+      .all<MessageRow>(
+        `SELECT ${light ? MESSAGE_COLUMNS_LIGHT : MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
+         WHERE ${inChat.sql} AND m.id > ?+0 AND m.id < ?+0
+           AND m.ts >= ?+0 AND m.ts <= ?+0 AND ${VISIBLE} ${once.sql}
+         ORDER BY m.id DESC LIMIT ${sqlLimit(limit)}`,
+        ...inChat.params,
+        anchor.id,
+        idUpperBound(until),
+        since,
+        until,
+        now,
+        ...once.params
+      )
+      .map(messageFromRow);
   }
 
   /** Messages across every chat since a time, newest first, walked straight off the primary key. */
@@ -1643,24 +2345,35 @@ export class Messages {
     const limit = clampLimit(options.limit);
     const upper = Math.min(options.before ?? NO_UPPER_BOUND, options.until === undefined ? NO_UPPER_BOUND : idUpperBound(options.until));
     const excluded = options.excludeKinds ?? [];
-    const kindFilter = excluded.length === 0 ? "" : "AND c.kind NOT IN (SELECT value FROM json_each(?))";
-    const params = [idLowerBound(options.since), upper, options.since, options.until ?? NO_UPPER_BOUND, this.c.now()];
+    const kindFilter =
+      excluded.length === 0
+        ? ""
+        : excluded.length === 1
+          ? "AND c.kind <> ?||''"
+          : "AND c.kind NOT IN (SELECT value FROM json_each(?))";
+    const kindParams = excluded.length === 0 ? [] : excluded.length === 1 ? [excluded[0]!] : [JSON.stringify(excluded)];
+    const { cols, from } = this.messageReadParts(false);
     const rows = this.c.all<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM}
-       WHERE m.id >= ? AND m.id < ? AND m.ts >= ? AND m.ts <= ? AND ${VISIBLE} ${kindFilter}
-       ORDER BY m.id DESC LIMIT ?`,
-      ...params,
-      ...(excluded.length === 0 ? [] : [JSON.stringify(excluded)]),
-      limit + 1
+      `SELECT ${cols} FROM ${from}
+       WHERE m.id >= ?+0 AND m.id < ?+0 AND m.ts >= ?+0 AND m.ts <= ?+0 AND ${VISIBLE} ${kindFilter}
+       ORDER BY m.id DESC LIMIT ${sqlLimit(limit + 1)}`,
+      idLowerBound(options.since),
+      upper,
+      options.since,
+      options.until ?? NO_UPPER_BOUND,
+      this.c.now(),
+      ...kindParams
     );
-    return pageOf(rows.map(messageFromRow), limit);
+    return pageOfRows(rows, limit);
   }
 
   /** The newest visible message of a chat, walked back from the end of its index range. */
   lastVisible(chatId: number): StoredMessage | null {
-    const inChat = chatCondition(this.c.all<{ id: number }>("SELECT id FROM chats WHERE id = ? OR merged_into = ?", chatId, chatId).map((r) => r.id));
+    const family = this.identity.chatIdsOf({ id: chatId });
+    const inChat = chatCondition(family);
+    const { cols, from } = this.messageReadParts(false);
     const row = this.c.get<MessageRow>(
-      `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM} WHERE ${inChat.sql} AND ${VISIBLE} ORDER BY m.id DESC LIMIT 1`,
+      `SELECT ${cols} FROM ${from} WHERE ${inChat.sql} AND ${VISIBLE} ORDER BY m.id DESC LIMIT 1`,
       ...inChat.params,
       this.c.now()
     );
@@ -1689,23 +2402,25 @@ export class Messages {
     const archived = options.includeArchived === false ? "AND ch.archived = 0" : "";
     const rows = this.c.all<ChatRow & { m_id: number | null }>(
       `SELECT ch.*, ch.last_message_id AS m_id FROM chats ch INDEXED BY chats_recent
-       WHERE ch.last_ts IS NOT NULL AND ch.merged_into IS NULL AND (ch.last_ts < ? OR (ch.last_ts = ? AND ch.id < ?)) ${archived}
-       ORDER BY ch.last_ts DESC, ch.id DESC LIMIT ?`,
+       WHERE ch.last_ts IS NOT NULL AND ch.merged_into IS NULL AND (ch.last_ts, ch.id) < (?+0, ?+0) ${archived}
+       ORDER BY ch.last_ts DESC, ch.id DESC LIMIT ${sqlLimit(limit + 1)}`,
       cursor?.lastTs ?? NO_UPPER_BOUND,
-      cursor?.lastTs ?? NO_UPPER_BOUND,
-      cursor?.id ?? NO_UPPER_BOUND,
-      limit + 1
+      cursor?.id ?? NO_UPPER_BOUND
     );
     const hasMore = rows.length > limit;
     const kept = hasMore ? rows.slice(0, limit) : rows;
-    const lasts = new Map(
-      this.c
-        .all<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM} WHERE m.id IN (SELECT value FROM json_each(?))`,
-          idsJson(kept.flatMap((row) => (row.m_id === null ? [] : [row.m_id])))
-        )
-        .map((row) => [row.id, row])
-    );
+    const mIds: number[] = [];
+    for (const row of kept) if (row.m_id !== null) mIds.push(row.m_id);
+    const lasts = new Map<number, MessageRow>();
+    if (mIds.length > 0) {
+      const { cols, from } = this.messageReadParts(false);
+      for (const row of this.c.all<MessageRow>(
+        `SELECT ${cols} FROM ${from} WHERE m.id IN (SELECT value FROM json_each(?))`,
+        idsJson(mIds)
+      )) {
+        lasts.set(row.id, row);
+      }
+    }
     const items = kept.map((row) => {
       const chat = chatFromRow(row);
       return { chat, last: this.lastOf(chat, row.m_id === null ? undefined : lasts.get(row.m_id)) };
@@ -1740,51 +2455,87 @@ export class Messages {
   }): { items: WaitingCandidate[]; next: ChatCursor | null } {
     const limit = clampLimit(options.limit);
     const kinds = options.kinds ?? ["direct", "group"];
+    if (kinds.length === 0) return { items: [], next: null };
     const archived = options.includeArchived === true ? "" : "AND ch.archived = 0";
+    const kindSql =
+      kinds.length === 1
+        ? "AND ch.kind = ?||''"
+        : kinds.length === 2
+          ? "AND ch.kind IN (?||'', ?||'')"
+          : "AND ch.kind IN (SELECT value FROM json_each(?))";
+    const kindParams: string[] = kinds.length <= 2 ? [...kinds] : [JSON.stringify(kinds)];
+    const merging = this.c.hasMergingChats();
     // A mark covers the chat until the other side writes again after its ask:
     // walked up each chat's (chat_id, id) index from the ask, or from the
     // mark's own second when it names no message.
     const handled =
       options.includeHandled === true
         ? ""
-        : `AND (h.chat_id IS NULL OR EXISTS (
-             SELECT 1 FROM chats k CROSS JOIN messages m ON m.chat_id = k.id
-             WHERE (k.id = ch.id OR k.merged_into = ch.id)
-               AND m.id > coalesce(h.ask_message_id, (h.at / 1000) * 1048576 - 1)
-               AND (h.ask_message_id IS NOT NULL OR m.ts > h.at)
-               AND m.from_me = 0 AND m.type <> 'system' AND m.deleted_at IS NULL
-               AND (m.expires_at IS NULL OR m.expires_at > ?) AND m.ts > coalesce(k.cleared_through_ts, 0)))`;
-    const rows = this.c.all<ChatRow>(
-      `SELECT ch.* FROM chats ch INDEXED BY chats_waiting LEFT JOIN handled h ON h.chat_id = ch.id
-       WHERE ch.last_from_me = 0 AND ch.last_ts >= ? AND ch.last_ts <= ? AND ch.merged_into IS NULL
-         AND ch.kind IN (SELECT value FROM json_each(?)) ${archived} ${handled}
-         AND (ch.last_ts > ? OR (ch.last_ts = ? AND ch.id > ?))
-       ORDER BY ch.last_ts ASC, ch.id ASC LIMIT ?`,
+        : merging
+          ? `AND (h.chat_id IS NULL OR EXISTS (
+               SELECT 1 FROM chats k CROSS JOIN messages m ON m.chat_id = k.id
+               WHERE (k.id = ch.id OR k.merged_into = ch.id)
+                 AND m.id > coalesce(h.ask_message_id, (h.at / 1000) * 1048576 - 1)
+                 AND (h.ask_message_id IS NOT NULL OR m.ts > h.at)
+                 AND m.from_me = 0 AND m.type <> 'system' AND m.deleted_at IS NULL
+                 AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.ts > coalesce(k.cleared_through_ts, 0)))`
+          : `AND (h.chat_id IS NULL OR EXISTS (
+               SELECT 1 FROM messages m
+               WHERE m.chat_id = ch.id
+                 AND m.id > coalesce(h.ask_message_id, (h.at / 1000) * 1048576 - 1)
+                 AND (h.ask_message_id IS NOT NULL OR m.ts > h.at)
+                 AND m.from_me = 0 AND m.type <> 'system' AND m.deleted_at IS NULL
+                 AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.ts > coalesce(ch.cleared_through_ts, 0)))`;
+    type WaitingRow = ChatRow & {
+      h_chat_id: number | null;
+      h_ask_id: number | null;
+      h_at: number | null;
+      h_from_me: number | null;
+      h_key_id: string | null;
+    };
+    const rows = this.c.all<WaitingRow>(
+      `SELECT ch.*, h.chat_id AS h_chat_id, h.ask_message_id AS h_ask_id, h.at AS h_at,
+         hm.from_me AS h_from_me, hm.key_id AS h_key_id
+       FROM chats ch INDEXED BY chats_waiting
+         LEFT JOIN handled h ON h.chat_id = ch.id
+         LEFT JOIN messages hm ON hm.id = h.ask_message_id
+       WHERE ch.last_from_me = 0 AND ch.last_ts >= ?+0 AND ch.last_ts <= ?+0 AND ch.merged_into IS NULL
+         ${kindSql} ${archived} ${handled}
+         AND (ch.last_ts, ch.id) > (?+0, ?+0)
+       ORDER BY ch.last_ts ASC, ch.id ASC LIMIT ${sqlLimit(limit + 1)}`,
       options.since,
       options.until,
-      JSON.stringify(kinds),
+      ...kindParams,
       ...(options.includeHandled === true ? [] : [this.c.now()]),
       options.after?.lastTs ?? -1,
-      options.after?.lastTs ?? -1,
-      options.after?.id ?? -1,
-      limit + 1
+      options.after?.id ?? -1
     );
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
-    const lasts = new Map(
-      this.c
-        .all<MessageRow>(
-          `SELECT ${MESSAGE_COLUMNS} FROM ${MESSAGE_FROM} WHERE m.id IN (SELECT value FROM json_each(?))`,
-          idsJson(page.map((row) => row.last_message_id!))
-        )
-        .map((row) => [row.id, row])
-    );
+    const lasts = new Map<number, MessageRow>();
+    if (page.length > 0) {
+      const { cols, from } = this.messageReadParts(false);
+      for (const row of this.c.all<MessageRow>(
+        `SELECT ${cols} FROM ${from} WHERE m.id IN (SELECT value FROM json_each(?))`,
+        idsJson(page.map((row) => row.last_message_id!))
+      )) {
+        lasts.set(row.id, row);
+      }
+    }
     const items: WaitingCandidate[] = [];
     for (const row of page) {
       const chat = chatFromRow(row);
       const last = this.lastOf(chat, lasts.get(row.last_message_id!));
       if (last === null || last.fromMe || last.ts < options.since || last.ts > options.until) continue;
-      items.push({ chat, last, handled: this.identity.handledByChatId(chat.id) });
+      const handledRec =
+        row.h_chat_id === null
+          ? null
+          : {
+              askMessageId: row.h_ask_id,
+              askSid: row.h_key_id === null ? null : sidOf(row.h_from_me === 1, row.jid, row.h_key_id),
+              at: row.h_at!,
+            };
+      items.push({ chat, last, handled: handledRec });
     }
     const tail = page[page.length - 1];
     return { items, next: hasMore && tail !== undefined ? { lastTs: tail.last_ts!, id: tail.id } : null };
@@ -1809,18 +2560,43 @@ export class Messages {
   coverage(chatJid?: string): Coverage {
     const now = this.c.now();
     type Edge = { id: number; sid: string; ts: number };
-    let inChat = { sql: "1", params: [] as Array<number | string> };
     if (chatJid !== undefined) {
-      const chat = this.identity.chat(chatJid);
-      if (chat === null) return { oldest: null, newest: null };
-      inChat = chatCondition(this.identity.chatIdsOf(chat));
+      const resolved = this.chatScope(chatJid);
+      if (resolved === null) return { oldest: null, newest: null };
+      const { chat, family } = resolved;
+      if (family.length === 1) {
+        const cleared = chat.clearedThroughTs ?? 0;
+        const lower = cleared > 0 ? idLowerBound(cleared) : 0;
+        const edge = (order: "ASC" | "DESC"): Edge | null => {
+          const row = this.c.get<{ id: number; from_me: number; key_id: string; ts: number }>(
+            `SELECT id, from_me, key_id, ts FROM messages
+             WHERE chat_id = ?+0 AND id >= ?+0 AND ts > ?+0 AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?+0)
+             ORDER BY id ${order} LIMIT 1`,
+            chat.id,
+            lower,
+            cleared,
+            now
+          );
+          return row === undefined ? null : { id: row.id, sid: sidOf(row.from_me === 1, chat.jid, row.key_id), ts: row.ts };
+        };
+        return { oldest: edge("ASC"), newest: edge("DESC") };
+      }
+      const inChat = chatCondition(family);
+      const edge = (order: "ASC" | "DESC"): Edge | null =>
+        this.c.get<Edge>(
+          `SELECT m.id, ${SID_EXPR} AS sid, m.ts FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+             LEFT JOIN chats ck ON ck.id = c.merged_into
+           WHERE ${inChat.sql} AND ${VISIBLE} ORDER BY m.id ${order} LIMIT 1`,
+          ...inChat.params,
+          now
+        ) ?? null;
+      return { oldest: edge("ASC"), newest: edge("DESC") };
     }
     const edge = (order: "ASC" | "DESC"): Edge | null =>
       this.c.get<Edge>(
         `SELECT m.id, ${SID_EXPR} AS sid, m.ts FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
            LEFT JOIN chats ck ON ck.id = c.merged_into
-         WHERE ${inChat.sql} AND ${VISIBLE} ORDER BY m.id ${order} LIMIT 1`,
-        ...inChat.params,
+         WHERE ${VISIBLE} ORDER BY m.id ${order} LIMIT 1`,
         now
       ) ?? null;
     return { oldest: edge("ASC"), newest: edge("DESC") };
@@ -1837,33 +2613,62 @@ export class Messages {
    * keeping what was written on the phone. Null for a chat the account does
    * not know.
    */
-  styleFor(chatJid: string, options: { days?: number; excludeViaWazap?: boolean } = {}): StyleStats | null {
-    const chat = this.identity.chat(chatJid);
-    if (chat === null) return null;
+  styleFor(chatJid: string, options: { days?: number; excludeViaWazap?: boolean; fallbackToAccount?: boolean } = {}): StyleStats | null {
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return null;
+    const { chat, family } = resolved;
     const days = Math.max(1, Math.floor(options.days ?? STYLE_DAYS));
-    const lower = idLowerBound(Math.max(1, this.c.now() - days * 86_400_000));
-    const knownAfter = this.viaWazapKnownAfter();
-    const unknownBefore = knownAfter === 0 ? "" : `AND (m.ts >= ${knownAfter} OR NOT ${BAILEYS_KEY_SQL})`;
-    const skipOwnSends = options.excludeViaWazap === false ? "" : `AND (m.flags & ${MESSAGE_FLAGS.viaWazap}) = 0 ${unknownBefore}`;
-    const inChat = chatCondition(this.identity.chatIdsOf(chat));
-    const own = (where: string, params: Array<number | string>, limit: number): string[] =>
-      this.c
-        .all<{ text: string }>(
-          `SELECT m.text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-           WHERE ${where} AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id >= ? AND m.type = 'text' AND m.text IS NOT NULL
-             AND (m.expires_at IS NULL OR m.expires_at > ?) AND m.ts > coalesce(c.cleared_through_ts, 0) ${skipOwnSends}
-           ORDER BY m.id DESC LIMIT ?`,
-          ...params,
-          lower,
-          this.c.now(),
-          limit
-        )
-        .map((row) => row.text);
-    const inThisChat = own(inChat.sql, inChat.params, STYLE_SAMPLE);
-    if (inThisChat.length >= STYLE_MIN_OWN) {
+    const now = this.c.now();
+    const lower = idLowerBound(Math.max(1, now - days * 86_400_000));
+    const excludeWazap = options.excludeViaWazap !== false;
+    const knownAfter = excludeWazap ? this.viaWazapKnownAfter() : 0;
+    const unknownBefore = knownAfter === 0 ? "" : `AND (m.ts >= ?+0 OR NOT ${BAILEYS_KEY_SQL})`;
+    const unknownParams = knownAfter === 0 ? [] : [knownAfter];
+    const skipOwnSends = !excludeWazap ? "" : `AND (m.flags & ${MESSAGE_FLAGS.viaWazap}) = 0 ${unknownBefore}`;
+
+    let inThisChat: string[];
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const chatLower = Math.max(lower, cleared > 0 ? idLowerBound(cleared) : 0);
+      inThisChat = (
+        this.c
+          .arrayStmt(
+            `SELECT m.text FROM messages m INDEXED BY messages_own
+             WHERE m.chat_id = ?+0 AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id >= ?+0
+               AND m.type = 'text' AND m.text IS NOT NULL
+               AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.ts > ?+0 ${skipOwnSends}
+             ORDER BY m.id DESC LIMIT ${sqlLimit(STYLE_SAMPLE)}`
+          )
+          .all(chat.id, chatLower, now, cleared, ...unknownParams) as unknown as [string][]
+      ).map((row) => row[0]);
+    } else {
+      const inChat = chatCondition(family);
+      inThisChat = (
+        this.c
+          .arrayStmt(
+            `SELECT m.text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+             WHERE ${inChat.sql} AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id >= ?+0
+               AND m.type = 'text' AND m.text IS NOT NULL
+               AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.ts > coalesce(c.cleared_through_ts, 0) ${skipOwnSends}
+             ORDER BY m.id DESC LIMIT ${sqlLimit(STYLE_SAMPLE)}`
+          )
+          .all(...inChat.params, lower, now, ...unknownParams) as unknown as [string][]
+      ).map((row) => row[0]);
+    }
+    if (inThisChat.length >= STYLE_MIN_OWN || options.fallbackToAccount === false) {
       return styleOf(inThisChat, { own_messages: inThisChat.length, days, scope: "chat" }, { oneToOne: chat.kind === "direct" });
     }
-    const account = own("c.kind IN ('direct', 'group')", [], STYLE_ACCOUNT_SAMPLE);
+    const account = (
+      this.c
+        .arrayStmt(
+          `SELECT m.text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+           WHERE c.kind IN ('direct', 'group') AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id >= ?+0
+             AND m.type = 'text' AND m.text IS NOT NULL
+             AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.ts > coalesce(c.cleared_through_ts, 0) ${skipOwnSends}
+           ORDER BY m.id DESC LIMIT ${sqlLimit(STYLE_ACCOUNT_SAMPLE)}`
+        )
+        .all(lower, now, ...unknownParams) as unknown as [string][]
+    ).map((row) => row[0]);
     return styleOf(account, { own_messages: account.length, days, scope: "account" });
   }
 
@@ -1875,23 +2680,39 @@ export class Messages {
    * side writes is the evidence left, and it is read only for its language.
    */
   theirTexts(chatJid: string, options: { days?: number; limit?: number } = {}): string[] {
-    const chat = this.identity.chat(chatJid);
-    if (chat === null) return [];
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return [];
+    const { chat, family } = resolved;
     const days = Math.max(1, Math.floor(options.days ?? STYLE_DAYS));
-    const lower = idLowerBound(Math.max(1, this.c.now() - days * 86_400_000));
-    const inChat = chatCondition(this.identity.chatIdsOf(chat));
-    return this.c
-      .all<{ text: string }>(
-        `SELECT m.text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-         WHERE ${inChat.sql} AND m.from_me = 0 AND m.deleted_at IS NULL AND m.id >= ? AND m.type = 'text' AND m.text IS NOT NULL
-           AND (m.expires_at IS NULL OR m.expires_at > ?) AND m.ts > coalesce(c.cleared_through_ts, 0)
-         ORDER BY m.id DESC LIMIT ?`,
-        ...inChat.params,
-        lower,
-        this.c.now(),
-        Math.max(1, Math.floor(options.limit ?? STYLE_SAMPLE))
-      )
-      .map((row) => row.text);
+    const now = this.c.now();
+    const lower = idLowerBound(Math.max(1, now - days * 86_400_000));
+    const limit = Math.max(1, Math.floor(options.limit ?? STYLE_SAMPLE));
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const chatLower = Math.max(lower, cleared > 0 ? idLowerBound(cleared) : 0);
+      return (
+        this.c
+          .arrayStmt(
+            `SELECT text FROM messages
+             WHERE chat_id = ?+0 AND from_me = 0 AND deleted_at IS NULL AND id >= ?+0
+               AND type = 'text' AND text IS NOT NULL
+               AND (expires_at IS NULL OR expires_at > ?+0) AND ts > ?+0
+             ORDER BY id DESC LIMIT ${sqlLimit(limit)}`
+          )
+          .all(chat.id, chatLower, now, cleared) as unknown as [string][]
+      ).map((row) => row[0]);
+    }
+    const inChat = chatCondition(family);
+    return (
+      this.c
+        .arrayStmt(
+          `SELECT m.text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+           WHERE ${inChat.sql} AND m.from_me = 0 AND m.deleted_at IS NULL AND m.id >= ?+0 AND m.type = 'text' AND m.text IS NOT NULL
+             AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.ts > coalesce(c.cleared_through_ts, 0)
+           ORDER BY m.id DESC LIMIT ${sqlLimit(limit)}`
+        )
+        .all(...inChat.params, lower, now) as unknown as [string][]
+    ).map((row) => row[0]);
   }
 
   /**
@@ -1907,14 +2728,12 @@ export class Messages {
    * nothing (design D4). The storage layer does not read tags for this.
    */
   recentExchange(chatJid: string, options: { limit?: number; maxChars?: number } = {}): RecentExchangeItem[] {
-    const chat = this.identity.chat(chatJid);
-    if (chat === null) return [];
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return [];
+    const { chat, family } = resolved;
     const limit = Math.max(1, Math.min(MAX_PAGE, Math.floor(options.limit ?? 8)));
     const maxChars = Math.max(2, Math.floor(options.maxChars ?? 200));
-    const family = this.identity.chatIdsOf(chat);
-    const inChat = chatCondition(family);
-    const once = foldTwinCondition(family, chat.id);
-    const rows = this.c.all<{
+    type ExchangeRow = {
       id: number;
       sid: string;
       from_me: number;
@@ -1923,22 +2742,61 @@ export class Messages {
       type: string;
       text: string | null;
       transcript: string | null;
-    }>(
-      `SELECT m.id, ${SID_EXPR} AS sid, m.from_me, coalesce(s.phone_jid, s.lid, sk.phone_jid, sk.lid) AS sender_jid, m.ts, m.type, m.text, m.transcript
-       FROM messages m CROSS JOIN chats c ON c.id = m.chat_id LEFT JOIN chats ck ON ck.id = c.merged_into
-         LEFT JOIN contacts s ON s.id = m.sender_id LEFT JOIN contacts sk ON sk.id = s.merged_into
-       WHERE ${inChat.sql} AND ${VISIBLE} AND m.type <> 'system' ${once.sql}
-       ORDER BY m.id DESC LIMIT ?`,
-      ...inChat.params,
-      this.c.now(),
-      ...once.params,
-      limit
-    );
+    };
+    let rows: ExchangeRow[];
+    if (family.length === 1) {
+      const cleared = chat.clearedThroughTs ?? 0;
+      const lower = cleared > 0 ? idLowerBound(cleared) : 0;
+      const simpleContacts = !this.c.hasMergingContacts();
+      const senderExpr = simpleContacts ? "coalesce(s.phone_jid, s.lid)" : "coalesce(s.phone_jid, s.lid, sk.phone_jid, sk.lid)";
+      rows = this.c
+        .all<{
+          id: number;
+          key_id: string;
+          from_me: number;
+          sender_jid: string | null;
+          ts: number;
+          type: string;
+          text: string | null;
+          transcript: string | null;
+        }>(
+          `SELECT m.id, m.key_id, m.from_me, ${senderExpr} AS sender_jid, m.ts, m.type, m.text, m.transcript
+           FROM ${this.singleChatFrom(simpleContacts)}
+           WHERE m.chat_id = ?+0 AND m.id >= ?+0 AND m.ts > ?+0
+             AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.type <> 'system'
+           ORDER BY m.id DESC LIMIT ${sqlLimit(limit)}`,
+          chat.id,
+          lower,
+          cleared,
+          this.c.now()
+        )
+        .map((r) => ({ ...r, sid: sidOf(r.from_me === 1, chat.jid, r.key_id) }));
+    } else {
+      const inChat = chatCondition(family);
+      const once = foldTwinCondition(family, chat.id);
+      rows = this.c.all<ExchangeRow>(
+        `SELECT m.id, ${SID_EXPR} AS sid, m.from_me, coalesce(s.phone_jid, s.lid, sk.phone_jid, sk.lid) AS sender_jid, m.ts, m.type, m.text, m.transcript
+         FROM messages m CROSS JOIN chats c ON c.id = m.chat_id LEFT JOIN chats ck ON ck.id = c.merged_into
+           LEFT JOIN contacts s ON s.id = m.sender_id LEFT JOIN contacts sk ON sk.id = s.merged_into
+         WHERE ${inChat.sql} AND ${VISIBLE} AND m.type <> 'system' ${once.sql}
+         ORDER BY m.id DESC LIMIT ${sqlLimit(limit)}`,
+        ...inChat.params,
+        this.c.now(),
+        ...once.params
+      );
+    }
     return rows.reverse().map((row) => {
       const spoken = (row.type === "voice" || row.type === "audio") && row.transcript !== null && row.transcript.trim() !== "";
       const full = spoken ? row.transcript!.trim() : (row.text ?? `[${row.type}]`);
-      const chars = [...full];
-      const truncated = chars.length > maxChars;
+      let truncated = false;
+      let text = full;
+      if (full.length > maxChars) {
+        const chars = [...full];
+        if (chars.length > maxChars) {
+          truncated = true;
+          text = `${chars.slice(0, maxChars - 1).join("")}…`;
+        }
+      }
       return {
         id: row.id,
         sid: row.sid,
@@ -1946,7 +2804,7 @@ export class Messages {
         senderJid: row.sender_jid,
         ts: row.ts,
         type: row.type,
-        text: truncated ? `${chars.slice(0, maxChars - 1).join("")}…` : full,
+        text,
         transcribed: spoken,
         truncated,
       };
@@ -1955,9 +2813,9 @@ export class Messages {
 
   /** Rows and tombstones of one chat above its clear barrier; what an import compares against its source. */
   countInChat(chatJid: string): { messages: number; tombstones: number } {
-    const chat = this.identity.chat(chatJid);
-    if (chat === null) return { messages: 0, tombstones: 0 };
-    const inChat = chatCondition(this.identity.chatIdsOf(chat));
+    const resolved = this.chatScope(chatJid);
+    if (resolved === null) return { messages: 0, tombstones: 0 };
+    const inChat = chatCondition(resolved.family);
     const row = this.c.get<{ total: number; tombstones: number }>(
       `SELECT count(*) AS total, count(m.deleted_at) AS tombstones FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
        WHERE ${inChat.sql} AND m.ts > coalesce(c.cleared_through_ts, 0)`,

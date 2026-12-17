@@ -9,7 +9,7 @@
  * get_status.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { WAZAP_VERSION } from "./config.js";
 
@@ -19,12 +19,29 @@ export const PACKAGE_FILE: string = fileURLToPath(new URL("../package.json", imp
 /** How often the service looks; an upgrade is picked up within two of these. */
 export const VERSION_CHECK_MS = 60_000;
 
+interface CachedVersion {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  version: string | null;
+}
+const versionCache = new Map<string, CachedVersion>();
+
 /** The version in a package.json, or null when it cannot be read (mid-install, removed). */
 export function versionOnDisk(file: string = PACKAGE_FILE): string | null {
   try {
-    const version = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version;
-    return typeof version === "string" && version !== "" ? version : null;
+    const st = statSync(file);
+    const cached = versionCache.get(file);
+    if (cached !== undefined && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino) {
+      return cached.version;
+    }
+    const raw = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version;
+    const version = typeof raw === "string" && raw !== "" ? raw : null;
+    if (versionCache.size >= 32) versionCache.clear();
+    versionCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino, version });
+    return version;
   } catch {
+    versionCache.delete(file);
     return null;
   }
 }

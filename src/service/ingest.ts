@@ -31,7 +31,7 @@ import { isGroupId, isNoiseJid, isStatusJid, STATUS_JID } from "../ids.js";
 import { FUTURE_SLACK_MS } from "../legacy-import/index.js";
 import { logError } from "../logger.js";
 import { messageExpiry } from "../message-expiry.js";
-import { chatMetadata, decodeChat, encode, momentsOf } from "../store.js";
+import { chatMetadata, decodeChatBytes, momentsOf } from "../wa-proto.js";
 import {
   callInfo,
   isCallPlaceholder,
@@ -100,12 +100,15 @@ function definedOnly<T extends object>(value: T): Partial<T> {
 
 /** WhatsApp's description of a chat, as the database keeps it. */
 function chatOf(bytes: Uint8Array): BaileysChat | null {
-  return decodeChat(Buffer.from(bytes).toString("base64"));
+  return decodeChatBytes(bytes);
 }
 
 function encodeChat(chat: BaileysChat): Uint8Array | null {
-  const b64 = encode(() => proto.Conversation.encode(chat as proto.IConversation).finish());
-  return b64 === null ? null : new Uint8Array(Buffer.from(b64, "base64"));
+  try {
+    return proto.Conversation.encode(chat as proto.IConversation).finish();
+  } catch {
+    return null;
+  }
 }
 
 /** What the service lends ingest: its state and what an arrival touches beyond the database, read at each call. */
@@ -462,8 +465,8 @@ export class AccountIngest {
     const db = this.storage.readyDb();
     if (db === null) return;
     try {
-      for (const mapping of lidPnMappings ?? []) this.identity.learnLid(mapping.lid, mapping.pn);
       db.transaction(() => {
+        for (const mapping of lidPnMappings ?? []) this.identity.learnLid(mapping.lid, mapping.pn);
         for (const contact of contacts) this.ingestContact(contact);
         for (const chat of chats) this.ingestChat(chat);
         this.retractRevokes(all);
@@ -517,10 +520,28 @@ export class AccountIngest {
 
   /** The revokes a batch carries, before any of its messages: a revoked message must not be stored for a moment. */
   private retractRevokes(messages: readonly WAMessage[]): void {
+    const db = this.storage.readyDb();
+    if (db === null) return;
+    let retractedAny = false;
     for (const raw of messages) {
+      if (!raw.key?.remoteJid || isStatusJid(raw.key.remoteJid)) continue;
       const targets = this.revokeTargets(raw);
-      if (targets.length > 0 && !isStatusJid(raw.key.remoteJid ?? "")) this.retract(targets, messageTimestampMs(raw));
+      if (targets.length === 0) continue;
+      const at = this.plausibleTs(messageTimestampMs(raw));
+      if (!retractedAny) retractedAny = true;
+      db.transaction(() => {
+        for (const target of targets) {
+          if (!target.keyId || (isNoiseJid(target.chatJid) && !isStatusJid(target.chatJid))) continue;
+          db.messages.delete(messageIdFor({ fromMe: target.fromMe, id: target.keyId }, target.chatJid), {
+            chatJid: target.chatJid,
+            keyId: target.keyId,
+            fromMe: target.fromMe,
+            ts: at,
+          });
+        }
+      });
     }
+    if (retractedAny) void this.storage.scheduleFileCleanup().catch(() => {});
   }
 
   /**
@@ -529,6 +550,8 @@ export class AccountIngest {
    */
   private storeMessages(messages: readonly WAMessage[], from: number, budgetMs: number, stored: WAMessage[] = [], live = false): number {
     const started = performance.now();
+    const protoChecked = new Set<string>();
+    const pushNames = new Map<string, string>();
     let index = from;
     for (; index < messages.length; index++) {
       // Checked before every message: a clock read costs far less than a message's store, and a check
@@ -538,19 +561,19 @@ export class AccountIngest {
       try {
         if (!raw.key?.remoteJid || (!raw.message && !isStubEvent(raw))) continue;
         if (isStatusJid(raw.key.remoteJid)) {
-          this.ingestStory(raw);
+          this.ingestStory(raw, protoChecked, pushNames);
           continue;
         }
         const jid = this.identity.canonical(raw.key.remoteJid);
         if (isNoiseJid(jid) || isControlMessage(raw)) continue;
-        this.learnPushName(raw, jid);
+        this.learnPushName(raw, jid, pushNames);
         if (this.applyReaction(raw, jid)) continue;
         if (this.applyVote(raw, jid)) continue;
         if (!this.keepOverEarlierCall(raw, jid)) continue;
         // A group REVOKE stub is a mark: retractRevokes has applied it. Its own key is the actor's
         // direction, which may hold no message, and a row there would be a visible one.
         if (raw.messageStubType === proto.WebMessageInfo.StubType.REVOKE && isGroupId(jid)) continue;
-        const result = this.storeRaw(raw, jid, live);
+        const result = this.storeRaw(raw, jid, live, protoChecked);
         if (result === null || !this.kept(result)) continue;
         this.host.noteInbound(Boolean(raw.key.fromMe), messageTimestampMs(raw));
         this.foldVotesOnto(raw, jid);
@@ -667,7 +690,7 @@ export class AccountIngest {
   }
 
   /** Stores a message and what its protobuf already carries: the receipts of a synced message of the account's own. */
-  storeRaw(raw: WAMessage, chatJid: string, live = false): UpsertResult | null {
+  storeRaw(raw: WAMessage, chatJid: string, live = false, protoChecked?: Set<string>): UpsertResult | null {
     const prepared = this.messageInput(raw, chatJid);
     if (prepared === null) return null;
     const db = this.storage.db;
@@ -683,12 +706,15 @@ export class AccountIngest {
         });
       }
     }
-    if (result.outcome === "inserted") {
+    if (result.outcome === "inserted" && (protoChecked === undefined || !protoChecked.has(chatJid))) {
       // A chat that only ever arrived as messages still lists after a clear, as it always did.
-      const chat = db.identity.chat(chatJid);
-      if (chat !== null && chat.proto === null && chat.kind !== "status") {
-        const bytes = encodeChat({ id: chat.jid } as BaileysChat);
-        if (bytes !== null) db.identity.upsertChat({ jid: chat.jid, proto: bytes });
+      const chat = db.identity.chatMeta(chatJid);
+      if (chat !== null) {
+        if (!chat.hasProto && chat.kind !== "status") {
+          const bytes = encodeChat({ id: chat.jid } as BaileysChat);
+          if (bytes !== null) db.identity.upsertChat({ jid: chat.jid, proto: bytes });
+        }
+        protoChecked?.add(chatJid);
       }
     }
     if (prepared.input.expiresAt !== null && prepared.input.expiresAt !== undefined) this.storage.armExpiry();
@@ -754,7 +780,7 @@ export class AccountIngest {
    * lists nowhere but read_messages on "status", wakes no wait, and goes after a day, as on
    * the phone; a revoked one leaves nothing behind.
    */
-  private ingestStory(raw: WAMessage): void {
+  private ingestStory(raw: WAMessage, protoChecked?: Set<string>, pushNames?: Map<string, string>): void {
     if (raw.key.fromMe || isControlMessage(raw) || messageType(raw) === "system") return;
     const revoked = this.revokeTargets(raw);
     if (revoked.length) {
@@ -765,8 +791,8 @@ export class AccountIngest {
       return;
     }
     if (messageTimestampMs(raw) + STORY_TTL_MS <= Date.now()) return;
-    this.learnPushName(raw, STATUS_JID);
-    const result = this.storeRaw(raw, STATUS_JID);
+    this.learnPushName(raw, STATUS_JID, pushNames);
+    const result = this.storeRaw(raw, STATUS_JID, false, protoChecked);
     if (result !== null && this.kept(result)) this.host.noteInbound(false, messageTimestampMs(raw));
   }
 
@@ -923,14 +949,19 @@ export class AccountIngest {
   }
 
   /** The name a sender publishes, as WhatsApp attaches it to their messages; written only when it changed. */
-  private learnPushName(raw: WAMessage, chatJid: string): void {
+  private learnPushName(raw: WAMessage, chatJid: string, seen?: Map<string, string>): void {
     const name = raw.pushName?.trim();
     if (!name || raw.key.fromMe) return;
     const sender = this.identity.canonical(raw.key.participant || raw.participant || chatJid);
     if (!sender || this.identity.isMe(sender) || isNoiseJid(sender) || chatKindOf(sender) !== "direct") return;
+    if (seen?.get(sender) === name) return;
     const db = this.storage.db;
-    if (db.identity.contact(sender)?.pushName === name) return;
+    if (db.identity.contactPushName(sender) === name) {
+      seen?.set(sender, name);
+      return;
+    }
     db.identity.upsertContact({ jid: sender, pushName: name });
+    seen?.set(sender, name);
   }
 
   /**
@@ -939,12 +970,15 @@ export class AccountIngest {
    * address book.
    */
   learnGroup(meta: GroupMetadata): void {
-    for (const p of meta.participants) {
-      const lid = p.lid ?? (p.id.endsWith("@lid") ? p.id : undefined);
-      const phone = p.phoneNumber ?? (p.id.endsWith("@s.whatsapp.net") ? p.id : undefined);
-      if (lid && phone) this.identity.learnLid(lid, phone);
-      const name = p.name ?? p.notify ?? p.username;
-      if (name) this.ingestContact({ id: phone ?? p.id, ...(lid ? { lid } : {}), notify: name });
-    }
+    if (meta.participants.length === 0) return;
+    this.storage.db.transaction(() => {
+      for (const p of meta.participants) {
+        const lid = p.lid ?? (p.id.endsWith("@lid") ? p.id : undefined);
+        const phone = p.phoneNumber ?? (p.id.endsWith("@s.whatsapp.net") ? p.id : undefined);
+        if (lid && phone) this.identity.learnLid(lid, phone);
+        const name = p.name ?? p.notify ?? p.username;
+        if (name) this.ingestContact({ id: phone ?? p.id, ...(lid ? { lid } : {}), notify: name });
+      }
+    });
   }
 }

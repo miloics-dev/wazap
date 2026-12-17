@@ -14,12 +14,13 @@
 import { createHash } from "node:crypto";
 import { log } from "../logger.js";
 import { VectorCache, cacheLimitBytes, type VectorCacheStatus } from "./vector-cache.js";
-import type { Connection } from "./connection.js";
+import { SimdDotScratch, simdIntCutoff } from "./vector-simd.js";
+import { sqlLimit, type Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
 import { secondOf, secondOfId } from "./ids.js";
 import type { Identity } from "./identity.js";
 import type { Messages } from "./messages.js";
-import { diminutivesOf, inflectionForms, isKnownBase, isRealName, nameWords } from "./names.js";
+import { diminutivesOf, inflectionForms, isKnownBase, isRealName, nameWords, splitFoldedWords } from "./names.js";
 import { DEFAULT_SCAN_CAP, DEFAULT_TRIGRAM_CAP, foldText, ftsPhrase, type ExcludeChats, type ResolvedFilter, type Search } from "./search.js";
 import type { SQLInputValue } from "./sqlite.js";
 import type { MessageFilter, Page, StoredMessage } from "./types.js";
@@ -161,6 +162,64 @@ export function int8Similarity(unit: Float64Array, vec: Int8Array): number {
   return dot / 127;
 }
 
+let sharedRankSimd: SimdDotScratch | null | undefined;
+function getRankSimd(): SimdDotScratch | null {
+  if (sharedRankSimd === undefined) sharedRankSimd = SimdDotScratch.create();
+  return sharedRankSimd;
+}
+
+const RANK_DOT_OUT = new Float64Array(4);
+const WS_RUN_RE = /\s+/g;
+const HYBRID_WORD_RE = /[\p{L}\p{N}]+/gu;
+const HAS_DIGIT_RE = /\p{N}/u;
+const ALL_CAPS_RE = /^\p{Lu}{2,}$/u;
+
+/** Exact 4-row batched raw dot product matching int8Similarity bit-for-bit. */
+function dot4ArraysExact(
+  unit: Float64Array,
+  v0: Int8Array,
+  v1: Int8Array,
+  v2: Int8Array,
+  v3: Int8Array,
+  out: Float64Array
+): void {
+  let d0 = 0,
+    d1 = 0,
+    d2 = 0,
+    d3 = 0;
+  const n = unit.length;
+  const n4 = n - 3;
+  let i = 0;
+  for (; i < n4; i += 4) {
+    const u0 = unit[i]!,
+      u1 = unit[i + 1]!,
+      u2 = unit[i + 2]!,
+      u3 = unit[i + 3]!;
+    d0 += u0 * v0[i]! + u1 * v0[i + 1]! + u2 * v0[i + 2]! + u3 * v0[i + 3]!;
+    d1 += u0 * v1[i]! + u1 * v1[i + 1]! + u2 * v1[i + 2]! + u3 * v1[i + 3]!;
+    d2 += u0 * v2[i]! + u1 * v2[i + 1]! + u2 * v2[i + 2]! + u3 * v2[i + 3]!;
+    d3 += u0 * v3[i]! + u1 * v3[i + 1]! + u2 * v3[i + 2]! + u3 * v3[i + 3]!;
+  }
+  for (; i < n; i++) {
+    const u = unit[i]!;
+    d0 += u * v0[i]!;
+    d1 += u * v1[i]!;
+    d2 += u * v2[i]!;
+    d3 += u * v3[i]!;
+  }
+  out[0] = d0;
+  out[1] = d1;
+  out[2] = d2;
+  out[3] = d3;
+}
+
+function codePointLen(text: string): number {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) >= 0xd800) return [...text].length;
+  }
+  return text.length;
+}
+
 /**
  * The words of a hybrid query worth looking up, folded and unique. Words of
  * four or more letters go to the trigram index; three-letter words join them
@@ -172,11 +231,15 @@ export function int8Similarity(unit: Float64Array, vec: Int8Array): number {
 export function hybridWords(query: string): { trigram: string[]; short: string[] } {
   const seen = new Set<string>();
   const words: Array<{ folded: string; length: number; significant: boolean }> = [];
-  for (const original of query.match(/[\p{L}\p{N}]+/gu) ?? []) {
+  for (const original of query.match(HYBRID_WORD_RE) ?? []) {
     const folded = foldText(original);
     if (seen.has(folded)) continue;
     seen.add(folded);
-    words.push({ folded, length: [...folded].length, significant: /\p{N}/u.test(original) || /^\p{Lu}{2,}$/u.test(original) });
+    words.push({
+      folded,
+      length: codePointLen(folded),
+      significant: HAS_DIGIT_RE.test(original) || ALL_CAPS_RE.test(original),
+    });
   }
   const hasLong = words.some((word) => word.length >= MIN_TOKEN_CHARS);
   const trigram = words
@@ -327,7 +390,7 @@ function searchWordForms(token: string): string[] {
   const out = [token];
   for (const form of inflectionForms(token).slice(1)) {
     if (token.endsWith("le") && form === token.slice(0, -2) && !token.endsWith("ele") && !token.endsWith("ile")) continue;
-    if ([...form].length < 4 && !isKnownBase(form)) continue;
+    if (codePointLen(form) < 4 && !isKnownBase(form)) continue;
     if (!out.includes(form)) out.push(form);
   }
   return out;
@@ -378,11 +441,13 @@ export class Vectors {
 
   async hybridAsync(input: HybridSearchInput): Promise<HybridResult> {
     this.c.assertOpen();
-    if (input.vector != null && !this.c.readOnly && !this.cache?.ready(input.model, input.vector.length)) {
-      void this.warmCache(input.model, input.vector.length).catch(() => {});
-    }
+    const vecLen = input.vector?.length;
     const cache = this.cache;
-    if (cache === null || !cache.ready(input.model, input.vector?.length)) return this.hybrid(input);
+    const readyNow = input.vector != null && cache !== null && cache.ready(input.model, vecLen);
+    if (input.vector != null && !this.c.readOnly && !readyNow) {
+      void this.warmCache(input.model, vecLen).catch(() => {});
+    }
+    if (cache === null || !readyNow) return this.hybrid(input);
     // The workers scan every embedding: any filter at all, even one added later, stays on SQLite.
     const filter = this.search.resolveFilter(input);
     const none = this.search.resolveFilter({})!;
@@ -396,19 +461,25 @@ export class Vectors {
       this.c.db.isTransaction ||
       this.messages.purgePending()
     ) {
-      return this.hybrid(input);
+      return this.hybridWithRanked(input, undefined, filter);
     }
+    const unit = unitVector(input.vector!);
     const ranked = await cache.rank(
       input.model,
-      unitVector(input.vector!),
+      unit,
       input.semanticCandidates ?? DEFAULT_CANDIDATES,
       input.minSimilarity
     );
     this.c.assertOpen();
     // A clear barrier can be installed while workers scan, before its purge runs.
-    if (ranked === null || this.messages.purgePending()) return this.hybrid(input);
+    if (ranked === null || this.messages.purgePending()) return this.hybridWithRanked(input, undefined, undefined, unit);
     const now = this.c.now();
-    return this.hybridWithRanked(input, weighByAge(ranked, this.expiredIds(now), now, input.recencyHalfLifeMs));
+    return this.hybridWithRanked(
+      input,
+      weighByAge(ranked, this.expiredIds(now), now, input.recencyHalfLifeMs),
+      undefined,
+      unit
+    );
   }
 
   /**
@@ -422,40 +493,69 @@ export class Vectors {
   put(sid: string, model: string, vector: ArrayLike<number> | Int8Array, hash: string): boolean {
     const vec = vector instanceof Int8Array ? vector : quantizeVector(vector);
     if (vec.length === 0) throw new StorageError("INVALID_INPUT", "An embedding cannot be empty.");
-    return this.c.write(() => {
-      const key = this.messages.visibleKey(sid);
-      if (key === null) return false;
-      const words = this.c.get<{ text: string | null; transcript: string | null; ocr_text: string | null; doc_text: string | null }>(
-        "SELECT text, transcript, ocr_text, doc_text FROM messages WHERE id = ?",
-        key.id
-      )!;
-      if (
-        words.text === null &&
-        words.transcript === null &&
-        (words.ocr_text === null || words.ocr_text === "") &&
-        (words.doc_text === null || words.doc_text === "")
-      ) return false;
-      if (contentHash(words.text, words.transcript, words.ocr_text, words.doc_text) !== hash) return false;
-      this.c.run(
-        `INSERT INTO embeddings(message_id, model, content_hash, vec) VALUES (?, ?, ?, ?)
-         ON CONFLICT(message_id) DO UPDATE SET model = excluded.model, content_hash = excluded.content_hash, vec = excluded.vec`,
-        key.id,
-        model,
-        hash,
-        new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength)
-      );
-      // Done for the fed model; a vector from another model leaves the message still owed one.
-      const fed = this.meta(FEED_MODEL_META);
-      if (fed === model) this.c.run("DELETE FROM embed_queue WHERE message_id = ?", key.id);
-      else if (fed !== null) this.c.run("INSERT OR IGNORE INTO embed_queue(message_id) VALUES (?)", key.id);
-      return true;
+    return this.c.write(() => this.putQuantized(sid, model, vec, hash, this.meta(FEED_MODEL_META)));
+  }
+
+  /** Stores a batch of embeddings in one transaction, pre-quantizing outside the SQLite write lock. */
+  putMany(
+    model: string,
+    entries: readonly { sid: string; vector: ArrayLike<number> | Int8Array; hash: string }[]
+  ): number {
+    if (entries.length === 0) return 0;
+    const prepared = entries.map((entry) => {
+      const vec = entry.vector instanceof Int8Array ? entry.vector : quantizeVector(entry.vector);
+      if (vec.length === 0) throw new StorageError("INVALID_INPUT", "An embedding cannot be empty.");
+      return { sid: entry.sid, vec, hash: entry.hash };
     });
+    return this.c.write(() => {
+      const fed = this.meta(FEED_MODEL_META);
+      let stored = 0;
+      for (const entry of prepared) {
+        if (this.putQuantized(entry.sid, model, entry.vec, entry.hash, fed)) stored++;
+      }
+      return stored;
+    });
+  }
+
+  private putQuantized(sid: string, model: string, vec: Int8Array, hash: string, fed: string | null): boolean {
+    const key = this.messages.visibleKey(sid);
+    if (key === null) return false;
+    const words = this.c.get<{
+      text: string | null;
+      transcript: string | null;
+      ocr_text: string | null;
+      doc_text: string | null;
+    }>("SELECT text, transcript, ocr_text, doc_text FROM messages WHERE id = ?+0", key.id)!;
+    if (
+      words.text === null &&
+      words.transcript === null &&
+      (words.ocr_text === null || words.ocr_text === "") &&
+      (words.doc_text === null || words.doc_text === "")
+    ) {
+      return false;
+    }
+    if (contentHash(words.text, words.transcript, words.ocr_text, words.doc_text) !== hash) return false;
+    this.c.run(
+      `INSERT INTO embeddings(message_id, model, content_hash, vec) VALUES (?, ?, ?, ?)
+       ON CONFLICT(message_id) DO UPDATE SET model = excluded.model, content_hash = excluded.content_hash, vec = excluded.vec`,
+      key.id,
+      model,
+      hash,
+      new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength)
+    );
+    // Done for the fed model; a vector from another model leaves the message still owed one.
+    if (fed === model) this.c.run("DELETE FROM embed_queue WHERE message_id = ?+0", key.id);
+    else if (fed !== null) this.c.run("INSERT OR IGNORE INTO embed_queue(message_id) VALUES (?)", key.id);
+    return true;
   }
 
   get(sid: string): { model: string; vector: Int8Array } | null {
     const key = this.messages.visibleKey(sid);
     if (key === null) return null;
-    const row = this.c.get<{ model: string; vec: Uint8Array }>("SELECT model, vec FROM embeddings WHERE message_id = ?", key.id);
+    const row = this.c.get<{ model: string; vec: Uint8Array }>(
+      "SELECT model, vec FROM embeddings WHERE message_id = ?+0",
+      key.id
+    );
     return row === undefined ? null : { model: row.model, vector: new Int8Array(row.vec.buffer, row.vec.byteOffset, row.vec.byteLength) };
   }
 
@@ -464,8 +564,8 @@ export class Vectors {
     if (cached !== undefined) return cached;
     const row =
       model === undefined
-        ? this.c.get<{ n: number }>("SELECT count(*) AS n FROM embeddings")
-        : this.c.get<{ n: number }>("SELECT count(*) AS n FROM embeddings WHERE model = ?", model);
+        ? this.c.get<{ n: number }>("SELECT count(*) AS n FROM embeddings INDEXED BY embeddings_model")
+        : this.c.get<{ n: number }>("SELECT count(*) AS n FROM embeddings WHERE model = ?||''", model);
     return row?.n ?? 0;
   }
 
@@ -578,45 +678,76 @@ export class Vectors {
   queued(options: { model: string; limit: number; before?: number; scanCap?: number }): Page<BacklogItem> {
     const limit = Math.max(1, Math.floor(options.limit));
     const cap = Math.max(limit, Math.floor(options.scanCap ?? DEFAULT_QUEUE_SCAN));
-    return this.c.write(() => {
-      const rows = this.c.all<
-        Omit<BacklogItem, "contentHash" | "sid"> & { sid: string | null; live: number | null; embeddedHash: string | null }
-      >(
-        `SELECT q.message_id AS id,
-           (CASE WHEN m.from_me = 1 THEN 'true' ELSE 'false' END) || '_' || coalesce(ck.jid, c.jid) || '_' || m.key_id AS sid,
-           m.type, m.ts, m.text, m.transcript, m.ocr_text AS ocrText, m.doc_text AS docText,
-           (m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?) AND m.ts > coalesce(c.cleared_through_ts, 0)) AS live,
-           (SELECT e.content_hash FROM embeddings e WHERE e.message_id = m.id AND e.model = ?) AS embeddedHash
-         FROM embed_queue q LEFT JOIN messages m ON m.id = q.message_id
-           LEFT JOIN chats c ON c.id = m.chat_id LEFT JOIN chats ck ON ck.id = c.merged_into
-         WHERE q.message_id < ? ORDER BY q.message_id DESC LIMIT ?`,
-        this.c.now(),
-        options.model,
-        options.before ?? NO_UPPER_BOUND,
-        cap
-      );
-      const items: BacklogItem[] = [];
-      const done: number[] = [];
-      for (const row of rows) {
-        const hash = row.sid === null ? null : contentHash(row.text, row.transcript, row.ocrText, row.docText);
-        const hasWords =
-          row.text !== null ||
-          row.transcript !== null ||
-          (row.ocrText !== null && row.ocrText !== "") ||
-          (row.docText !== null && row.docText !== "");
-        if (row.sid === null || row.live !== 1 || !hasWords || row.embeddedHash === hash) {
-          done.push(row.id);
-          continue;
-        }
-        if (items.length === limit) {
-          this.dequeueIds(done);
-          return { items, hasMore: true, nextBefore: items[items.length - 1]!.id };
-        }
-        items.push({ id: row.id, sid: row.sid, type: row.type, ts: row.ts, text: row.text, transcript: row.transcript, ocrText: row.ocrText, docText: row.docText, contentHash: hash! });
+    this.c.assertOpen();
+    const dataVersionBefore = this.c.db.isTransaction
+      ? null
+      : this.c.get<{ data_version: number }>("PRAGMA data_version")!.data_version;
+    const rows = this.c.all<
+      Omit<BacklogItem, "contentHash" | "sid"> & { sid: string | null; live: number | null; embeddedHash: string | null }
+    >(
+      `SELECT q.message_id AS id,
+         (CASE WHEN m.from_me = 1 THEN 'true' ELSE 'false' END) || '_' || coalesce(ck.jid, c.jid) || '_' || m.key_id AS sid,
+         m.type, m.ts, m.text, m.transcript, m.ocr_text AS ocrText, m.doc_text AS docText,
+         (m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0) AND m.ts > coalesce(c.cleared_through_ts, 0)) AS live,
+         (SELECT e.content_hash FROM embeddings e WHERE e.message_id = m.id AND e.model = ?||'') AS embeddedHash
+       FROM embed_queue q LEFT JOIN messages m ON m.id = q.message_id
+         LEFT JOIN chats c ON c.id = m.chat_id LEFT JOIN chats ck ON ck.id = c.merged_into
+       WHERE q.message_id < ?+0 ORDER BY q.message_id DESC LIMIT ${sqlLimit(cap)}`,
+      this.c.now(),
+      options.model,
+      options.before ?? NO_UPPER_BOUND
+    );
+    const items: BacklogItem[] = [];
+    const done: number[] = [];
+    for (const row of rows) {
+      const hasWords =
+        row.text !== null ||
+        row.transcript !== null ||
+        (row.ocrText !== null && row.ocrText !== "") ||
+        (row.docText !== null && row.docText !== "");
+      if (row.sid === null || row.live !== 1 || !hasWords) {
+        done.push(row.id);
+        continue;
       }
-      this.dequeueIds(done);
-      const hasMore = rows.length === cap;
-      return { items, hasMore, nextBefore: hasMore ? rows[rows.length - 1]!.id : null };
+      const hash = contentHash(row.text, row.transcript, row.ocrText, row.docText);
+      if (row.embeddedHash === hash) {
+        done.push(row.id);
+        continue;
+      }
+      if (items.length === limit) {
+        if (done.length > 0) this.dequeueIfUnchanged(done, dataVersionBefore);
+        return { items, hasMore: true, nextBefore: items[items.length - 1]!.id };
+      }
+      items.push({
+        id: row.id,
+        sid: row.sid,
+        type: row.type,
+        ts: row.ts,
+        text: row.text,
+        transcript: row.transcript,
+        ocrText: row.ocrText,
+        docText: row.docText,
+        contentHash: hash,
+      });
+    }
+    if (done.length > 0) this.dequeueIfUnchanged(done, dataVersionBefore);
+    const hasMore = rows.length === cap;
+    return { items, hasMore, nextBefore: hasMore ? rows[rows.length - 1]!.id : null };
+  }
+
+  /**
+   * Dequeues stale rows only if no other WAL connection committed since the
+   * lockless SELECT in `queued()`; if one did, skip cleanup so a concurrently
+   * edited/enriched message is never removed from `embed_queue`.
+   */
+  private dequeueIfUnchanged(ids: readonly number[], dataVersionBefore: number | null): void {
+    if (ids.length === 0) return;
+    this.c.write(() => {
+      if (dataVersionBefore !== null) {
+        const current = this.c.get<{ data_version: number }>("PRAGMA data_version")!.data_version;
+        if (current !== dataVersionBefore) return;
+      }
+      this.dequeueIds(ids);
     });
   }
 
@@ -624,6 +755,30 @@ export class Vectors {
   dequeue(ids: readonly number[]): void {
     if (ids.length === 0) return;
     this.c.write(() => this.dequeueIds(ids));
+  }
+
+  /**
+   * Removes queued rows whose current searchable words still hash to `hash`
+   * (or whose message row no longer exists). A concurrent edit, transcript,
+   * OCR or document-text update changes the hash so the row stays queued.
+   */
+  dequeueIfHashMatches(entries: ReadonlyArray<{ id: number; hash: string }>): void {
+    if (entries.length === 0) return;
+    this.c.write(() => {
+      const toDelete: number[] = [];
+      for (const { id, hash } of entries) {
+        const row = this.c.get<{
+          text: string | null;
+          transcript: string | null;
+          ocr_text: string | null;
+          doc_text: string | null;
+        }>("SELECT text, transcript, ocr_text, doc_text FROM messages WHERE id = ?+0", id);
+        if (row === undefined || contentHash(row.text, row.transcript, row.ocr_text, row.doc_text) === hash) {
+          toDelete.push(id);
+        }
+      }
+      this.dequeueIds(toDelete);
+    });
   }
 
   /** Messages queued and not yet looked at; the refill still owed is not counted. */
@@ -678,12 +833,89 @@ export class Vectors {
     // Rows in the boundary seconds of since/until need their exact millisecond checked.
     const edgeLow = filter.since === undefined ? null : secondOf(filter.since);
     const edgeHigh = filter.until === undefined ? null : secondOf(filter.until);
+    const dims = unit.length;
+    const rawFloor = floor * 127 - 1e-9;
+    let rawTop = -Infinity;
+    const simd = getRankSimd();
+    const simdQuery = simd !== null ? simd.prepareQuery(unit) : null;
+    let intCutoff = simdQuery !== null ? simdIntCutoff(Math.max(0, rawFloor), simdQuery) : -2_147_483_648;
+
+    const consider = (id: number, dot: number): void => {
+      if (dot <= 0 || dot < rawFloor || dot <= rawTop) return;
+      const similarity = dot / 127;
+      if (similarity <= 0 || similarity < floor || similarity <= top.floor) return;
+      if (!joined && (secondOfId(id) === edgeLow || secondOfId(id) === edgeHigh) && !this.inTimeRange(id, filter)) return;
+      top.push(similarity, id);
+      const tf = top.floor;
+      rawTop = tf === -Infinity ? -Infinity : tf * 127 - 1e-9;
+      if (simdQuery !== null) intCutoff = simdIntCutoff(Math.max(0, rawFloor, rawTop), simdQuery);
+    };
+
+    if (simd !== null && simdQuery !== null) {
+      const maxBatch = Math.min(simdQuery.maxBatch, 512);
+      const scratchU8 = simd.u8;
+      const scratchI8 = simd.i8;
+      const out = simd.out;
+      const vecBase = simd.vecOffset;
+      const batchIds = new Float64Array(maxBatch);
+      let buffered = 0;
+      let dst = vecBase;
+      const flush = (): void => {
+        if (buffered === 0) return;
+        simd.scoreBatch(dims, buffered);
+        for (let k = 0; k < buffered; k++) {
+          if (out[k]! <= intCutoff) continue;
+          const off = vecBase + k * dims;
+          let dot = 0;
+          let j = 0;
+          const n4 = dims - 3;
+          for (; j < n4; j += 4) {
+            const p = off + j;
+            dot +=
+              unit[j]! * scratchI8[p]! +
+              unit[j + 1]! * scratchI8[p + 1]! +
+              unit[j + 2]! * scratchI8[p + 2]! +
+              unit[j + 3]! * scratchI8[p + 3]!;
+          }
+          for (; j < dims; j++) dot += unit[j]! * scratchI8[off + j]!;
+          consider(batchIds[k]!, dot);
+        }
+        buffered = 0;
+        dst = vecBase;
+      };
+      for (const row of rows) {
+        const bytes = row[1] as Uint8Array;
+        if (bytes.byteLength !== dims) continue;
+        batchIds[buffered] = row[0] as number;
+        scratchU8.set(bytes, dst);
+        dst += dims;
+        if (++buffered === maxBatch) flush();
+      }
+      flush();
+      return weighByAge(top.sorted(), joined ? null : this.expiredIds(now), now, halfLifeMs);
+    }
+
+    const batchIds = [0, 0, 0, 0];
+    const batchVecs: Array<Int8Array | null> = [null, null, null, null];
+    let buffered = 0;
     for (const row of rows) {
-      const id = row[0] as number;
       const bytes = row[1] as Uint8Array;
-      if (bytes.byteLength !== unit.length) continue;
-      const similarity = int8Similarity(unit, new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+      if (bytes.byteLength !== dims) continue;
+      batchIds[buffered] = row[0] as number;
+      batchVecs[buffered] = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (++buffered === 4) {
+        dot4ArraysExact(unit, batchVecs[0]!, batchVecs[1]!, batchVecs[2]!, batchVecs[3]!, RANK_DOT_OUT);
+        consider(batchIds[0]!, RANK_DOT_OUT[0]!);
+        consider(batchIds[1]!, RANK_DOT_OUT[1]!);
+        consider(batchIds[2]!, RANK_DOT_OUT[2]!);
+        consider(batchIds[3]!, RANK_DOT_OUT[3]!);
+        buffered = 0;
+      }
+    }
+    for (let i = 0; i < buffered; i++) {
+      const similarity = int8Similarity(unit, batchVecs[i]!);
       if (similarity <= 0 || similarity < floor || similarity <= top.floor) continue;
+      const id = batchIds[i]!;
       if (!joined && (secondOfId(id) === edgeLow || secondOfId(id) === edgeHigh) && !this.inTimeRange(id, filter)) continue;
       top.push(similarity, id);
     }
@@ -698,21 +930,23 @@ export class Vectors {
    */
   private scanRows(filter: ResolvedFilter, model: string, joined: boolean): Iterable<unknown[]> {
     if (!joined) {
+      // `+model` keeps SQLite on the INTEGER PRIMARY KEY sequential scan instead
+      // of 100k random secondary-index -> table B-tree lookups via embeddings_model.
       return this.c
-        .arrayStmt("SELECT message_id, vec FROM embeddings WHERE model = ? AND message_id >= ? AND message_id < ?")
+        .arrayStmt("SELECT message_id, vec FROM embeddings WHERE +model = ?||'' AND message_id >= ?+0 AND message_id < ?+0")
         .iterate(model, filter.lower, filter.upper) as Iterable<unknown[]>;
     }
     const params: SQLInputValue[] = [model, filter.lower, filter.upper, ...filter.params];
     return this.c
       .arrayStmt(
         `SELECT e.message_id, e.vec FROM messages m CROSS JOIN chats c ON c.id = m.chat_id CROSS JOIN embeddings e ON e.message_id = m.id
-         WHERE e.model = ? AND m.id >= ? AND m.id < ? AND ${filter.where}`
+         WHERE +e.model = ?||'' AND m.id >= ?+0 AND m.id < ?+0 AND ${filter.where}`
       )
       .iterate(...params) as Iterable<unknown[]>;
   }
 
   private inTimeRange(id: number, filter: ResolvedFilter): boolean {
-    const row = this.c.get<{ ts: number }>("SELECT ts FROM messages WHERE id = ?", id);
+    const row = this.c.get<{ ts: number }>("SELECT ts FROM messages WHERE id = ?+0", id);
     if (row === undefined) return false;
     return (filter.since === undefined || row.ts >= filter.since) && (filter.until === undefined || row.ts <= filter.until);
   }
@@ -723,7 +957,7 @@ export class Vectors {
       this.c
         .all<{ id: number }>(
           `SELECT id FROM messages INDEXED BY messages_expiry
-           WHERE expires_at IS NOT NULL AND deleted_at IS NULL AND expires_at <= ?`,
+           WHERE expires_at IS NOT NULL AND deleted_at IS NULL AND expires_at <= ?+0`,
           now
         )
         .map((row) => row.id)
@@ -747,13 +981,18 @@ export class Vectors {
     return this.hybridWithRanked(input);
   }
 
-  private hybridWithRanked(input: HybridSearchInput, ranked?: Array<{ id: number; similarity: number; score: number }>): HybridResult {
+  private hybridWithRanked(
+    input: HybridSearchInput,
+    ranked?: Array<{ id: number; similarity: number; score: number }>,
+    resolvedFilter?: ResolvedFilter | null,
+    resolvedUnit?: Float64Array | null
+  ): HybridResult {
     const limit = Math.max(1, Math.floor(input.limit));
-    const filter = this.search.resolveFilter(input);
+    const filter = resolvedFilter !== undefined ? resolvedFilter : this.search.resolveFilter(input);
     const semantic = input.vector !== undefined && input.vector !== null;
     if (filter === null) return { hits: [], semantic, lexicalCapped: false };
 
-    const unit = semantic ? unitVector(input.vector!) : null;
+    const unit = resolvedUnit !== undefined ? resolvedUnit : semantic ? unitVector(input.vector!) : null;
     const lexical = this.lexicalCandidates(input.query, filter, input.lexicalCandidates ?? DEFAULT_CANDIDATES, input.scanCap, input.excludeChatIds);
     // Only a meaning at the floor ranks: a word hit whose meaning falls under it fuses as a word hit alone.
     const semanticRanked =
@@ -844,6 +1083,7 @@ export class Vectors {
     const perWordCap = Math.max(1, Math.floor((scanCap ?? DEFAULT_TRIGRAM_CAP) / (trigram.length + 1)));
     const perShortCap = Math.max(1, Math.floor(Math.min(scanCap ?? DEFAULT_SCAN_CAP, DEFAULT_SCAN_CAP) / Math.max(1, short.length)));
     const tokenForms = new Map<string, string[]>();
+    const trigramExprs = new Map<string, string>();
     for (const token of tokens) tokenForms.set(token, searchWordForms(token));
     const excludedIds = new Set<number>();
     const excludedChatIds = new Set<number>();
@@ -856,12 +1096,14 @@ export class Vectors {
     let capped = false;
     const take = (found: { ids: number[]; cappedAt: number | null }): number => {
       if (found.ids.length > want || found.cappedAt !== null) capped = true;
-      for (const id of found.ids.slice(0, want)) candidates.add(id);
+      const takeCount = Math.min(want, found.ids.length);
+      for (let i = 0; i < takeCount; i++) candidates.add(found.ids[i]!);
       return found.ids.length;
     };
     for (const token of trigram) {
-      const forms = tokenForms.get(token)!.filter((form) => [...form].length >= 3);
+      const forms = tokenForms.get(token)!.filter((form) => codePointLen(form) >= 3);
       const expr = forms.length <= 1 ? ftsPhrase(token) : forms.map(ftsPhrase).join(" OR ");
+      trigramExprs.set(token, forms.length <= 1 ? expr : `(${expr})`);
       const count = take(this.search.trigramIds(token, filter, filter.upper, want + 1, perWordCap, expr, exclude));
       // A token that overflowed `want` is high-frequency (often thousands of rows); weight it below genuinely rare topic terms.
       weights.set(token, 1 / Math.log2(2 + (count > want ? want * 20 : count)));
@@ -871,26 +1113,38 @@ export class Vectors {
       weights.set(token, 1 / Math.log2(2 + (count > want ? want * 20 : count)));
     }
     if (trigram.length > 1) {
-      const everyWord = trigram
-        .map((token) => {
-          const forms = tokenForms.get(token)!.filter((form) => [...form].length >= 3);
-          return forms.length <= 1 ? ftsPhrase(token) : `(${forms.map(ftsPhrase).join(" OR ")})`;
-        })
-        .join(" AND ");
+      const everyWord = trigram.map((token) => trigramExprs.get(token)!).join(" AND ");
       take(this.search.trigramIds(query, filter, filter.upper, want + 1, perWordCap, everyWord, exclude));
     }
     if (candidates.size === 0) {
       return { ids: [], weak: [], loose: [], capped, excluded: excludedIds.size, excludedChatIds: [...excludedChatIds] };
     }
-    const phrase = foldText(query).replace(/\s+/g, " ").trim();
+    const phrase = foldText(query).replace(WS_RUN_RE, " ").trim();
     const scores = new Map<number, number>();
-    const content = tokens.filter((token) => !QUERY_STOPWORDS.has(token)).length;
+    const tokenInfos = tokens.map((token) => {
+      const forms = tokenForms.get(token)!;
+      const nameFormSet = new Set<string>(forms);
+      for (const form of forms) {
+        for (const related of diminutivesOf(form)) nameFormSet.add(related);
+      }
+      return {
+        token,
+        weight: weights.get(token)!,
+        stopword: QUERY_STOPWORDS.has(token),
+        extraForms: forms.slice(1),
+        nameForms: [...nameFormSet],
+      };
+    });
+    const content = tokenInfos.filter((t) => !t.stopword).length;
     // Content words a hit must carry: two of a long question, one of a query of function words alone, else none.
     const required = content === 0 ? 1 : content >= LEXICAL_PAIR_FROM ? LEXICAL_MIN_MATCHES : 0;
     const weak = new Set<number>();
     const loose = new Set<number>();
+    const nameSetCache = new Map<string, ReadonlySet<string>>();
     for (const row of this.c.all<{
       id: number;
+      chat_id: number;
+      sender_id: number | null;
       text: string | null;
       transcript: string | null;
       ocr_text: string | null;
@@ -905,7 +1159,7 @@ export class Vectors {
       s_push: string | null;
       s_verified: string | null;
     }>(
-      `SELECT m.id, m.text, m.transcript, m.ocr_text, m.doc_text,
+      `SELECT m.id, m.chat_id, m.sender_id, m.text, m.transcript, m.ocr_text, m.doc_text,
          coalesce(ck.name, c.name) AS chat_name,
          cc.name AS c_name, cc.notify AS c_notify, cc.push_name AS c_push, cc.verified_name AS c_verified,
          coalesce(sck.name, sc.name) AS s_name, coalesce(sck.notify, sc.notify) AS s_notify,
@@ -919,37 +1173,65 @@ export class Vectors {
        WHERE m.id IN (SELECT value FROM json_each(?))`,
       JSON.stringify([...candidates])
     )) {
-      const haystack = foldText(`${row.text ?? ""}\n${row.transcript ?? ""}\n${row.ocr_text ?? ""}\n${row.doc_text ?? ""}`);
-      const haystackWords = new Set(nameWords(haystack));
-      const names = [
-        row.chat_name,
-        row.c_name,
-        row.c_notify,
-        row.c_push,
-        row.c_verified,
-        row.s_name,
-        row.s_notify,
-        row.s_push,
-        row.s_verified,
-      ].filter(isRealName);
-      const nameSet = new Set(names.flatMap(nameWords));
+      const rawText =
+        row.transcript === null && row.ocr_text === null && row.doc_text === null
+          ? (row.text ?? "")
+          : `${row.text ?? ""}\n${row.transcript ?? ""}\n${row.ocr_text ?? ""}\n${row.doc_text ?? ""}`;
+      const haystack = foldText(rawText);
+      let haystackWords: Set<string> | null = null;
+      const cacheKey = `${row.chat_id}:${row.sender_id ?? ""}`;
+      let nameSet = nameSetCache.get(cacheKey);
+      if (nameSet === undefined) {
+        const set = new Set<string>();
+        const rawNames = [
+          row.chat_name,
+          row.c_name,
+          row.c_notify,
+          row.c_push,
+          row.c_verified,
+          row.s_name,
+          row.s_notify,
+          row.s_push,
+          row.s_verified,
+        ];
+        for (const n of rawNames) {
+          if (isRealName(n)) {
+            for (const w of nameWords(n)) set.add(w);
+          }
+        }
+        nameSet = set;
+        nameSetCache.set(cacheKey, set);
+      }
       let score = 0;
       let matched = 0;
       let textMatched = 0;
-      for (const token of tokens) {
-        const forms = tokenForms.get(token)!;
-        const inText = haystack.includes(token) || forms.slice(1).some((form) => haystackWords.has(form));
-        const inName =
-          !inText &&
-          nameSet.size > 0 &&
-          forms.some((form) => {
-            if (nameSet.has(form)) return true;
-            for (const related of diminutivesOf(form)) if (nameSet.has(related)) return true;
-            return false;
-          });
+      let allTokensLiteral = true;
+      for (const info of tokenInfos) {
+        let inText = haystack.includes(info.token);
+        if (!inText) {
+          allTokensLiteral = false;
+          if (info.extraForms.length > 0) {
+            haystackWords ??= new Set(splitFoldedWords(haystack));
+            for (const form of info.extraForms) {
+              if (haystackWords.has(form)) {
+                inText = true;
+                break;
+              }
+            }
+          }
+        }
+        let inName = false;
+        if (!inText && nameSet.size > 0) {
+          for (const form of info.nameForms) {
+            if (nameSet.has(form)) {
+              inName = true;
+              break;
+            }
+          }
+        }
         if (!inText && !inName) continue;
-        score += weights.get(token)! * (inText ? 1 : 0.9);
-        if (!QUERY_STOPWORDS.has(token)) {
+        score += info.weight * (inText ? 1 : 0.9);
+        if (!info.stopword) {
           matched++;
           if (inText) textMatched++;
         }
@@ -957,7 +1239,10 @@ export class Vectors {
       // Chat/sender name tokens strengthen a message that already matched a content word in its own words,
       // never a message matching only stopwords.
       const effectiveMatched = textMatched > 0 ? matched : 0;
-      const verbatim = tokens.length > 1 && haystack.replace(/\s+/g, " ").includes(phrase);
+      const verbatim =
+        tokens.length > 1 &&
+        allTokensLiteral &&
+        (haystack.includes(phrase) || haystack.replace(WS_RUN_RE, " ").includes(phrase));
       if (verbatim) score += 1;
       scores.set(row.id, score);
       if (effectiveMatched < required && !verbatim) weak.add(row.id);
@@ -979,7 +1264,7 @@ export class Vectors {
     const cosines = new Map<number, number>();
     if (ids.length === 0) return cosines;
     const rows = this.c
-      .arrayStmt("SELECT message_id, vec FROM embeddings WHERE model = ? AND message_id IN (SELECT value FROM json_each(?))")
+      .arrayStmt("SELECT message_id, vec FROM embeddings WHERE +model = ?||'' AND message_id IN (SELECT value FROM json_each(?))")
       .iterate(model, JSON.stringify(ids)) as Iterable<unknown[]>;
     for (const row of rows) {
       const bytes = row[1] as Uint8Array;

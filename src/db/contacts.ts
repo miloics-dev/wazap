@@ -40,7 +40,7 @@
  * closest: who it is is a question for the user. Groups match by their name;
  * a group the account left is not a candidate.
  */
-import type { Connection } from "./connection.js";
+import { sqlLimit, type Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
 import { foldText } from "./fold.js";
 import { idLowerBound } from "./ids.js";
@@ -246,7 +246,6 @@ interface GroupRow {
   id: number;
   jid: string;
   name: string;
-  proto: Uint8Array | null;
   last_ts: number | null;
   last_from_me: number | null;
   /** Whether the account left it, worked out the first time a match needs it. */
@@ -354,7 +353,7 @@ function personOf(row: PersonRow): Person {
  * them did is the class. A case ending the tables do not vouch for, a prefix,
  * or a match on the words that name someone else's relative, cannot resolve.
  */
-function matchWords(query: readonly QueryWord[], words: readonly string[]): Match | null {
+function matchWords(query: readonly QueryWord[], words: readonly string[], allowSubstring = true): Match | null {
   const indexes: number[] = [];
   words.forEach((word, index) => {
     if (word !== "lui") indexes.push(index);
@@ -400,6 +399,7 @@ function matchWords(query: readonly QueryWord[], words: readonly string[]): Matc
     const possessor = !used.has(0) && [...used].some((index) => possessors.has(index));
     return { class: cls, inflected, resolvable: !prefix && !unverified && !possessor, possessor };
   }
+  if (!allowSubstring) return null;
   const needle = query.map((q) => q.word).join(" ");
   const tokens = indexes.map((index) => words[index]!);
   return needle.length >= 3 && tokens.join(" ").includes(needle) ? { class: "substring", inflected: false, resolvable: false } : null;
@@ -549,21 +549,56 @@ const PEOPLE_SQL = `SELECT k.id, k.phone_jid, k.lid, k.name, k.notify, k.push_na
   WHERE k.merged_into IS NULL AND (k.phone_jid IS NOT NULL OR k.lid IS NOT NULL)
     AND (k.name IS NOT NULL OR k.notify IS NOT NULL OR k.push_name IS NOT NULL OR k.verified_name IS NOT NULL OR n.contact_id IS NOT NULL)`;
 
+const PHONE_JID_RE = /^\d+@s\.whatsapp\.net$/;
+const ZERO_JID_RE = /^0+@/;
+const DIGITS_4_RE = /^\d{4,}$/;
+
+interface BookCache {
+  writeVersion: number;
+  namesVersion: number;
+  asOfSeq: number;
+  isLatest: boolean;
+  arrived: boolean;
+  byAddressBook: AddressBookEntry[];
+  byRecent: AddressBookEntry[] | null;
+}
+
 export class Contacts {
   /** People as last folded, by contact id; an entry is folded again when anything it was read from changes. */
   private folded = new Map<number, Person>();
+  private bookCache: BookCache | null = null;
   /**
    * The last list people() read, reused whole while the database's
    * namesVersion has not moved (no contact, note, tag or pairing written
    * since), the owner is the same, and it is not older than PEOPLE_TTL_MS.
    */
-  private snapshot: { version: number; owner: string | null; at: number; people: Person[]; tokens: Map<string, Set<Person>> } | null = null;
+  private snapshot: {
+    version: number;
+    owner: string | null;
+    at: number;
+    people: Person[];
+    tokens: Map<string, Set<Person>>;
+    byPrefix3: Map<string, Array<{ token: string; owners: Set<Person> }>>;
+  } | null = null;
   private groupWords = new Map<number, { name: string; words: string[] }>();
 
   constructor(
     private readonly c: Connection,
     private readonly leftGroup: LeftGroup | null = null
   ) {}
+
+  /** Note and filed details for a person already folded in memory by find()/lookup(), avoiding a second SQL query. */
+  filedNotes(contactId: number): { note: string | null; fields: Record<string, string> | null } | null {
+    const person = this.folded.get(contactId);
+    if (person === undefined) return null;
+    if (person.row.note === null && person.fields.length === 0) return { note: null, fields: null };
+    let fields: Record<string, string> | null = null;
+    if (person.fields.length > 0) {
+      fields = {};
+      for (const f of person.fields) fields[f.key] = f.value;
+    }
+    return { note: person.row.note, fields };
+  }
 
   find(input: FindInput): FindResult {
     if (typeof input?.name !== "string") throw new StorageError("INVALID_INPUT", "find needs a name.");
@@ -589,14 +624,21 @@ export class Contacts {
 
     const now = this.c.now();
     const since90 = idLowerBound(Math.max(1, now - WINDOW_DAYS * DAY_MS));
-    const groupRows = this.groupRows();
+    let cachedGroups: GroupRow[] | null = null;
+    const getGroupRows = (): GroupRow[] => (cachedGroups ??= this.groupRows());
+    let cachedGroupMap: Map<number, GroupRow> | null = null;
+    const getGroupMap = (): Map<number, GroupRow> => (cachedGroupMap ??= new Map(getGroupRows().map((g) => [g.id, g])));
     const people = kind === "group" ? [] : this.people();
-    const qualifierGroups = qualifier.length === 0 ? [] : groupRows.filter((group) => qualifierIn(qualifier, nameWords(group.name)) && this.stillIn(group));
+    const qualifierGroups =
+      qualifier.length === 0
+        ? []
+        : getGroupRows().filter((group) => qualifierIn(qualifier, group.words ?? nameWords(group.name)) && this.stillIn(group));
 
-    const scored: Scored[] = [];
-    if (kind !== "group") scored.push(...this.matchPeople(people, query, relation, false));
-    if (kind !== "person" && relation === null) scored.push(...this.matchGroups(groupRows, query, false));
-    this.relate(scored, query, now, since90, qualifier, qualifierGroups);
+    // Pass 1: eligible matches only (skipping O(V) substring scan unless nothing eligible matches).
+    const pass1: Scored[] = [];
+    if (kind !== "group") pass1.push(...this.matchPeople(people, query, relation, false, false));
+    if (kind !== "person" && relation === null) pass1.push(...this.matchGroups(getGroupRows(), query, false, false));
+
     // The match ranks first; the qualifier and the relationship order candidates whose names match alike.
     const order = (a: Scored, b: Scored): number =>
       b.candidate.match.score - a.candidate.match.score ||
@@ -604,7 +646,15 @@ export class Contacts {
       (b.candidate.lastExchange?.at ?? -1) - (a.candidate.lastExchange?.at ?? -1) ||
       Number(b.candidate.saved) - Number(a.candidate.saved) ||
       (a.candidate.contactId ?? a.candidate.chatId ?? 0) - (b.candidate.contactId ?? b.candidate.chatId ?? 0);
-    scored.sort(order);
+
+    const pruneBeforeRelate = (list: Scored[], keepCount: number): Scored[] => {
+      if (list.length <= keepCount) return list;
+      list.sort((a, b) => b.candidate.match.score - a.candidate.match.score);
+      const cutoff = list[keepCount - 1]!.candidate.match.score;
+      let end = keepCount;
+      while (end < list.length && list[end]!.candidate.match.score === cutoff) end++;
+      return end === list.length ? list : list.slice(0, end);
+    };
 
     const result: FindResult = {
       verdict: "not_found",
@@ -612,7 +662,7 @@ export class Contacts {
       closest: [],
       query: { words, relationship: relation, qualifier: qualifierWords },
     };
-    const eligible = scored.filter((entry) => FIND_SCORES.match[entry.candidate.match.class] >= FIND_SCORES.eligibleMatch);
+    const eligible = pass1.filter((entry) => FIND_SCORES.match[entry.candidate.match.class] >= FIND_SCORES.eligibleMatch);
     if (numberTail !== "" && eligible.length > 0) {
       const onNumber = eligible.filter(({ candidate }) => {
         const [user, server] = candidate.jid.split("@");
@@ -620,41 +670,66 @@ export class Contacts {
       });
       if (onNumber.length === 0) {
         // Named so, on other numbers: who the user may have misremembered.
-        result.closest = eligible.slice(0, Math.min(limit, FIND_SCORES.closestMax)).map((entry) => this.withGroups(entry, groupRows));
+        const maxClosest = Math.min(limit, FIND_SCORES.closestMax);
+        const pruned = pruneBeforeRelate(eligible, maxClosest);
+        this.relate(pruned, query, now, since90, qualifier, qualifierGroups);
+        pruned.sort(order);
+        const gMap = getGroupMap();
+        result.closest = pruned.slice(0, maxClosest).map((entry) => this.withGroups(entry, gMap));
         return result;
       }
-      const only = onNumber[0]!.candidate;
+      const maxAmb = Math.min(limit, FIND_SCORES.ambiguousMax);
+      const pruned = pruneBeforeRelate(onNumber, Math.max(2, maxAmb));
+      this.relate(pruned, query, now, since90, qualifier, qualifierGroups);
+      pruned.sort(order);
+      const only = pruned[0]!.candidate;
       const resolved = onNumber.length === 1 && (only.match.resolvable || only.match.class === "exact" || only.match.class === "word");
       result.verdict = resolved ? "resolved" : "ambiguous";
-      const shown = resolved ? [onNumber[0]!] : onNumber.slice(0, Math.min(limit, FIND_SCORES.ambiguousMax));
-      result.candidates = shown.map((entry) => this.withGroups(entry, groupRows));
+      const shown = resolved ? [pruned[0]!] : pruned.slice(0, maxAmb);
+      const gMap = getGroupMap();
+      result.candidates = shown.map((entry) => this.withGroups(entry, gMap));
       return result;
     }
     if (eligible.length > 0) {
-      const [top, next] = eligible.map((entry) => entry.candidate);
+      const maxAmb = Math.min(limit, FIND_SCORES.ambiguousMax);
+      const pruned = pruneBeforeRelate(eligible, Math.max(2, maxAmb));
+      this.relate(pruned, query, now, since90, qualifier, qualifierGroups);
+      pruned.sort(order);
+      const top = pruned[0]!.candidate;
+      const next = pruned[1]?.candidate;
       const resolved =
-        top!.match.resolvable &&
-        top!.score >= FIND_SCORES.resolvedScore &&
+        top.match.resolvable &&
+        top.score >= FIND_SCORES.resolvedScore &&
         (next === undefined ||
-          top!.score - next.score >= FIND_SCORES.resolvedGap ||
-          (!next.match.resolvable && top!.match.score - next.match.score >= FIND_SCORES.unresolvableMatchGap));
+          top.score - next.score >= FIND_SCORES.resolvedGap ||
+          (!next.match.resolvable && top.match.score - next.match.score >= FIND_SCORES.unresolvableMatchGap));
       result.verdict = resolved ? "resolved" : "ambiguous";
-      const shown = resolved ? [eligible[0]!] : eligible.slice(0, Math.min(limit, FIND_SCORES.ambiguousMax));
-      result.candidates = shown.map((entry) => this.withGroups(entry, groupRows));
+      const shown = resolved ? [pruned[0]!] : pruned.slice(0, maxAmb);
+      const gMap = shown.some((e) => e.person !== null) ? getGroupMap() : null;
+      result.candidates = shown.map((entry) => (gMap === null ? entry.candidate : this.withGroups(entry, gMap)));
       return result;
     }
     // Who a relationship is, the user says; nothing near it is offered instead.
     if (relation !== null) return result;
-    let weak = scored;
+    // Pass 2: substring matches first; if none, fuzzy spelling fallback.
+    let weak: Scored[] = [
+      ...(kind !== "group" ? this.matchPeople(people, query, null, false, true) : []),
+      ...(kind !== "person" ? this.matchGroups(getGroupRows(), query, false, true) : []),
+    ];
     if (weak.length === 0) {
       weak = [
-        ...(kind !== "group" ? this.matchPeople(people, query, null, true) : []),
-        ...(kind !== "person" ? this.matchGroups(groupRows, query, true) : []),
+        ...(kind !== "group" ? this.matchPeople(people, query, null, true, false) : []),
+        ...(kind !== "person" ? this.matchGroups(getGroupRows(), query, true, false) : []),
       ];
-      this.relate(weak, query, now, since90, qualifier, qualifierGroups);
-      weak.sort(order);
     }
-    result.closest = weak.slice(0, Math.min(limit, FIND_SCORES.closestMax)).map((entry) => this.withGroups(entry, groupRows));
+    if (weak.length === 0) return result;
+    const maxClosest = Math.min(limit, FIND_SCORES.closestMax);
+    const pruned = pruneBeforeRelate(weak, maxClosest);
+    this.relate(pruned, query, now, since90, qualifier, qualifierGroups);
+    pruned.sort(order);
+    const shown = pruned.slice(0, maxClosest);
+    const gMap = shown.some((e) => e.person !== null) ? getGroupMap() : null;
+    result.closest = shown.map((entry) => (gMap === null ? entry.candidate : this.withGroups(entry, gMap)));
     return result;
   }
 
@@ -668,7 +743,8 @@ export class Contacts {
     const kind: FindKind = input.kind ?? "any";
     const limit = Math.max(1, Math.min(20, Math.floor(Number.isFinite(input.limit) ? input.limit! : FIND_SCORES.ambiguousMax)));
     const people = kind === "group" ? [] : this.people();
-    const groupRows = this.groupRows();
+    let cachedGroups: GroupRow[] | null = null;
+    const getGroupRows = (): GroupRow[] => (cachedGroups ??= this.groupRows());
     const exact = (value: string): ContactCandidate["match"] => ({
       class: "exact",
       source: input.source,
@@ -695,7 +771,7 @@ export class Contacts {
         if ((person.row.phone_jid !== null && wanted.has(person.row.phone_jid)) || (person.row.lid !== null && wanted.has(person.row.lid))) addPerson(person);
       }
       if (kind !== "person") {
-        for (const row of groupRows) {
+        for (const row of getGroupRows()) {
           if (wanted.has(row.jid) && this.stillIn(row)) scored.push(this.groupEntry(row, exact(row.jid)));
         }
       }
@@ -703,9 +779,11 @@ export class Contacts {
     const now = this.c.now();
     this.relate(scored, [], now, idLowerBound(Math.max(1, now - WINDOW_DAYS * DAY_MS)), [], []);
     scored.sort((a, b) => b.candidate.score - a.candidate.score || (b.candidate.lastExchange?.at ?? -1) - (a.candidate.lastExchange?.at ?? -1));
+    const shown = scored.slice(0, Math.min(limit, FIND_SCORES.ambiguousMax));
+    const gMap = shown.some((e) => e.person !== null) ? new Map(getGroupRows().map((g) => [g.id, g])) : null;
     return {
       verdict: scored.length === 0 ? "not_found" : scored.length === 1 ? "resolved" : "ambiguous",
-      candidates: scored.slice(0, Math.min(limit, FIND_SCORES.ambiguousMax)).map((entry) => this.withGroups(entry, groupRows)),
+      candidates: shown.map((entry) => (gMap === null ? entry.candidate : this.withGroups(entry, gMap))),
       closest: [],
       query: { words: [], relationship: null, qualifier: [] },
     };
@@ -723,48 +801,137 @@ export class Contacts {
     if (order !== "recent" && order !== "address_book") throw new StorageError("INVALID_INPUT", `order is recent or address_book, not ${String(order)}.`);
     const limit = Math.floor(input.limit);
     if (!(limit >= 1 && limit <= ADDRESS_BOOK_MAX_PAGE)) throw new StorageError("INVALID_INPUT", `limit is 1 to ${ADDRESS_BOOK_MAX_PAGE}.`);
-    const owner = this.c.get<{ value: string }>("SELECT value FROM meta WHERE key = 'owner'")?.value ?? null;
     const exclude = input.exclude ?? null;
 
-    const withChat = new Set<number>();
-    const lastOf = new Map<number, { at: number; fromMe: boolean }>();
-    for (const chat of this.c.all<{
-      id: number;
-      owner: number;
-      last_message_id: number | null;
-      last_ts: number | null;
-      last_from_me: number | null;
-      cleared_through_ts: number | null;
-      stored_seq: number | null;
-      type: string | null;
-    }>(DIRECT_CHATS_SQL)) {
-      withChat.add(chat.owner);
-      if (chat.last_message_id === null || chat.last_ts === null) continue;
-      // A notice (a security code that changed, the encryption banner) is not talking; nor is what came after the listing began.
-      const last =
-        (chat.stored_seq === null || chat.stored_seq <= input.asOfSeq) && chat.type !== "system"
-          ? { at: chat.last_ts, fromMe: chat.last_from_me === 1 }
-          : this.lastAsOf(chat.id, chat.cleared_through_ts, input.asOfSeq);
-      const known = lastOf.get(chat.owner);
-      if (last !== null && (known === undefined || last.at > known.at)) lastOf.set(chat.owner, last);
+    let base: AddressBookEntry[];
+    let arrived: boolean;
+    this.c.assertOpen();
+    const canCache = !this.c.readOnly && !this.c.db.isTransaction;
+    const bc = this.bookCache;
+    if (
+      canCache &&
+      bc !== null &&
+      bc.writeVersion === this.c.writeVersion &&
+      bc.namesVersion === this.c.namesVersion &&
+      (bc.asOfSeq === input.asOfSeq || (bc.isLatest && input.asOfSeq >= bc.asOfSeq))
+    ) {
+      arrived = bc.arrived;
+      if (order === "address_book") {
+        base = bc.byAddressBook;
+      } else {
+        if (bc.byRecent === null) {
+          bc.byRecent = [...bc.byAddressBook].sort((a, b) => {
+            const aAt = a.last?.at ?? null;
+            const bAt = b.last?.at ?? null;
+            if ((aAt === null) !== (bAt === null)) return aAt === null ? 1 : -1;
+            if (aAt !== null && bAt !== null && aAt !== bAt) return aAt > bAt ? -1 : 1;
+            return a.listed - b.listed || a.contactId - b.contactId;
+          });
+        }
+        base = bc.byRecent;
+      }
+    } else {
+      const owner = this.c.get<{ value: string }>("SELECT value FROM meta WHERE key = 'owner'")?.value ?? null;
+      const listedRows = this.c.all<{ id: number; phone_jid: string; name: string; listed: number }>(ADDRESS_BOOK_SQL);
+      if (listedRows.length === 0) {
+        return { entries: [], total: 0, next: null, arrived: false };
+      }
+      const withChat = new Set<number>();
+      const lastOf = new Map<number, { at: number; fromMe: boolean }>();
+      let sawNewer = false;
+      for (const chat of this.c.all<{
+        id: number;
+        owner: number;
+        last_message_id: number | null;
+        last_ts: number | null;
+        last_from_me: number | null;
+        cleared_through_ts: number | null;
+        stored_seq: number | null;
+        type: string | null;
+      }>(DIRECT_CHATS_SQL)) {
+        withChat.add(chat.owner);
+        if (chat.last_message_id === null || chat.last_ts === null) continue;
+        const newer = chat.stored_seq !== null && chat.stored_seq > input.asOfSeq;
+        // A system notice falls back to lastAsOf(asOfSeq), whose answer depends on asOfSeq
+        // whenever an older-timestamp non-system row arrived later with stored_seq > asOfSeq.
+        if (newer || chat.type === "system") sawNewer = true;
+        // A notice (a security code that changed, the encryption banner) is not talking; nor is what came after the listing began.
+        const last =
+          !newer && chat.type !== "system"
+            ? { at: chat.last_ts, fromMe: chat.last_from_me === 1 }
+            : this.lastAsOf(chat.id, chat.cleared_through_ts, input.asOfSeq);
+        const known = lastOf.get(chat.owner);
+        if (last !== null && (known === undefined || last.at > known.at)) lastOf.set(chat.owner, last);
+      }
+
+      const byAddressBook: AddressBookEntry[] = [];
+      arrived = false;
+      for (const row of listedRows) {
+        if (!isRealName(row.name) || row.phone_jid === owner || !PHONE_JID_RE.test(row.phone_jid) || ZERO_JID_RE.test(row.phone_jid)) continue;
+        // The history names only people the account has a chat with; a saved name without one came from the address book.
+        if (!withChat.has(row.id)) arrived = true;
+        byAddressBook.push({ contactId: row.id, jid: row.phone_jid, name: row.name.trim(), listed: row.listed, last: lastOf.get(row.id) ?? null });
+      }
+      const byRecent =
+        order === "recent"
+          ? [...byAddressBook].sort((a, b) => {
+              const aAt = a.last?.at ?? null;
+              const bAt = b.last?.at ?? null;
+              if ((aAt === null) !== (bAt === null)) return aAt === null ? 1 : -1;
+              if (aAt !== null && bAt !== null && aAt !== bAt) return aAt > bAt ? -1 : 1;
+              return a.listed - b.listed || a.contactId - b.contactId;
+            })
+          : null;
+      if (canCache) {
+        this.bookCache = {
+          writeVersion: this.c.writeVersion,
+          namesVersion: this.c.namesVersion,
+          asOfSeq: input.asOfSeq,
+          isLatest: !sawNewer,
+          arrived,
+          byAddressBook,
+          byRecent,
+        };
+      }
+      base = order === "recent" ? byRecent! : byAddressBook;
     }
 
-    const all: AddressBookEntry[] = [];
-    let arrived = false;
-    for (const row of this.c.all<{ id: number; phone_jid: string; name: string; listed: number }>(ADDRESS_BOOK_SQL)) {
-      if (!isRealName(row.name) || row.phone_jid === owner || !/^\d+@s\.whatsapp\.net$/.test(row.phone_jid) || /^0+@/.test(row.phone_jid)) continue;
-      // The history names only people the account has a chat with; a saved name without one came from the address book.
-      if (!withChat.has(row.id)) arrived = true;
-      if (exclude !== null && (exclude.contactIds.has(row.id) || exclude.jids.has(row.phone_jid))) continue;
-      all.push({ contactId: row.id, jid: row.phone_jid, name: row.name.trim(), listed: row.listed, last: lastOf.get(row.id) ?? null });
-    }
-    const keyOf = (entry: AddressBookEntry): AddressBookKey => ({ listed: entry.listed, id: entry.contactId, at: entry.last?.at ?? null });
-    all.sort((a, b) => compareAddressBook(order, keyOf(a), keyOf(b)));
+    const all =
+      exclude === null || (exclude.contactIds.size === 0 && exclude.jids.size === 0)
+        ? base
+        : base.filter((entry) => !exclude.contactIds.has(entry.contactId) && !exclude.jids.has(entry.jid));
     const after = input.after ?? null;
-    const start = after === null ? 0 : all.findIndex((entry) => compareAddressBook(order, keyOf(entry), after) > 0);
+    let start = 0;
+    if (after !== null) {
+      // Binary search over sorted `all` for first entry strictly after `after`.
+      let lo = 0,
+        hi = all.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const entry = all[mid]!;
+        const cmp =
+          order === "recent"
+            ? (entry.last === null) !== (after.at === null)
+              ? entry.last === null
+                ? 1
+                : -1
+              : entry.last !== null && after.at !== null && entry.last.at !== after.at
+                ? entry.last.at > after.at
+                  ? -1
+                  : 1
+                : entry.listed - after.listed || entry.contactId - after.id
+            : entry.listed - after.listed || entry.contactId - after.id;
+        if (cmp > 0) hi = mid;
+        else lo = mid + 1;
+      }
+      start = lo < all.length ? lo : -1;
+    }
     const entries = start === -1 ? [] : all.slice(start, start + limit);
     const more = start !== -1 && start + limit < all.length;
-    return { entries, total: all.length, next: more ? keyOf(entries[entries.length - 1]!) : null, arrived };
+    const lastEntry = entries[entries.length - 1];
+    const next: AddressBookKey | null =
+      more && lastEntry !== undefined ? { listed: lastEntry.listed, id: lastEntry.contactId, at: lastEntry.last?.at ?? null } : null;
+    return { entries, total: all.length, next, arrived };
   }
 
   /**
@@ -775,15 +942,19 @@ export class Contacts {
    */
   private lastAsOf(chatId: number, clearedThrough: number | null, asOfSeq: number): { at: number; fromMe: boolean } | null {
     let best: { id: number; ts: number; from_me: number } | undefined;
-    const family = [chatId, ...this.c.all<{ id: number }>("SELECT id FROM chats WHERE merged_into = ?", chatId).map((row) => row.id)];
+    const family = this.c.hasMergingChats()
+      ? [chatId, ...this.c.all<{ id: number }>("SELECT id FROM chats WHERE merged_into = ?+0", chatId).map((row) => row.id)]
+      : [chatId];
+    const minId = clearedThrough === null ? 0 : idLowerBound(clearedThrough);
+    const minTs = clearedThrough ?? 0;
     for (const id of family) {
       const row = this.c.get<{ id: number; ts: number; from_me: number }>(
         `SELECT id, ts, from_me FROM messages INDEXED BY messages_chat
-         WHERE chat_id = ? AND id >= ? AND deleted_at IS NULL AND ts > ? AND type <> 'system' AND coalesce(stored_seq, 0) <= ?
+         WHERE chat_id = ?+0 AND id >= ?+0 AND deleted_at IS NULL AND ts > ?+0 AND type <> 'system' AND coalesce(stored_seq, 0) <= ?+0
          ORDER BY id DESC LIMIT 1`,
         id,
-        clearedThrough === null ? 0 : idLowerBound(clearedThrough),
-        clearedThrough ?? 0,
+        minId,
+        minTs,
         asOfSeq
       );
       if (row !== undefined && (best === undefined || row.id > best.id)) best = row;
@@ -798,7 +969,7 @@ export class Contacts {
     const at = performance.now();
     const last = this.snapshot;
     if (last !== null && last.version === version && last.owner === owner && at - last.at < PEOPLE_TTL_MS) return last.people;
-    const ownLids = new Set(owner === null ? [] : this.c.all<{ lid: string }>("SELECT lid FROM lid_phones WHERE phone_jid = ?", owner).map((row) => row.lid));
+    const ownLids = new Set(owner === null ? [] : this.c.all<{ lid: string }>("SELECT lid FROM lid_phones WHERE phone_jid = ?||''", owner).map((row) => row.lid));
     const next = new Map<number, Person>();
     const out: Person[] = [];
     // Rows as arrays: ten thousand people read without building an object each.
@@ -813,34 +984,88 @@ export class Contacts {
     this.folded = next;
     const tokens = new Map<string, Set<Person>>();
     for (const person of out) {
-      const words = [...person.names, ...person.roles, ...person.fields].flatMap((source) => source.words);
-      for (const word of new Set(words)) {
-        const matches = tokens.get(word) ?? new Set<Person>();
+      const seen = new Set<string>();
+      for (const source of person.names) for (const word of source.words) seen.add(word);
+      for (const source of person.roles) for (const word of source.words) seen.add(word);
+      for (const source of person.fields) for (const word of source.words) seen.add(word);
+      for (const word of seen) {
+        let matches = tokens.get(word);
+        if (matches === undefined) {
+          matches = new Set<Person>();
+          tokens.set(word, matches);
+        }
         matches.add(person);
-        tokens.set(word, matches);
       }
     }
-    this.snapshot = { version, owner, at, people: out, tokens };
+    const byPrefix3 = new Map<string, Array<{ token: string; owners: Set<Person> }>>();
+    for (const [token, owners] of tokens) {
+      if (token.length < 3) continue;
+      const p3 = token.slice(0, 3);
+      let list = byPrefix3.get(p3);
+      if (list === undefined) {
+        list = [];
+        byPrefix3.set(p3, list);
+      }
+      list.push({ token, owners });
+    }
+    this.snapshot = { version, owner, at, people: out, tokens, byPrefix3 };
     return out;
   }
 
   /** People whose names (or, for a relationship, whose filed names, tags and details) meet the words asked. */
-  private matchPeople(people: readonly Person[], query: readonly QueryWord[], relation: string | null, near: boolean): Scored[] {
+  private matchPeople(
+    people: readonly Person[],
+    query: readonly QueryWord[],
+    relation: string | null,
+    near: boolean,
+    allowSubstring = true
+  ): Scored[] {
     const out: Scored[] = [];
     const inflected = relation !== null && !RELATIONSHIPS[relation]!.includes(query[0]!.word);
     const roleQuery: QueryWord[] = query.map((q) => ({ word: roleBase(q.word), forms: [], related: NO_WORDS }));
     const roleInflected = roleQuery.some((q, index) => q.word !== query[index]!.word);
     let candidates = people;
     if (relation === null && query.length > 0 && this.snapshot?.people === people) {
-      const first = query[0]!;
-      const matches = new Set<Person>();
-      for (const [token, owners] of this.snapshot.tokens) {
-        const matched = near
-          ? nearWords([first], [token])
-          : token.includes(first.word) || first.forms.includes(token) || first.related.has(token) || token === roleBase(first.word);
-        if (matched) for (const person of owners) matches.add(person);
+      const { tokens, byPrefix3 } = this.snapshot;
+      if (!near && !allowSubstring) {
+        // Fast O(1) lookup for Pass 1 (exact, inflected, diminutive, roleBase, prefix >= 3 chars); intersect across query words.
+        let narrowed: Set<Person> | null = null;
+        for (let qi = 0; qi < query.length; qi++) {
+          const q = query[qi]!;
+          const matched = new Set<Person>();
+          const addAll = (set: Set<Person> | undefined): void => {
+            if (set === undefined) return;
+            for (const p of set) if (narrowed === null || narrowed.has(p)) matched.add(p);
+          };
+          addAll(tokens.get(q.word));
+          for (const f of q.forms) addAll(tokens.get(f));
+          for (const r of q.related) addAll(tokens.get(r));
+          const rb = roleQuery[qi]!.word;
+          if (rb !== q.word) addAll(tokens.get(rb));
+          if (q.word.length >= 3) {
+            const bucket = byPrefix3.get(q.word.slice(0, 3));
+            if (bucket !== undefined) {
+              for (const entry of bucket) {
+                if (entry.token.length > q.word.length && entry.token.startsWith(q.word)) addAll(entry.owners);
+              }
+            }
+          }
+          narrowed = matched;
+          if (narrowed.size === 0) break;
+        }
+        candidates = narrowed === null || narrowed.size === 0 ? [] : [...narrowed];
+      } else {
+        const first = query[0]!;
+        const firstRole = roleQuery[0]!.word;
+        const matches = new Set<Person>();
+        for (const [token, owners] of tokens) {
+          const matched = near
+            ? nearWords([first], [token])
+            : token.includes(first.word) || first.forms.includes(token) || first.related.has(token) || token === firstRole;
+          if (matched) for (const person of owners) matches.add(person);
+        }
+        candidates = matches.size === 0 ? [] : [...matches];
       }
-      candidates = people.filter((person) => matches.has(person));
     }
     for (const person of candidates) {
       let best: ContactCandidate["match"] | null = null;
@@ -865,12 +1090,20 @@ export class Contacts {
         if (person.saved) consider(asRelation(relationWordsMatch(relation, person.savedWords)), "name", person.row.name!);
       } else {
         for (const name of person.names) {
-          consider(near ? (nearWords(query, name.words) ? { class: "fuzzy", inflected: false, resolvable: false } : null) : matchWords(query, name.words), name.source, name.value);
+          consider(
+            near
+              ? nearWords(query, name.words)
+                ? { class: "fuzzy", inflected: false, resolvable: false }
+                : null
+              : matchWords(query, name.words, allowSubstring),
+            name.source,
+            name.value
+          );
         }
         // A role or relationship the user filed ("relatie: dentist") names the person too, whole words only, as a role is said.
         if (!near && person.roles.length > 0) {
           for (const role of person.roles) {
-            const match = matchWords(roleQuery, role.words);
+            const match = matchWords(roleQuery, role.words, false);
             if (match === null || (match.class !== "exact" && match.class !== "word")) continue;
             consider({ ...match, inflected: roleInflected }, role.source, role.value);
           }
@@ -912,14 +1145,14 @@ export class Contacts {
       saved: person.saved,
       business: row.is_business === 1 || isRealName(row.verified_name),
       tags: person.tags.map((tag) => tag.tag),
-      phoneLast4: /^\d{4,}$/.test(phone) ? phone.slice(-4) : null,
+      phoneLast4: DIGITS_4_RE.test(phone) ? phone.slice(-4) : null,
     };
   }
 
   /** Every group chat with a name that is not folding into another; stillIn tells the ones the account left. */
   private groupRows(): GroupRow[] {
     const rows = this.c.all<GroupRow>(
-      `SELECT id, jid, name, proto, last_ts, last_from_me FROM chats
+      `SELECT id, jid, name, last_ts, last_from_me FROM chats
        WHERE kind = 'group' AND merged_into IS NULL AND name IS NOT NULL`
     );
     const next = new Map<number, { name: string; words: string[] }>();
@@ -937,11 +1170,14 @@ export class Contacts {
   private stillIn(group: GroupRow): boolean {
     if (group.left === undefined) {
       let left = false;
-      if (group.proto !== null && this.leftGroup !== null) {
-        try {
-          left = this.leftGroup(group.proto);
-        } catch {
-          left = false;
+      if (this.leftGroup !== null) {
+        const proto = this.c.get<{ proto: Uint8Array | null }>("SELECT proto FROM chats WHERE id = ?+0", group.id)?.proto ?? null;
+        if (proto !== null) {
+          try {
+            left = this.leftGroup(proto);
+          } catch {
+            left = false;
+          }
         }
       }
       group.left = left;
@@ -949,11 +1185,15 @@ export class Contacts {
     return !group.left;
   }
 
-  private matchGroups(groups: readonly GroupRow[], query: readonly QueryWord[], near: boolean): Scored[] {
+  private matchGroups(groups: readonly GroupRow[], query: readonly QueryWord[], near: boolean, allowSubstring = true): Scored[] {
     const out: Scored[] = [];
     for (const row of groups) {
       const words = row.words ?? nameWords(row.name);
-      const match: Match | null = near ? (nearWords(query, words) ? { class: "fuzzy", inflected: false, resolvable: false } : null) : matchWords(query, words);
+      const match: Match | null = near
+        ? nearWords(query, words)
+          ? { class: "fuzzy", inflected: false, resolvable: false }
+          : null
+        : matchWords(query, words, allowSubstring);
       if (match === null || !this.stillIn(row)) continue;
       const score = matchScore(match, "group_name");
       out.push(this.groupEntry(row, { class: match.class, source: "group_name", value: row.name, score, inflected: match.inflected, relationship: null, resolvable: match.resolvable }));
@@ -1006,22 +1246,33 @@ export class Contacts {
     const people = entries.filter((entry) => entry.person !== null);
     if (people.length > 0) {
       const merging = new Map<number, number[]>();
-      for (const row of this.c.all<{ id: number; merged_into: number }>(
-        "SELECT id, merged_into FROM contacts WHERE merged_into IN (SELECT value FROM json_each(?))",
-        JSON.stringify(people.map((entry) => entry.person!.row.id))
-      )) {
-        merging.set(row.merged_into, [...(merging.get(row.merged_into) ?? []), row.id]);
+      if (this.c.hasMergingContacts()) {
+        for (const row of this.c.all<{ id: number; merged_into: number }>(
+          "SELECT id, merged_into FROM contacts WHERE merged_into IN (SELECT value FROM json_each(?))",
+          JSON.stringify(people.map((entry) => entry.person!.row.id))
+        )) {
+          const list = merging.get(row.merged_into);
+          if (list === undefined) merging.set(row.merged_into, [row.id]);
+          else list.push(row.id);
+        }
       }
       const owners = new Map<number, Scored>();
       for (const entry of people) {
         entry.familyContacts = [entry.person!.row.id, ...(merging.get(entry.person!.row.id) ?? [])];
         for (const id of entry.familyContacts) owners.set(id, entry);
       }
-      const chats = this.c.all<{ id: number; contact_id: number; merged_into: number | null; last_ts: number | null; last_from_me: number | null }>(
-        `SELECT id, contact_id, merged_into, last_ts, last_from_me FROM chats
-         WHERE kind = 'direct' AND contact_id IN (SELECT value FROM json_each(?))`,
-        JSON.stringify([...owners.keys()])
-      );
+      const chats =
+        owners.size === 1
+          ? this.c.all<{ id: number; contact_id: number; merged_into: number | null; last_ts: number | null; last_from_me: number | null }>(
+              `SELECT id, contact_id, merged_into, last_ts, last_from_me FROM chats
+               WHERE kind = 'direct' AND contact_id = ?+0`,
+              owners.keys().next().value!
+            )
+          : this.c.all<{ id: number; contact_id: number; merged_into: number | null; last_ts: number | null; last_from_me: number | null }>(
+              `SELECT id, contact_id, merged_into, last_ts, last_from_me FROM chats
+               WHERE kind = 'direct' AND contact_id IN (SELECT value FROM json_each(?))`,
+              JSON.stringify([...owners.keys()])
+            );
       for (const chat of chats) {
         const entry = owners.get(chat.contact_id)!;
         entry.familyChats.push(chat.id);
@@ -1036,10 +1287,19 @@ export class Contacts {
 
     const byChat = new Map<number, Scored>();
     for (const entry of entries) for (const chatId of entry.familyChats) byChat.set(chatId, entry);
-    if (byChat.size > 0) {
+    if (byChat.size === 1) {
+      const chatId = byChat.keys().next().value!;
+      const row = this.c.get<{ n: number }>(
+        `SELECT count(*) AS n FROM messages INDEXED BY messages_own
+         WHERE chat_id = ?+0 AND from_me = 1 AND deleted_at IS NULL AND id >= ?+0`,
+        chatId,
+        since90
+      );
+      if (row !== undefined) byChat.get(chatId)!.candidate.ownMessages90d += row.n;
+    } else if (byChat.size > 1) {
       for (const row of this.c.all<{ chat_id: number; n: number }>(
         `SELECT chat_id, count(*) AS n FROM messages INDEXED BY messages_own
-         WHERE chat_id IN (SELECT value FROM json_each(?)) AND from_me = 1 AND deleted_at IS NULL AND id >= ?
+         WHERE chat_id IN (SELECT value FROM json_each(?)) AND from_me = 1 AND deleted_at IS NULL AND id >= ?+0
          GROUP BY chat_id`,
         JSON.stringify([...byChat.keys()]),
         since90
@@ -1052,7 +1312,7 @@ export class Contacts {
     if (qualifierGroups.length > 0 && people.length > 0) {
       for (const row of this.c.all<{ sender_id: number; chat_id: number }>(
         `SELECT DISTINCT m.sender_id, c.id AS chat_id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-         WHERE m.chat_id IN (SELECT value FROM json_each(?)) AND m.id >= ? AND m.sender_id IN (SELECT value FROM json_each(?))
+         WHERE m.chat_id IN (SELECT value FROM json_each(?)) AND m.id >= ?+0 AND m.sender_id IN (SELECT value FROM json_each(?))
            AND ${VISIBLE}`,
         JSON.stringify(qualifierGroups.map((group) => group.id)),
         since90,
@@ -1105,22 +1365,26 @@ export class Contacts {
   }
 
   /** The groups a person shares with the user, for a candidate that is returned: off their newest messages a reader may see. */
-  private withGroups(entry: Scored, groupRows: readonly GroupRow[]): ContactCandidate {
+  private withGroups(entry: Scored, groups: ReadonlyMap<number, GroupRow>): ContactCandidate {
     const candidate = entry.candidate;
     if (entry.person === null || entry.familyContacts.length === 0) return candidate;
+    if (groups.size === 0) {
+      candidate.groupsInCommon = { count: 0, names: [] };
+      return candidate;
+    }
+    const singleSender = entry.familyContacts.length === 1;
     const rows = this.c.all<{ chat_id: number; merged_into: number | null; last_id: number }>(
       `SELECT m.chat_id, c.merged_into, max(m.id) AS last_id FROM (
          SELECT chat_id, id, ts FROM messages INDEXED BY messages_sender
-         WHERE sender_id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-         ORDER BY id DESC LIMIT ?) m
+         WHERE ${singleSender ? "sender_id = ?+0" : "sender_id IN (SELECT value FROM json_each(?))"}
+           AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?+0)
+         ORDER BY id DESC LIMIT ${sqlLimit(GROUP_SCAN_MESSAGES)}) m
        JOIN chats c ON c.id = m.chat_id
        WHERE m.ts > coalesce(c.cleared_through_ts, 0)
        GROUP BY m.chat_id ORDER BY last_id DESC`,
-      JSON.stringify(entry.familyContacts),
-      this.c.now(),
-      GROUP_SCAN_MESSAGES
+      singleSender ? entry.familyContacts[0]! : JSON.stringify(entry.familyContacts),
+      this.c.now()
     );
-    const groups = new Map(groupRows.map((group) => [group.id, group]));
     const names: string[] = [];
     const seen = new Set<number>();
     for (const row of rows) {

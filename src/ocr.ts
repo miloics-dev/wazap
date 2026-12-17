@@ -8,19 +8,25 @@
  * Runs locally through the shared native helper slots with bounded CPU, memory
  * and time; nothing ever leaves the machine.
  */
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { callCancelled, throwIfCancelled } from "./cancel.js";
 import { log } from "./logger.js";
-import { helperSlots, runNative } from "./native-run.js";
+import { helperSlots, NativeMemoryError, residentBytes, runNative } from "./native-run.js";
 import { which } from "./transcribe/local.js";
 
 /** Maximum OCR characters stored per image message. */
 export const OCR_TEXT_MAX = 2_000;
 /** Per-image timeout for OCR. */
 const OCR_TIMEOUT_MS = 15_000;
+/** Max timeout & stdout cap for a macOS Vision --stdin0 batch. */
+const OCR_BATCH_MAX_TIMEOUT_MS = 180_000;
+const OCR_BATCH_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+const OCR_RSS_POLL_MS = 250;
 /** Resident memory cap for one OCR invocation. */
 const OCR_RSS_BYTES = 512 * 1024 * 1024;
 /** Compilation timeout & memory cap for the one-time macOS Vision helper. */
@@ -29,7 +35,19 @@ const VISION_COMPILE_RSS_BYTES = 1024 * 1024 * 1024;
 /** Minimum alphanumeric characters required to keep OCR output rather than treating an image as textless. */
 const MIN_ALNUM_CHARS = 5;
 
+const CONTROL_CHAR_RE = /(?![\r\n\t])\p{Cc}/gu;
+const LINE_SPLIT_RE = /\r?\n/;
+const SPACE_RUN_RE = /[ \t]+/g;
+const ALNUM_ONE_RE = /[\p{L}\p{N}]/u;
+const ALNUM_ALL_RE = /[\p{L}\p{N}]/gu;
+
 export type OcrRunner = (imagePath: string, signal?: AbortSignal) => Promise<string>;
+export interface OcrBatchItem {
+  path: string;
+  ok: boolean;
+  text?: string;
+  error?: string;
+}
 
 const FALLBACK_BINS = ["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract"];
 
@@ -37,21 +55,49 @@ const VISION_SWIFT = `import Foundation
 import Vision
 import ImageIO
 
-guard CommandLine.arguments.count > 1 else { exit(2) }
-let url = URL(fileURLWithPath: CommandLine.arguments[1])
-guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-      let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-  fputs("cannot decode image\\n", stderr)
-  exit(1)
+func recognize(_ path: String) throws -> String {
+  let url = URL(fileURLWithPath: path)
+  guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+        let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+    throw NSError(domain: "wazap.ocr", code: 1, userInfo: [NSLocalizedDescriptionKey: "cannot decode image"])
+  }
+  let req = VNRecognizeTextRequest()
+  req.recognitionLevel = .accurate
+  req.usesLanguageCorrection = true
+  req.recognitionLanguages = ["ro-RO", "en-US"]
+  let handler = VNImageRequestHandler(cgImage: img, options: [:])
+  try handler.perform([req])
+  let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+  return lines.joined(separator: "\\n")
 }
-let req = VNRecognizeTextRequest()
-req.recognitionLevel = .accurate
-req.usesLanguageCorrection = true
-req.recognitionLanguages = ["ro-RO", "en-US"]
-let handler = VNImageRequestHandler(cgImage: img, options: [:])
-try handler.perform([req])
-let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-print(lines.joined(separator: "\\n"))
+
+guard CommandLine.arguments.count > 1 else { exit(2) }
+if CommandLine.arguments[1] == "--stdin0" {
+  let data = FileHandle.standardInput.readDataToEndOfFile()
+  let paths = data.split(separator: 0).compactMap { String(data: Data($0), encoding: .utf8) }.filter { !$0.isEmpty }
+  for path in paths {
+    autoreleasepool {
+      var obj: [String: Any] = ["path": path]
+      do {
+        obj["ok"] = true
+        obj["text"] = try recognize(path)
+      } catch {
+        obj["ok"] = false
+        obj["error"] = error.localizedDescription
+      }
+      if let out = try? JSONSerialization.data(withJSONObject: obj), let line = String(data: out, encoding: .utf8) {
+        print(line)
+      }
+    }
+  }
+} else {
+  do {
+    print(try recognize(CommandLine.arguments[1]))
+  } catch {
+    fputs("\\(error.localizedDescription)\\n", stderr)
+    exit(1)
+  }
+}
 `;
 
 const VISION_HASH = createHash("sha256").update(VISION_SWIFT).digest("hex").slice(0, 12);
@@ -161,19 +207,155 @@ export function tesseractLanguages(bin: string): Promise<string> {
 }
 
 /**
+ * Cleans extracted OCR or document text: strips control characters, collapses
+ * spacing, drops pure-symbol noise lines, and caps to `maxChars`.
+ */
+export function cleanExtractedText(raw: string, maxChars: number): string {
+  const lines = raw
+    .replace(CONTROL_CHAR_RE, " ")
+    .split(LINE_SPLIT_RE)
+    .map((line) => line.replace(SPACE_RUN_RE, " ").trim())
+    .filter((line) => line.length >= 2 && ALNUM_ONE_RE.test(line));
+  const cleaned = lines.join("\n").trim();
+  const alnum = (cleaned.match(ALNUM_ALL_RE) ?? []).length;
+  if (alnum < MIN_ALNUM_CHARS) return "";
+  return cleaned.length <= maxChars ? cleaned : cleaned.slice(0, maxChars);
+}
+
+/**
  * Cleans raw OCR output: strips control characters, collapses spacing,
  * drops pure-symbol noise lines, and returns "" for textless photos.
  */
 export function cleanOcrText(raw: string): string {
-  const lines = raw
-    .replace(/(?![\r\n\t])\p{Cc}/gu, " ")
-    .split(/\r?\n/)
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
-    .filter((line) => line.length >= 2 && /[\p{L}\p{N}]/u.test(line));
-  const cleaned = lines.join("\n").trim();
-  const alnum = (cleaned.match(/[\p{L}\p{N}]/gu) ?? []).length;
-  if (alnum < MIN_ALNUM_CHARS) return "";
-  return cleaned.length <= OCR_TEXT_MAX ? cleaned : cleaned.slice(0, OCR_TEXT_MAX);
+  return cleanExtractedText(raw, OCR_TEXT_MAX);
+}
+
+/**
+ * Runs a batch of image paths through one macOS Vision `--stdin0` process so
+ * backlog OCR avoids per-image Vision framework startup overhead. Returns null
+ * when macOS Vision is unavailable so callers fall back to single-image OCR.
+ */
+export async function ocrFilesBatch(
+  paths: readonly string[],
+  signal?: AbortSignal,
+  dataDir?: string
+): Promise<OcrBatchItem[] | null> {
+  if (paths.length === 0) return [];
+  const vision = await visionBinary(dataDir, signal);
+  if (vision === null) return null;
+  for (const p of paths) {
+    if (p.includes("\0")) return null;
+  }
+  const timeoutMs = Math.min(OCR_BATCH_MAX_TIMEOUT_MS, Math.max(OCR_TIMEOUT_MS, OCR_TIMEOUT_MS * paths.length));
+  return helperSlots.run(
+    () =>
+      new Promise<OcrBatchItem[]>((resolve, reject) => {
+        try {
+          throwIfCancelled(signal);
+        } catch (err) {
+          reject(err);
+          return;
+        }
+        let settled = false;
+        let overLimit = false;
+        let stdoutOverflow = false;
+        let timedOut = false;
+        let reading = false;
+        let stdout = "";
+        let stdoutBytes = 0;
+        let stderr = "";
+
+        const child = spawn(vision, ["--stdin0"], {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+
+        const cleanup = (): void => {
+          clearTimeout(timer);
+          clearInterval(watch);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const finish = (err: Error | null): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (err !== null) {
+            reject(err);
+            return;
+          }
+          try {
+            const items: OcrBatchItem[] = [];
+            for (const rawLine of stdout.split(LINE_SPLIT_RE)) {
+              const line = rawLine.trim();
+              if (line === "") continue;
+              const parsed = JSON.parse(line) as Partial<OcrBatchItem>;
+              if (typeof parsed.path !== "string") continue;
+              items.push({
+                path: parsed.path,
+                ok: parsed.ok === true,
+                ...(typeof parsed.text === "string" ? { text: cleanOcrText(parsed.text) } : {}),
+                ...(typeof parsed.error === "string" ? { error: parsed.error } : {}),
+              });
+            }
+            resolve(items);
+          } catch (parseErr) {
+            reject(parseErr instanceof Error ? parseErr : new Error(String(parseErr)));
+          }
+        };
+
+        const onAbort = (): void => {
+          child.kill("SIGKILL");
+          finish(callCancelled());
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+
+        const timer = setTimeout(() => {
+          timedOut = true;
+          child.kill("SIGKILL");
+        }, timeoutMs);
+        timer.unref();
+
+        const watch = setInterval(() => {
+          if (reading || child.pid === undefined || child.exitCode !== null) return;
+          reading = true;
+          void residentBytes(child.pid).then((rss) => {
+            reading = false;
+            if (rss !== null && rss > OCR_RSS_BYTES && child.exitCode === null) {
+              overLimit = true;
+              child.kill("SIGKILL");
+            }
+          });
+        }, OCR_RSS_POLL_MS);
+        watch.unref();
+
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          stdoutBytes += Buffer.byteLength(chunk, "utf8");
+          if (stdoutBytes > OCR_BATCH_MAX_STDOUT_BYTES) {
+            stdoutOverflow = true;
+            child.kill("SIGKILL");
+            return;
+          }
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk: string) => {
+          if (stderr.length < 16_384) stderr += chunk;
+        });
+        child.on("error", (err) => finish(err));
+        child.on("close", (code) => {
+          if (overLimit) finish(new NativeMemoryError(OCR_RSS_BYTES, stderr));
+          else if (stdoutOverflow) finish(new Error("vision ocr batch output exceeded limit"));
+          else if (timedOut) finish(new Error("vision ocr batch timed out"));
+          else if (signal?.aborted === true) finish(callCancelled());
+          else if (code !== 0) finish(new Error(stderr.trim() || `vision ocr exited with code ${code ?? -1}`));
+          else finish(null);
+        });
+        child.stdin.on("error", () => {});
+        child.stdin.end(`${paths.join("\0")}\0`);
+      }),
+    signal
+  );
 }
 
 async function runTesseract(imagePath: string, signal?: AbortSignal): Promise<string> {

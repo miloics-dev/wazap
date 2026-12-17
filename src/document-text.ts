@@ -17,6 +17,8 @@ export interface TextJob {
   /** 1-based, inclusive; `to` null runs until the budget is spent. Pages are a PDF's, a presentation's slides, or parts of any other document. */
   pages: { from: number; to: number | null };
   budget: number;
+  /** Indexing fast path: caller only wants the first `budget` characters, not total parts/pagination metadata. */
+  maxCharsOnly?: boolean;
 }
 
 /** What `pages` counts in a document: a PDF's pages, a presentation's slides, or parts of about one budget of a document with no pages of its own. */
@@ -52,11 +54,26 @@ export async function extractText(job: TextJob): Promise<TextResult> {
         if (err instanceof ZipError) return { text: "", truncated: false, unreadable: true, note: `This ${job.format} could not be read: ${err.message}.` };
         throw err;
       }
-    case "html":
+    case "html": {
       // The whole page up to the window, stripped before it is cut: a long <head> of styles or scripts must not use up the budget.
-      return flowed(htmlText(decodeText(job.bytes, FLOW_MAX_BYTES)), job, job.bytes.length > FLOW_MAX_BYTES);
-    case "text":
+      const { text, cutShort } = htmlTextBounded(
+        decodeText(job.bytes, FLOW_MAX_BYTES),
+        job.maxCharsOnly && job.pages.from === 1 ? job.budget : undefined
+      );
+      return flowed(text, job, job.bytes.length > FLOW_MAX_BYTES || cutShort);
+    }
+    case "text": {
+      if (job.maxCharsOnly && job.pages.from === 1) {
+        const byteCap = Math.min(FLOW_MAX_BYTES, Math.max(32_768, job.budget * 8));
+        if (job.bytes.length > byteCap) {
+          const quick = tidyText(decodeText(job.bytes, byteCap));
+          if (quick.length > job.budget) {
+            return { text: quick.slice(0, job.budget), truncated: true };
+          }
+        }
+      }
       return flowed(decodeText(job.bytes, FLOW_MAX_BYTES), job, job.bytes.length > FLOW_MAX_BYTES);
+    }
   }
 }
 
@@ -86,6 +103,10 @@ async function flowed(text: string, job: TextJob, cutShort = false): Promise<Tex
     const all = [...(note === undefined ? [] : [note]), ...notes];
     return all.length === 0 ? {} : { note: all.join(" ") };
   };
+  if (job.maxCharsOnly && job.pages.from === 1) {
+    const truncated = tidy.length > job.budget || cutShort;
+    return { text: tidy.length <= job.budget ? tidy : tidy.slice(0, job.budget), truncated };
+  }
   if (tidy === "" || (tidy.length <= job.budget && job.pages.from === 1)) return { text: tidy, truncated: false, ...said() };
   const parts = partsOf(tidy, job.budget - PART_MARKER_ROOM);
   const { chars: _chars, note, ...result } = await pagedTextAsync(parts.map((part) => () => part), job, "part");
@@ -130,14 +151,15 @@ function tidyText(text: string): string {
  */
 export function decodeText(bytes: Uint8Array, limit: number): string {
   const head = bytes.subarray(0, Math.min(bytes.length, limit));
-  if (head[0] === 0xff && head[1] === 0xfe) return new TextDecoder("utf-16le").decode(head.subarray(2));
-  if (head[0] === 0xfe && head[1] === 0xff) return new TextDecoder("utf-16be").decode(head.subarray(2));
-  if (head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) return new TextDecoder("utf-8").decode(head.subarray(3));
+  const stream = head.length < bytes.length;
+  if (head[0] === 0xff && head[1] === 0xfe) return new TextDecoder("utf-16le").decode(head.subarray(2), { stream });
+  if (head[0] === 0xfe && head[1] === 0xff) return new TextDecoder("utf-16be").decode(head.subarray(2), { stream });
+  if (head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) return new TextDecoder("utf-8").decode(head.subarray(3), { stream });
   const declared = declaredCharset(head);
-  if (declared !== null && declared !== "utf-8") return new TextDecoder(declared).decode(head);
+  if (declared !== null && declared !== "utf-8") return new TextDecoder(declared).decode(head, { stream });
   try {
     // `stream`: a character the limit cut in two is not an error.
-    return new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: head.length < bytes.length });
+    return new TextDecoder("utf-8", { fatal: true }).decode(head, { stream });
   } catch {
     return new TextDecoder(legacyCodePage(head)).decode(head);
   }
@@ -192,6 +214,32 @@ const HIDDEN_ELEMENTS = new Set(["script", "style", "noscript", "template", "svg
 /** Closing tags that end a line of text. */
 const BLOCK_ELEMENTS = new Set(["p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "table", "section", "article", "blockquote", "pre", "ul", "ol"]);
 
+const HIDDEN_END_RES = new Map<string, RegExp>(
+  [...HIDDEN_ELEMENTS].map((tag) => [tag, new RegExp(`</${tag}\\s*>`, "gi")])
+);
+const XML_DROP_RES = new Map<string, RegExp>();
+const XML_CLOSE_RES = new Map<string, RegExp>();
+const HTML_TAG_NAME_RE = /^\/?([a-zA-Z][a-zA-Z0-9:-]*)/;
+const XML_TAB_RE = /<w:tab\/>|<text:tab\/>/g;
+const XML_BR_RE = /<w:(br|cr)\b[^>]*\/>|<a:br\b[^>]*\/>|<text:line-break\/>/g;
+const XML_SPACE_RE = /<text:s(?:\s+text:c="(\d+)")?\s*\/>/g;
+const XML_STRIP_RE = /<[^>]*>/g;
+
+function isOtherWhitespace(code: number): boolean {
+  return (
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
 /**
  * An HTML page's visible words: comments, scripts, styles and the like
  * dropped, blocks on lines of their own, cells apart by tabs. One pass from
@@ -199,15 +247,91 @@ const BLOCK_ELEMENTS = new Set(["p", "div", "li", "tr", "h1", "h2", "h3", "h4", 
  * megabytes takes as long as its length. A "<" that starts no tag is text.
  */
 export function htmlText(html: string): string {
+  return htmlTextBounded(html).text;
+}
+
+/**
+ * Same as `htmlText`, with an optional `maxChars` fast stop for indexing.
+ * Tracks exact confirmed post-`tidyText` character count so leading/pretty-print
+ * whitespace and empty tags never prematurely exhaust the budget.
+ */
+function htmlTextBounded(html: string, maxChars?: number): { text: string; cutShort: boolean } {
+  const bounded = maxChars !== undefined;
   const parts: string[] = [];
   let at = 0;
+  let cutShort = false;
+  let seenVisible = false;
+  let confirmedTidyLen = 0;
+  let pendingLineWs = 0;
+  let pendingNewlines = 0;
+  let pendingOtherWs = 0;
+  let prevCr = false;
+
+  const pushDecoded = (piece: string): boolean => {
+    if (!bounded) {
+      parts.push(piece);
+      return false;
+    }
+    for (let i = 0; i < piece.length; i++) {
+      const code = piece.charCodeAt(i);
+      if (prevCr) {
+        prevCr = false;
+        if (code === 0x0a) continue;
+      }
+      if (code === 0x0d || code === 0x0a) {
+        if (code === 0x0d) prevCr = true;
+        if (!seenVisible) continue;
+        pendingLineWs = 0;
+        if (pendingNewlines < 2) pendingNewlines++;
+        continue;
+      }
+      if (code === 0x20 || code === 0x09 || code === 0x00a0) {
+        if (!seenVisible) continue;
+        pendingLineWs++;
+        continue;
+      }
+      if (isOtherWhitespace(code)) {
+        if (!seenVisible) continue;
+        pendingOtherWs += pendingNewlines + pendingLineWs + 1;
+        pendingNewlines = 0;
+        pendingLineWs = 0;
+        continue;
+      }
+      if (!seenVisible) {
+        seenVisible = true;
+        confirmedTidyLen = 1;
+      } else {
+        confirmedTidyLen += pendingNewlines + pendingLineWs + pendingOtherWs + 1;
+        pendingNewlines = 0;
+        pendingLineWs = 0;
+        pendingOtherWs = 0;
+      }
+      if (confirmedTidyLen > maxChars) {
+        let cut = i + 1;
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < piece.length) {
+          const low = piece.charCodeAt(i + 1);
+          if (low >= 0xdc00 && low <= 0xdfff) cut = i + 2;
+        }
+        parts.push(piece.slice(0, cut));
+        cutShort = true;
+        return true;
+      }
+    }
+    parts.push(piece);
+    return false;
+  };
+
   while (at < html.length) {
     const open = html.indexOf("<", at);
     if (open < 0) {
-      parts.push(html.slice(at));
+      const tail = html.slice(at);
+      pushDecoded(bounded ? decodeEntities(tail) : tail);
       break;
     }
-    parts.push(html.slice(at, open));
+    if (open > at) {
+      const chunk = html.slice(at, open);
+      if (pushDecoded(bounded ? decodeEntities(chunk) : chunk)) break;
+    }
     if (html.startsWith("<!--", open)) {
       const end = html.indexOf("-->", open + 4);
       at = end < 0 ? html.length : end + 3;
@@ -216,47 +340,69 @@ export function htmlText(html: string): string {
     const next = html.charCodeAt(open + 1);
     const startsTag = next === 0x2f || next === 0x21 || next === 0x3f || (next >= 0x41 && next <= 0x5a) || (next >= 0x61 && next <= 0x7a);
     if (!startsTag) {
-      parts.push("<");
+      if (pushDecoded("<")) break;
       at = open + 1;
       continue;
     }
     const close = html.indexOf(">", open + 1);
     // No ">" anywhere after: no tag can follow, and the rest is text.
     if (close < 0) {
-      parts.push(html.slice(open));
+      const rest = html.slice(open);
+      pushDecoded(bounded ? decodeEntities(rest) : rest);
       break;
     }
-    const name = /^\/?([a-zA-Z][a-zA-Z0-9:-]*)/.exec(html.slice(open + 1, Math.min(close, open + 66)));
+    const name = HTML_TAG_NAME_RE.exec(html.slice(open + 1, Math.min(close, open + 66)));
     const tag = name?.[1]?.toLowerCase() ?? "";
     const closing = html[open + 1] === "/";
     at = close + 1;
     if (!closing && HIDDEN_ELEMENTS.has(tag) && html[close - 1] !== "/") {
-      const ending = new RegExp(`</${tag}\\s*>`, "gi");
+      const ending = HIDDEN_END_RES.get(tag)!;
       ending.lastIndex = at;
       const found = ending.exec(html);
       at = found === null ? html.length : found.index + found[0].length;
     } else if (tag === "br") {
-      parts.push("\n");
+      if (pushDecoded("\n")) break;
     } else if (closing && BLOCK_ELEMENTS.has(tag)) {
-      parts.push("\n");
+      if (pushDecoded("\n")) break;
     } else if (closing && (tag === "td" || tag === "th")) {
-      parts.push("\t");
+      if (pushDecoded("\t")) break;
     }
   }
-  return decodeEntities(parts.join(""));
+  return { text: bounded ? parts.join("") : decodeEntities(parts.join("")), cutShort };
 }
 
 /** XML with the given closing tags ended as lines (and cells as tabs), every tag dropped, entities decoded. */
 function xmlText(xml: string, rules: { line: string[]; tab?: string[]; drop?: string[] }): string {
   let out = xml;
-  for (const tag of rules.drop ?? []) out = out.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, "g"), "");
+  for (const tag of rules.drop ?? []) {
+    let re = XML_DROP_RES.get(tag);
+    if (re === undefined) {
+      re = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, "g");
+      XML_DROP_RES.set(tag, re);
+    }
+    out = out.replace(re, "");
+  }
   out = out
-    .replace(/<w:tab\/>|<text:tab\/>/g, "\t")
-    .replace(/<w:(br|cr)\b[^>]*\/>|<a:br\b[^>]*\/>|<text:line-break\/>/g, "\n")
-    .replace(/<text:s(?:\s+text:c="(\d+)")?\s*\/>/g, (_whole, count: string | undefined) => " ".repeat(Math.min(Number(count ?? 1), 100)));
-  for (const tag of rules.line) out = out.replace(new RegExp(`</${tag}>`, "g"), "\n");
-  for (const tag of rules.tab ?? []) out = out.replace(new RegExp(`</${tag}>`, "g"), "\t");
-  return decodeEntities(out.replace(/<[^>]*>/g, ""));
+    .replace(XML_TAB_RE, "\t")
+    .replace(XML_BR_RE, "\n")
+    .replace(XML_SPACE_RE, (_whole, count: string | undefined) => " ".repeat(Math.min(Number(count ?? 1), 100)));
+  for (const tag of rules.line) {
+    let re = XML_CLOSE_RES.get(tag);
+    if (re === undefined) {
+      re = new RegExp(`</${tag}>`, "g");
+      XML_CLOSE_RES.set(tag, re);
+    }
+    out = out.replace(re, "\n");
+  }
+  for (const tag of rules.tab ?? []) {
+    let re = XML_CLOSE_RES.get(tag);
+    if (re === undefined) {
+      re = new RegExp(`</${tag}>`, "g");
+      XML_CLOSE_RES.set(tag, re);
+    }
+    out = out.replace(re, "\t");
+  }
+  return decodeEntities(out.replace(XML_STRIP_RE, ""));
 }
 
 /** Entries named `prefix<n>.xml`, in the order of n. */
@@ -533,15 +679,21 @@ async function pdfText(job: TextJob): Promise<TextResult> {
     stopAtErrors: false,
     verbosity: 0,
   });
-  const readers = Array.from({ length: doc.numPages }, (_, i) => async () => {
-    const page = await doc.getPage(i + 1);
-    const content = await page.getTextContent();
-    page.cleanup();
-    return (content.items as PdfTextItem[]).map((item) => (item.str ?? "") + (item.hasEOL ? "\n" : "")).join("");
-  });
-  const { chars, ...result } = await pagedTextAsync(readers, job, "page");
-  // No visible character on any page asked: a scan, whose words are only in its picture. A page with a
-  // few words is text, however short, and is returned as such.
-  const scanned = chars.length > 0 && chars.every((count) => count === 0);
-  return scanned ? { ...result, text: "", truncated: false, scanned: true } : result;
+  try {
+    const readers = Array.from({ length: doc.numPages }, (_, i) => async () => {
+      const page = await doc.getPage(i + 1);
+      const content = await page.getTextContent();
+      page.cleanup();
+      return (content.items as PdfTextItem[]).map((item) => (item.str ?? "") + (item.hasEOL ? "\n" : "")).join("");
+    });
+    const { chars, ...result } = await pagedTextAsync(readers, job, "page");
+    // No visible character on any page asked: a scan, whose words are only in its picture. A page with a
+    // few words is text, however short, and is returned as such.
+    const scanned = chars.length > 0 && chars.every((count) => count === 0);
+    return scanned ? { ...result, text: "", truncated: false, scanned: true } : result;
+  } finally {
+    const closable = doc as { destroy?: () => Promise<void>; cleanup?: () => Promise<void> };
+    if (typeof closable.destroy === "function") await closable.destroy().catch(() => {});
+    else if (typeof closable.cleanup === "function") await closable.cleanup().catch(() => {});
+  }
 }

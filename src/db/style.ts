@@ -74,17 +74,106 @@ const MIN_ADDRESS_MESSAGES = 2;
 const EMOJI = /\p{Extended_Pictographic}/u;
 /** Spaces, emoji, and the joiner and variation selector that build emoji sequences, at the end of a message. */
 const TRAILING_DECORATION = /(?:\s|\p{Extended_Pictographic}|\u200d|\ufe0f)+$/u;
+const COMBINING_MARKS = /\p{M}+/gu;
+const WORD_SPLIT = /[^\p{L}\p{N}-]+/u;
+const TRIM_HYPHENS = /^-+|-+$/g;
+const FIRST_LETTER = /\p{L}/u;
+const ANY_LETTER = /\p{L}/gu;
+const ENDS_PUNCT = /[.!?…]$/;
+const QUOTED_SPEECH = /„[^”"]*[”"]|“[^”]*”|"[^"]*"|«[^»]*»/gu;
+const REPORTED_SPEECH = /\b(?:zis|zice|spus|spune|scris|scrie|[îi]ntrebat|[îi]ntreab[ăa]|r[ăa]spuns|said|says|wrote|writes|asked|told)\s*:/iu;
+
+function isAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
 
 /** Case- and diacritic-free, the way the tables above are spelled. */
 function fold(text: string): string {
-  return text.normalize("NFD").replace(/\p{M}+/gu, "").toLowerCase();
+  if (isAscii(text)) return text.toLowerCase();
+  return text.normalize("NFD").replace(COMBINING_MARKS, "").toLowerCase();
 }
 
-function words(text: string): string[] {
-  return fold(text)
-    .split(/[^\p{L}\p{N}-]+/u)
-    .map((word) => word.replace(/^-+|-+$/g, ""))
-    .filter((word) => word !== "");
+/** Visits each folded word token without allocating an intermediate array on ASCII text. */
+function forEachWord(text: string, ascii: boolean, visit: (token: string) => void): void {
+  if (ascii) {
+    const lower = text.toLowerCase();
+    const len = lower.length;
+    let i = 0;
+    while (i < len) {
+      let c = lower.charCodeAt(i);
+      while (i < len && !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45)) {
+        i++;
+        if (i < len) c = lower.charCodeAt(i);
+      }
+      if (i >= len) break;
+      let start = i;
+      while (i < len) {
+        c = lower.charCodeAt(i);
+        if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 45)) break;
+        i++;
+      }
+      let end = i;
+      while (start < end && lower.charCodeAt(start) === 45) start++;
+      while (end > start && lower.charCodeAt(end - 1) === 45) end--;
+      if (end > start) visit(lower.slice(start, end));
+    }
+    return;
+  }
+  const parts = fold(text).split(WORD_SPLIT);
+  for (let i = 0; i < parts.length; i++) {
+    const raw = parts[i]!;
+    if (raw === "") continue;
+    const token = raw.charCodeAt(0) === 45 || raw.charCodeAt(raw.length - 1) === 45 ? raw.replace(TRIM_HYPHENS, "") : raw;
+    if (token !== "") visit(token);
+  }
+}
+
+function codePointLength(text: string, ascii: boolean): number {
+  if (ascii) return text.length;
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+    }
+    count++;
+  }
+  return count;
+}
+
+function hasMinLetters(text: string, min: number): boolean {
+  if (isAscii(text)) {
+    let n = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+        if (++n >= min) return true;
+      }
+    }
+    return false;
+  }
+  ANY_LETTER.lastIndex = 0;
+  let n = 0;
+  while (ANY_LETTER.exec(text) !== null) {
+    if (++n >= min) return true;
+  }
+  return false;
+}
+
+function endsWithPunct(text: string, ascii: boolean): boolean {
+  if (text.length === 0) return false;
+  const last = text.charCodeAt(text.length - 1);
+  if (last === 46 || last === 33 || last === 63 || last === 8230) return true;
+  if (ascii) return false;
+  return ENDS_PUNCT.test(text.replace(TRAILING_DECORATION, ""));
+}
+
+function isRoWord(token: string): boolean {
+  return RO_WORDS.has(token) || (token.includes("-") && RO_CLITIC.test(token));
 }
 
 function percentile(sorted: readonly number[], q: number): number {
@@ -95,12 +184,31 @@ function percentile(sorted: readonly number[], q: number): number {
 const rate = (count: number, total: number): number => (total === 0 ? 0 : Math.round((count / total) * 100) / 100);
 
 /**
+ * Language-only classifier for a single message: applies the same quoted and
+ * reported-speech stripping and function-word tables as `messageStyle()`,
+ * skipping length, emoji, capitalization, punctuation, diacritics and address.
+ */
+export function detectMessageLanguage(text: string): MessageStyle["language"] {
+  const trimmed = text.trim();
+  if (trimmed === "") return "other";
+  const own = ownWords(trimmed);
+  let roHits = 0;
+  let enHits = 0;
+  forEachWord(own, isAscii(own), (token) => {
+    if (isRoWord(token)) roHits++;
+    else if (EN_WORDS.has(token)) enHits++;
+  });
+  return roHits > enHits ? "ro" : enHits > roHits ? "en" : "other";
+}
+
+/**
  * The style of `texts` — the user's own messages, newest first or in any
  * order. `oneToOne` makes plural verbs count as formal address, which in a
  * group they are not.
  */
 export function styleOf(texts: readonly string[], basis: StyleStats["basis"], options: { oneToOne?: boolean } = {}): StyleStats {
-  const messages = texts.map((text) => text.trim()).filter((text) => text !== "");
+  const oneToOne = options.oneToOne === true;
+  let total = 0;
   let ro = 0;
   let en = 0;
   const romanian: string[] = [];
@@ -111,42 +219,71 @@ export function styleOf(texts: readonly string[], basis: StyleStats["basis"], op
   let capital = 0;
   let punct = 0;
   const lengths: number[] = [];
-  for (const text of messages) {
-    const tokens = words(text);
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i]!.trim();
+    if (text === "") continue;
+    total++;
+    const ascii = isAscii(text);
     let roHits = 0;
     let enHits = 0;
-    for (const token of tokens) {
-      if (RO_WORDS.has(token) || RO_CLITIC.test(token)) roHits++;
+    let hasFormal = false;
+    let hasFormalVerb = false;
+    let hasSeveral = false;
+    let hasInformal = false;
+    forEachWord(text, ascii, (token) => {
+      if (isRoWord(token)) roHits++;
       else if (EN_WORDS.has(token)) enHits++;
-    }
+      if (!hasFormal && FORMAL.has(token)) hasFormal = true;
+      if (oneToOne && !hasFormalVerb && FORMAL_VERBS.has(token)) hasFormalVerb = true;
+      if (oneToOne && !hasSeveral && SEVERAL_READERS.has(token)) hasSeveral = true;
+      if (!hasInformal && INFORMAL.has(token)) hasInformal = true;
+    });
     if (roHits > enHits) {
       ro++;
       romanian.push(text);
-      const address = addressOf(tokens, options.oneToOne === true);
-      if (address === "dumneavoastra") formal++;
-      else if (address === "tu") informal++;
+      if (hasFormal || (oneToOne && !hasSeveral && hasFormalVerb)) formal++;
+      else if (hasInformal) informal++;
     } else if (enHits > roHits) {
       en++;
     }
-    lengths.push([...text].length);
-    if (EMOJI.test(text)) emoji++;
-    const letter = /\p{L}/u.exec(text);
-    if (letter !== null) {
-      lettered++;
-      if (letter[0] !== letter[0].toLowerCase() && letter[0] === letter[0].toUpperCase()) capital++;
+    lengths.push(codePointLength(text, ascii));
+    if (!ascii && EMOJI.test(text)) emoji++;
+    if (ascii) {
+      for (let j = 0; j < text.length; j++) {
+        const c = text.charCodeAt(j);
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+          lettered++;
+          if (c <= 90) capital++;
+          break;
+        }
+      }
+    } else {
+      const letter = FIRST_LETTER.exec(text);
+      if (letter !== null) {
+        lettered++;
+        const ch = letter[0];
+        if (ch !== ch.toLowerCase() && ch === ch.toUpperCase()) capital++;
+      }
     }
-    if (/[.!?…]$/u.test(text.replace(TRAILING_DECORATION, ""))) punct++;
+    if (endsWithPunct(text, ascii)) punct++;
   }
   const classified = ro + en;
   const language: StyleStats["language"] = classified === 0 ? "other" : ro / classified >= 0.6 ? "ro" : en / classified >= 0.6 ? "en" : "other";
 
   let diacritics: StyleStats["diacritics"] = "none";
   if (language === "ro") {
-    const long = romanian.filter((text) => (text.match(/\p{L}/gu)?.length ?? 0) >= DIACRITIC_MIN_LETTERS);
-    if (long.length === 0) {
+    let longCount = 0;
+    let withDiacritics = 0;
+    for (let i = 0; i < romanian.length; i++) {
+      const text = romanian[i]!;
+      if (!hasMinLetters(text, DIACRITIC_MIN_LETTERS)) continue;
+      longCount++;
+      if (!isAscii(text) && RO_DIACRITICS.test(text)) withDiacritics++;
+    }
+    if (longCount === 0) {
       diacritics = "unknown";
     } else {
-      const share = long.filter((text) => RO_DIACRITICS.test(text)).length / long.length;
+      const share = withDiacritics / longCount;
       diacritics = share >= 0.6 ? "most" : share >= 0.1 ? "some" : "none";
     }
   }
@@ -164,23 +301,16 @@ export function styleOf(texts: readonly string[], basis: StyleStats["basis"], op
     diacritics,
     address,
     length_chars: { p50: percentile(lengths, 0.5), p90: percentile(lengths, 0.9) },
-    emoji_rate: rate(emoji, messages.length),
+    emoji_rate: rate(emoji, total),
     starts_capital: rate(capital, lettered),
-    ends_punct: rate(punct, messages.length),
+    ends_punct: rate(punct, total),
   };
-}
-
-/** The form of address a Romanian message's words use, or null for none. */
-function addressOf(tokens: readonly string[], oneToOne: boolean): "tu" | "dumneavoastra" | null {
-  const plural = oneToOne && !tokens.some((token) => SEVERAL_READERS.has(token)) && tokens.some((token) => FORMAL_VERBS.has(token));
-  if (plural || tokens.some((token) => FORMAL.has(token))) return "dumneavoastra";
-  return tokens.some((token) => INFORMAL.has(token)) ? "tu" : null;
 }
 
 /** Quoted words ("…", „…”, «…») and what follows "a zis:" or "said:" are someone else's, not the draft's style. */
 function ownWords(text: string): string {
-  const unquoted = text.replace(/„[^”"]*[”"]|“[^”]*”|"[^"]*"|«[^»]*»/gu, " ");
-  const reported = /\b(?:zis|zice|spus|spune|scris|scrie|[îi]ntrebat|[îi]ntreab[ăa]|r[ăa]spuns|said|says|wrote|writes|asked|told)\s*:/iu.exec(unquoted);
+  const unquoted = text.replace(QUOTED_SPEECH, " ");
+  const reported = REPORTED_SPEECH.exec(unquoted);
   return reported === null ? unquoted : unquoted.slice(0, reported.index + reported[0].length);
 }
 
@@ -206,21 +336,39 @@ export interface MessageStyle {
  */
 export function messageStyle(text: string, options: { oneToOne?: boolean } = {}): MessageStyle {
   const trimmed = text.trim();
+  const oneToOne = options.oneToOne === true;
   const own = ownWords(trimmed);
-  const tokens = words(own);
+  const ownAscii = isAscii(own);
   let roHits = 0;
   let enHits = 0;
-  for (const token of tokens) {
-    if (RO_WORDS.has(token) || RO_CLITIC.test(token)) roHits++;
+  let hasFormal = false;
+  let hasFormalVerb = false;
+  let hasSeveral = false;
+  let hasInformal = false;
+  let needsDiacriticWord = false;
+  forEachWord(own, ownAscii, (token) => {
+    if (isRoWord(token)) roHits++;
     else if (EN_WORDS.has(token)) enHits++;
-  }
+    if (!hasFormal && FORMAL.has(token)) hasFormal = true;
+    if (oneToOne && !hasFormalVerb && FORMAL_VERBS.has(token)) hasFormalVerb = true;
+    if (oneToOne && !hasSeveral && SEVERAL_READERS.has(token)) hasSeveral = true;
+    if (!hasInformal && INFORMAL.has(token)) hasInformal = true;
+    if (!needsDiacriticWord) {
+      if (NEEDS_DIACRITICS.has(token)) {
+        needsDiacriticWord = true;
+      } else {
+        const dash = token.indexOf("-");
+        if (dash > 0 && NEEDS_DIACRITICS.has(token.slice(0, dash))) needsDiacriticWord = true;
+      }
+    }
+  });
   const language: MessageStyle["language"] = roHits > enHits ? "ro" : enHits > roHits ? "en" : "other";
   let diacritics: boolean | null = null;
   let address: MessageStyle["address"] = null;
   if (language === "ro") {
-    if (RO_DIACRITICS.test(own)) diacritics = true;
-    else if (tokens.some((token) => NEEDS_DIACRITICS.has(token) || NEEDS_DIACRITICS.has(token.split("-")[0]!))) diacritics = false;
-    address = addressOf(tokens, options.oneToOne === true);
+    if (!ownAscii && RO_DIACRITICS.test(own)) diacritics = true;
+    else if (needsDiacriticWord) diacritics = false;
+    address = hasFormal || (oneToOne && !hasSeveral && hasFormalVerb) ? "dumneavoastra" : hasInformal ? "tu" : null;
   }
-  return { language, diacritics, address, chars: [...trimmed].length };
+  return { language, diacritics, address, chars: codePointLength(trimmed, isAscii(trimmed)) };
 }

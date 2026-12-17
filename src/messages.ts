@@ -4,9 +4,22 @@
  */
 
 import { extractMessageContent, getContentType, proto, type WAMessage, type WAMessageContent, type WAMessageKey } from "baileys";
-import type { Receipt } from "./store.js";
+import {
+  clockLabel,
+  durationLabel,
+  formatAge,
+  isoWithOffset,
+  messageIdFor,
+  namedMentions,
+  phoneOf,
+  protoNumber,
+  type ProtoLong,
+} from "./format.js";
+import type { Receipt } from "./wa-proto.js";
 import type { TranscriptRecord } from "./transcribe/index.js";
 import { detailsOf } from "./message-details.js";
+
+export { clockLabel, durationLabel, formatAge, isoWithOffset, messageIdFor, namedMentions, phoneOf, protoNumber };
 import type {
   CallDirection,
   CallInfo,
@@ -25,24 +38,9 @@ import type {
   Voter,
 } from "./wa-types.js";
 
-/** protobuf 64-bit fields arrive as a number or a Long. */
-type ProtoLong = number | { toNumber?: () => number } | null | undefined;
-
-export function protoNumber(value: ProtoLong): number | undefined {
-  if (value === null || value === undefined) return undefined;
-  if (typeof value === "number") return value;
-  return typeof value.toNumber === "function" ? value.toNumber() : undefined;
-}
-
 export function messageTimestampMs(raw: WAMessage): number {
   const seconds = protoNumber(raw.messageTimestamp);
   return seconds === undefined ? Date.now() : seconds * 1000;
-}
-
-/** Stable across restarts. Not stable if the chat's own jid is later remapped
- * from a LID to a phone number, which is why wazap does not remap chat jids. */
-export function messageIdFor(key: WAMessageKey, chatId: string): string {
-  return `${key.fromMe ? "true" : "false"}_${chatId}_${key.id ?? ""}`;
 }
 
 interface Rule {
@@ -876,25 +874,6 @@ function audioSeconds(content: WAMessageContent): number | undefined {
   return seconds === undefined || seconds <= 0 ? undefined : seconds;
 }
 
-/** 0:06, 3:05, 1:02:03 — a recording reads as a clock, unlike a call's "6 min". */
-export function clockLabel(seconds: number): string {
-  const total = Math.max(0, Math.round(seconds));
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  const minutes = Math.floor(total / 60) % 60;
-  const hours = Math.floor(total / 3600);
-  const rest = pad(total % 60);
-  return hours > 0 ? `${hours}:${pad(minutes)}:${rest}` : `${minutes}:${rest}`;
-}
-
-function durationLabel(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest === 0 ? `${hours}h` : `${hours}h ${rest} min`;
-}
-
 /** An outcome you caused reads as a suffix; one that happened to you is an adjective. */
 export function callText(info: CallInfo): string {
   const duration = info.duration_seconds === undefined ? "" : ` · ${durationLabel(info.duration_seconds)}`;
@@ -1356,29 +1335,6 @@ function contextInfo(raw: WAMessage): proto.IContextInfo | undefined {
   return analyze(raw).context;
 }
 
-/** "just now", "5m ago", "2h ago", "3d ago" — largest whole unit. */
-export function formatAge(fromMs: number, nowMs: number = Date.now()): string {
-  const elapsed = Math.max(0, nowMs - fromMs);
-  const days = Math.floor(elapsed / 86_400_000);
-  if (days >= 1) return `${days}d ago`;
-  const hours = Math.floor(elapsed / 3_600_000);
-  if (hours >= 1) return `${hours}h ago`;
-  const minutes = Math.floor(elapsed / 60_000);
-  return minutes >= 1 ? `${minutes}m ago` : "just now";
-}
-
-/** Local-time ISO 8601 with a numeric offset, e.g. 2026-08-22T21:30:00+03:00. */
-export function isoWithOffset(ms: number): string {
-  const at = new Date(ms);
-  const pad = (value: number, width = 2): string => String(Math.abs(value)).padStart(width, "0");
-  const offsetMinutes = -at.getTimezoneOffset();
-  const sign = offsetMinutes < 0 ? "-" : "+";
-  const date = `${pad(at.getFullYear(), 4)}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
-  const time = `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
-  const offset = `${pad(Math.floor(Math.abs(offsetMinutes) / 60))}:${pad(Math.abs(offsetMinutes) % 60)}`;
-  return `${date}T${time}${sign}${offset}`;
-}
-
 export interface MessageViewContext {
   /** Canonical form of a jid: `<digits>@s.whatsapp.net` or `<id>@g.us`. */
   canonical: (jid: string) => string;
@@ -1390,6 +1346,8 @@ export interface MessageViewContext {
   tagsFor?: (jid: string) => string[] | undefined;
   /** Our own canonical jid. */
   ownId: string;
+  /** Precomputed canonical sender jid when caller already derived it. */
+  sender?: string;
   /** Canonical chat this message belongs to. */
   chatId: string;
   edited: boolean;
@@ -1412,11 +1370,6 @@ function senderJid(raw: WAMessage, ctx: MessageViewContext): string {
   return from ? ctx.canonical(from) : ctx.ownId;
 }
 
-export function phoneOf(jid: string): string | undefined {
-  const [user = "", domain] = jid.split("@");
-  return domain === "s.whatsapp.net" && /^\d+$/.test(user) ? user : undefined;
-}
-
 export function isForwarded(raw: WAMessage): boolean {
   const context = analyze(raw).context;
   return Boolean(context?.isForwarded) || (protoNumber(context?.forwardingScore) ?? 0) > 0;
@@ -1425,12 +1378,15 @@ export function isForwarded(raw: WAMessage): boolean {
 export function buildMessageView(raw: WAMessage, ctx: MessageViewContext): MessageView {
   const a = analyze(raw);
   const timestamp = messageTimestampMs(raw);
-  const sender = senderJid(raw, ctx);
+  const sender = ctx.sender ?? senderJid(raw, ctx);
   const context = a.context;
   const quoted = context?.quotedMessage ? quotedView(context, ctx) : undefined;
   const event = a.event ? eventView(a.event, ctx) : undefined;
   const text = event?.text ?? (a.text ??= textFrom(a));
   const spoken = spokenFrom(a, ctx.transcript);
+  const phone = phoneOf(sender);
+  const note = ctx.noteFor?.(sender);
+  const tags = ctx.tagsFor?.(sender);
 
   const view: MessageView = {
     message_id: messageIdFor(raw.key, ctx.chatId),
@@ -1439,9 +1395,9 @@ export function buildMessageView(raw: WAMessage, ctx: MessageViewContext): Messa
     sender: {
       id: sender,
       name: ctx.nameFor(sender),
-      ...(phoneOf(sender) ? { phone: phoneOf(sender) } : {}),
-      ...(ctx.noteFor?.(sender) ? { note: ctx.noteFor(sender) } : {}),
-      ...(ctx.tagsFor?.(sender) ? { tags: ctx.tagsFor(sender) } : {}),
+      ...(phone ? { phone } : {}),
+      ...(note ? { note } : {}),
+      ...(tags ? { tags } : {}),
     },
     type: a.type,
     text: spoken === undefined ? text : `${text} "${spoken}"`,
@@ -1516,11 +1472,17 @@ function deliveryView(receipt: Receipt, ctx: MessageViewContext): Delivery | und
   return delivery;
 }
 
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /** "@<digits>" as a text names a mention: a longer number that starts with these digits is someone else. */
-function mentionToken(user: string): RegExp {
-  return new RegExp(`@${escapeRegExp(user)}(?!\\d)`);
+function hasMentionToken(text: string, user: string): boolean {
+  const needle = `@${user}`;
+  const len = needle.length;
+  let idx = text.indexOf(needle);
+  while (idx !== -1) {
+    const next = idx + len < text.length ? text.charCodeAt(idx + len) : 0;
+    if (next < 48 || next > 57) return true;
+    idx = text.indexOf(needle, idx + 1);
+  }
+  return false;
 }
 
 /**
@@ -1530,34 +1492,33 @@ function mentionToken(user: string): RegExp {
  * knows, so the digits it uses are kept as `token`.
  */
 function mentionsView(context: proto.IContextInfo | undefined, ctx: MessageViewContext, text: string): Mention[] {
+  const mentioned = context?.mentionedJid;
+  if (!mentioned || mentioned.length === 0) return [];
   const found = new Map<string, Mention>();
-  for (const jid of context?.mentionedJid ?? []) {
+  for (const jid of mentioned) {
     if (typeof jid !== "string" || jid.length === 0) continue;
     const id = ctx.canonical(jid);
-    const mention = found.get(id) ?? { id, name: ctx.nameFor(id) };
-    found.set(id, mention);
+    let mention = found.get(id);
+    if (mention === undefined) {
+      mention = { id, name: ctx.nameFor(id) };
+      found.set(id, mention);
+    }
     if (mention.token !== undefined) continue;
-    const token = [jid, id].map((named) => named.split("@")[0] ?? "").find((user) => user !== "" && mentionToken(user).test(text));
-    if (token !== undefined) mention.token = token;
+    const jidAt = jid.indexOf("@");
+    const jidUser = jidAt === -1 ? jid : jid.slice(0, jidAt);
+    if (jidUser !== "" && hasMentionToken(text, jidUser)) {
+      mention.token = jidUser;
+      continue;
+    }
+    if (id !== jid) {
+      const idAt = id.indexOf("@");
+      const idUser = idAt === -1 ? id : id.slice(0, idAt);
+      if (idUser !== "" && idUser !== jidUser && hasMentionToken(text, idUser)) {
+        mention.token = idUser;
+      }
+    }
   }
   return [...found.values()];
-}
-
-/**
- * `text` as the phone shows it: "@Ana" where it carries a mention's digits.
- * Someone wazap cannot name keeps their digits. Some texts carry the profile
- * name after the digits ("@<digits>~<name>"): the name is then said once.
- */
-export function namedMentions(text: string, mentions: readonly Mention[] | undefined): string {
-  const names = new Map<string, string>();
-  for (const { token, name } of mentions ?? []) {
-    if (token !== undefined && name !== "" && name !== "unknown" && !name.startsWith("unknown (")) names.set(token, name);
-  }
-  if (names.size === 0) return text;
-  const tokens = [...names.keys()].sort((a, b) => b.length - a.length).map(escapeRegExp);
-  let result = text.replace(new RegExp(`@(${tokens.join("|")})(?!\\d)`, "g"), (_whole, token: string) => `@${names.get(token)!}`);
-  for (const name of new Set(names.values())) result = result.replaceAll(`@${name}~${name}`, `@${name}`);
-  return result;
 }
 
 function voterOf(jid: string, ctx: MessageViewContext): Voter {

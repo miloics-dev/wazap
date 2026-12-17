@@ -1,6 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { AccountRegistry, accountPolicy, anyAccountLinked, resolveAccount } from "./accounts.js";
-import { readLinkedAccount } from "./auth-state.js";
+import { readLinkedAccount } from "./credentials.js";
 import {
   WAZAP_VERSION,
   WRITES_ENABLE_FIX,

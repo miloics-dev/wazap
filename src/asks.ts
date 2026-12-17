@@ -28,33 +28,51 @@ const QUESTION = new RegExp(
   "iu"
 );
 
+const URL_RE = /https?:\/\/\S+/g;
+const URL_TEST_RE = /https?:\/\//i;
+const COMBINING_MARKS_RE = /\p{M}/gu;
+const AUTO_KEYWORD = String.raw`(?:pin|otp|awb|tracking(?: number)?|verification code|security code|cod(?:ul)?(?: tau)?(?: de)? (?:verificare|autentificare|securitate))`;
+const AUTO_IDENT_PART = String.raw`(?:\d{4,}|[a-z]*\d[a-z\d]{7,})`;
+const AUTO_CODE_RE = new RegExp(
+  String.raw`\b(?:${AUTO_KEYWORD}\b[\s:#-]{0,4}(?:(?:is|este|e)\s+)?${AUTO_IDENT_PART}|${AUTO_IDENT_PART}\b[\s:#-]{0,4}(?:(?:is|este|e)\s+)?(?:your\s+)?${AUTO_KEYWORD})\b`
+);
+const AUTO_DELIVERY_RE = /\b(?:colet(?:ul)?|livrare|curier|parcel|delivery|shipment)\b/;
+const AUTO_ID_RE = /\b\d{4,}\b|\b[A-Z]*\d[A-Z\d]{7,}\b/i;
+const CLOSES_DEFERRAL_RE = /\bcand (?:o sa |voi )?am ocazia\s*,?\s*/g;
+const CLOSES_BODY_RE =
+  /\b(?:cand (?:o sa |voi )?am ocazia|te contactez|te anunt|revin eu|nu mai (?:e nevoie|trebuie)|i(?:['’]ll| will) (?:contact you|get back to you|let you know)|no longer needed|never mind|all sorted)\b/;
+const CLOSES_END_RE =
+  /(?:^|[.!\n]\s*)(?:until next time|talk soon|see you soon|goodbye|bye|pe curand|ne auzim|la revedere|pa|o zi buna|seara frumoasa)(?:[\s.!…,]|❤️?|👋)*$/u;
+
+function stripAccentsLower(text: string): string {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) >= 128) return text.normalize("NFD").replace(COMBINING_MARKS_RE, "").toLowerCase();
+  }
+  return text.toLowerCase();
+}
+
 /** A question mark, a request word or a sentence opened by a question word, once links are taken out: a link's query string is not a question. */
 export function wordsAsk(text: string): boolean {
-  if (automatedNotification(text)) return false;
-  return asksByWords(text);
+  if (!asksByWords(text)) return false;
+  return !automatedNotification(text);
 }
 
 function asksByWords(text: string): boolean {
-  const words = text.replace(/https?:\/\/\S+/g, "");
+  const words = text.includes("http") ? text.replace(URL_RE, "") : text;
   return words.includes("?") || REQUEST.test(words) || QUESTION.test(words);
 }
 
 function automatedNotification(text: string): boolean {
-  const words = text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
-  const keyword = String.raw`(?:pin|otp|awb|tracking(?: number)?|verification code|security code|cod(?:ul)?(?: tau)?(?: de)? (?:verificare|autentificare|securitate))`;
-  const identifierPattern = String.raw`(?:\d{4,}|[a-z]*\d[a-z\d]{7,})`;
-  const code = new RegExp(String.raw`\b(?:${keyword}\b[\s:#-]{0,4}(?:(?:is|este|e)\s+)?${identifierPattern}|${identifierPattern}\b[\s:#-]{0,4}(?:(?:is|este|e)\s+)?(?:your\s+)?${keyword})\b`).test(words);
-  const delivery = /\b(?:colet(?:ul)?|livrare|curier|parcel|delivery|shipment)\b/.test(words);
-  const identifier = /\b\d{4,}\b|\b[A-Z]*\d[A-Z\d]{7,}\b/i.test(text);
-  return identifier && (code || (delivery && /https?:\/\//i.test(text)));
+  if (!AUTO_ID_RE.test(text)) return false;
+  const words = stripAccentsLower(text);
+  return AUTO_CODE_RE.test(words) || (URL_TEST_RE.test(text) && AUTO_DELIVERY_RE.test(words));
 }
 
 export function closesAsk(text: string): boolean {
-  const words = text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
-  const withoutDeferral = words.replace(/\bcand (?:o sa |voi )?am ocazia\s*,?\s*/g, "");
+  const words = stripAccentsLower(text);
+  const withoutDeferral = words.includes("ocazia") ? words.replace(CLOSES_DEFERRAL_RE, "") : words;
   if (asksByWords(withoutDeferral)) return false;
-  return /\b(?:cand (?:o sa |voi )?am ocazia|te contactez|te anunt|revin eu|nu mai (?:e nevoie|trebuie)|i(?:['’]ll| will) (?:contact you|get back to you|let you know)|no longer needed|never mind|all sorted)\b/.test(words) ||
-    /(?:^|[.!\n]\s*)(?:until next time|talk soon|see you soon|goodbye|bye|pe curand|ne auzim|la revedere|pa|o zi buna|seara frumoasa)(?:[\s.!…,]|❤️?|👋)*$/u.test(words.trim());
+  return CLOSES_BODY_RE.test(words) || CLOSES_END_RE.test(words.trim());
 }
 
 /**

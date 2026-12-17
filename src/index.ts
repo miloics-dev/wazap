@@ -1,29 +1,7 @@
 #!/usr/bin/env node
 // First, so no module below it can print to stdout while it loads.
 import "./console-guard-install.js";
-import { BANNER } from "./banner.js";
-import {
-  runAccount,
-  runContacts,
-  runEmbed,
-  runGreet,
-  runLogin,
-  runLogout,
-  runMigrate,
-  runServe,
-  runStatus,
-  runTranscribe,
-} from "./cli.js";
-import { runBackup } from "./backup-cli.js";
 import { BAILEYS_VERSION, WAZAP_VERSION, parseCli, paths, pickDefaultAction, settingWarnings } from "./config.js";
-import { migrateLayout } from "./migrate.js";
-import { CLIENT_NAMES, runConnect } from "./connect.js";
-import { SKILL_TARGET_NAMES, runSkills } from "./skills.js";
-import { PROVIDER_NAMES, runExpose } from "./expose.js";
-import { SERVICE_VERBS, runService } from "./service.js";
-import { runSetup } from "./setup.js";
-import { runUpdate } from "./update.js";
-import { runConfig, runWebhook } from "./settings.js";
 import { WazapError } from "./errors.js";
 import { logError, say } from "./logger.js";
 import { fail, fix, warn } from "./ui.js";
@@ -37,7 +15,15 @@ process.on("uncaughtException", (err) => {
   process.exit(1);
 });
 
-const USAGE = `${BANNER}
+async function buildUsage(): Promise<string> {
+  const [{ BANNER }, { CLIENT_NAMES }, { SKILL_TARGET_NAMES }, { PROVIDER_NAMES }, { SERVICE_VERBS }] = await Promise.all([
+    import("./banner.js"),
+    import("./connect.js"),
+    import("./skills.js"),
+    import("./expose.js"),
+    import("./service.js"),
+  ]);
+  return `${BANNER}
 
 Usage:
   wazap [serve] [--http] [--host <host>] [--port <port>]   Run the MCP server (default: stdio)
@@ -110,11 +96,12 @@ WAZAP_WEBHOOK_CHATS, WAZAP_WEBHOOK_TAG, WAZAP_WEBHOOK_COALESCE, WAZAP_WEBHOOK_RE
 WAZAP_MEDIA_KEEP, WAZAP_MEDIA_KEEP_CHATS, WAZAP_MEDIA_KEEP_TYPES, WAZAP_MEDIA_KEEP_MAX_MB,
 WAZAP_MEDIA_KEEP_QUOTA_MB, WAZAP_MEDIA_KEEP_DAYS, WAZAP_RETENTION, WAZAP_PRE_MIGRATION_BACKUP.
 An optional <data-dir>/.env is loaded if present.`;
+}
 
 async function main(): Promise<void> {
   const invocation = parseCli();
   if (invocation.kind === "help") {
-    say(USAGE);
+    say(await buildUsage());
     return;
   }
   if (invocation.kind === "version") {
@@ -144,15 +131,20 @@ async function main(): Promise<void> {
     "embed",
     "proxy",
   ]);
-  if (!MIGRATE_EXEMPT.has(config.command)) migrateLayout(config.dataDir);
+  if (!MIGRATE_EXEMPT.has(config.command)) {
+    const { migrateLayout } = await import("./migrate.js");
+    migrateLayout(config.dataDir);
+  }
   switch (config.command) {
-    case "serve":
+    case "serve": {
+      const { runGreet, runServe } = await import("./cli.js");
       if (pickDefaultAction(config, process.stdin.isTTY === true, process.stderr.isTTY === true) === "greet") {
         await runGreet(config);
         return;
       }
       await runServe(config);
       return;
+    }
     case "proxy": {
       // Loaded only here: the MCP client stack stays out of every other command's start.
       const { runProxy } = await import("./proxy.js");
@@ -162,55 +154,55 @@ async function main(): Promise<void> {
       return;
     }
     case "login":
-      await runLogin(config);
+      await (await import("./cli.js")).runLogin(config);
       return;
     case "setup":
-      await runSetup(config);
+      await (await import("./setup.js")).runSetup(config);
       return;
     case "connect":
-      runConnect(config);
+      (await import("./connect.js")).runConnect(config);
       return;
     case "skills":
-      runSkills(config);
+      (await import("./skills.js")).runSkills(config);
       return;
     case "service":
-      await runService(config);
+      await (await import("./service.js")).runService(config);
       return;
     case "expose":
-      await runExpose(config);
+      await (await import("./expose.js")).runExpose(config);
       return;
     case "config":
-      await runConfig(config);
+      await (await import("./settings.js")).runConfig(config);
       return;
     case "transcribe":
-      await runTranscribe(config);
+      await (await import("./cli.js")).runTranscribe(config);
       return;
     case "embed":
-      await runEmbed(config);
+      await (await import("./cli.js")).runEmbed(config);
       return;
     case "contacts":
-      await runContacts(config);
+      await (await import("./cli.js")).runContacts(config);
       return;
     case "update":
-      await runUpdate(config);
+      await (await import("./update.js")).runUpdate(config);
       return;
     case "status":
-      await runStatus(config);
+      await (await import("./cli.js")).runStatus(config);
       return;
     case "logout":
-      await runLogout(config);
+      await (await import("./cli.js")).runLogout(config);
       return;
     case "webhook":
-      await runWebhook(config);
+      await (await import("./settings.js")).runWebhook(config);
       return;
     case "account":
-      await runAccount(config);
+      await (await import("./account-cli.js")).runAccount(config);
       return;
     case "backup":
-      await runBackup(config);
+      await (await import("./backup-cli.js")).runBackup(config);
       return;
     case "migrate":
-      runMigrate(config);
+      (await import("./account-cli.js")).runMigrate(config);
       return;
     default: {
       const _exhaustive: never = config.command;

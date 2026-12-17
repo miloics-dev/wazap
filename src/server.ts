@@ -21,7 +21,7 @@ import { replayHandshake, revivedProtocolVersion, serveMcp, type McpTransport } 
 import { sessionIds } from "./session-id.js";
 import { serveOnHello } from "./hello.js";
 import { MEDIA_LINK_ROUTE, mediaLinksFor, serveMediaLink } from "./media-links.js";
-import type { ConnectionStatus } from "./wa-types.js";
+import { statusSummaryOf, type ConnectionStatus } from "./wa-types.js";
 
 const UNHEALTHY_AFTER_MS = 2 * 60 * 1000;
 /**
@@ -338,7 +338,7 @@ export interface HealthBody {
 }
 
 function rowOf(row: AccountBinding): AccountHealth {
-  const s = row.wa.getStatus();
+  const s = statusSummaryOf(row.wa);
   return { account_id: row.id, status: s.status, since: s.status_since };
 }
 

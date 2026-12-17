@@ -27,7 +27,7 @@
  * Nothing needs a separate record to survive a crash: a contact or chat row
  * with `merged_into` set is the pending work, and `resumeMerges()` drains it.
  */
-import type { Connection } from "./connection.js";
+import { sqlLimit, type Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
 import { chatKindOf, isLidJid, normalizeJid, type Identity } from "./identity.js";
 import { statusRank, type Messages } from "./messages.js";
@@ -56,7 +56,8 @@ export class Merger {
   constructor(
     private readonly c: Connection,
     private readonly identity: Identity,
-    private readonly messages: Messages
+    private readonly messages: Messages,
+    private readonly onVisualChanged?: () => void
   ) {}
 
   learnLidPhone(lid: string, phoneJid: string): Promise<MergeReport> {
@@ -65,11 +66,14 @@ export class Merger {
     if (!isLidJid(l) || isLidJid(p) || chatKindOf(l) !== "direct" || chatKindOf(p) !== "direct") {
       return Promise.reject(new StorageError("INVALID_INPUT", `Expected a lid and a phone jid, got ${lid} and ${phoneJid}.`));
     }
-    let paired: { contactId: number; chatId: number | null };
+    let paired: { contactId: number; chatId: number | null; needsDrain: boolean };
     try {
       paired = this.c.write(() => this.pair(l, p));
     } catch (err) {
       return Promise.reject(err);
+    }
+    if (!paired.needsDrain) {
+      return Promise.resolve({ contactId: paired.contactId, chatId: paired.chatId, movedMessages: 0, mediaPaths: [] });
     }
     return this.c.bulk(async () => {
       const report: MergeReport = { contactId: paired.contactId, chatId: paired.chatId, movedMessages: 0, mediaPaths: [] };
@@ -89,7 +93,7 @@ export class Merger {
   }
 
   /** The synchronous half: the pairing, the contact rows and the chat rows. Runs inside write(). */
-  private pair(lid: string, phone: string): { contactId: number; chatId: number | null } {
+  private pair(lid: string, phone: string): { contactId: number; chatId: number | null; needsDrain: boolean } {
     const now = this.c.now();
     this.c.namesChanged();
     this.c.run(
@@ -100,19 +104,21 @@ export class Merger {
       now
     );
     // A lid that moved stops answering for the number it left.
-    this.c.run("UPDATE contacts SET lid = NULL, updated_at = ? WHERE lid = ? AND phone_jid IS NOT NULL AND phone_jid != ?", now, lid, phone);
+    this.c.run("UPDATE contacts SET lid = NULL, updated_at = ? WHERE lid = ?||'' AND phone_jid IS NOT NULL AND phone_jid != ?||''", now, lid, phone);
 
-    const byPhone = this.c.get<ContactRow>("SELECT * FROM contacts WHERE phone_jid = ?", phone);
-    const byLid = this.c.get<ContactRow>("SELECT * FROM contacts WHERE lid = ? AND phone_jid IS NULL", lid);
+    const byPhone = this.c.get<ContactRow>("SELECT * FROM contacts WHERE phone_jid = ?||''", phone);
+    const byLid = this.c.get<ContactRow>("SELECT * FROM contacts WHERE lid = ?||'' AND phone_jid IS NULL", lid);
     let contactId: number;
+    let startedMerge = false;
     if (byPhone !== undefined && byLid !== undefined) {
       contactId = this.mergeContacts(byPhone, byLid, lid, phone, now);
+      startedMerge = true;
     } else if (byPhone !== undefined) {
       contactId = byPhone.id;
-      if (byPhone.lid !== lid) this.c.run("UPDATE contacts SET lid = ?, updated_at = ? WHERE id = ?", lid, now, contactId);
+      if (byPhone.lid !== lid) this.c.run("UPDATE contacts SET lid = ?, updated_at = ? WHERE id = ?+0", lid, now, contactId);
     } else if (byLid !== undefined) {
       contactId = byLid.id;
-      this.c.run("UPDATE contacts SET phone_jid = ?, updated_at = ? WHERE id = ?", phone, now, contactId);
+      this.c.run("UPDATE contacts SET phone_jid = ?, updated_at = ? WHERE id = ?+0", phone, now, contactId);
     } else {
       contactId = this.c.get<{ id: number }>(
         "INSERT INTO contacts(phone_jid, lid, updated_at) VALUES (?, ?, ?) RETURNING id",
@@ -122,39 +128,56 @@ export class Merger {
       )!.id;
     }
 
-    const lidChat = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ? AND merged_into IS NULL", lid);
-    const phoneChat = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ? AND merged_into IS NULL", phone);
+    const lidChat = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ?||'' AND merged_into IS NULL", lid);
+    const phoneChat = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ?||'' AND merged_into IS NULL", phone);
     if (lidChat !== undefined && phoneChat !== undefined) {
-      this.c.run("UPDATE chats SET merged_into = ? WHERE id = ? OR merged_into = ?", phoneChat.id, lidChat.id, lidChat.id);
-      this.shareBarrier(phoneChat.id);
+      this.c.run("UPDATE chats SET merged_into = ? WHERE id = ?+0 OR merged_into = ?+0", phoneChat.id, lidChat.id, lidChat.id);
+      this.c.mergesChanged();
+      startedMerge = true;
+      const recomputedKeep = this.shareBarrier(phoneChat.id);
       // The number's chat lists and waits as the whole fold from now on, not only its own rows.
-      this.c.run(RECOMPUTE_LAST, phoneChat.id);
+      if (!recomputedKeep) this.c.run(RECOMPUTE_LAST, phoneChat.id);
     } else if (lidChat !== undefined) {
-      this.c.run("UPDATE chats SET jid = ? WHERE id = ?", phone, lidChat.id);
+      this.c.run("UPDATE chats SET jid = ? WHERE id = ?+0", phone, lidChat.id);
     }
     const chatId = phoneChat?.id ?? lidChat?.id ?? null;
-    if (chatId !== null) this.c.run("UPDATE chats SET contact_id = ? WHERE id = ?", contactId, chatId);
-    return { contactId, chatId };
+    if (chatId !== null) this.c.run("UPDATE chats SET contact_id = ? WHERE id = ?+0", contactId, chatId);
+    const needsDrain = startedMerge || this.c.hasMergingChats() || this.c.hasMergingContacts();
+    return { contactId, chatId, needsDrain };
   }
 
   /**
    * A chat and every chat folding into it read as one, so they share the
    * latest clear barrier among them, and each one's last message is recomputed
-   * under it. Call inside write().
+   * under it. Call inside write(). Returns whether `keepId` itself was recomputed.
    */
-  private shareBarrier(keepId: number): void {
+  private shareBarrier(keepId: number): boolean {
     const family = this.c.all<{ id: number; cleared_through_ts: number | null }>(
-      "SELECT id, cleared_through_ts FROM chats WHERE id = ? OR merged_into = ?",
+      "SELECT id, cleared_through_ts FROM chats WHERE id = ?+0 OR merged_into = ?+0",
       keepId,
       keepId
     );
     const barrier = Math.max(0, ...family.map((chat) => chat.cleared_through_ts ?? 0));
-    if (barrier === 0) return;
+    if (barrier === 0) return false;
+    const updated: number[] = [];
+    let recomputedKeep = false;
     for (const chat of family) {
       if (chat.cleared_through_ts === barrier) continue;
-      this.c.run("UPDATE chats SET cleared_through_ts = ? WHERE id = ?", barrier, chat.id);
-      this.c.run(RECOMPUTE_LAST, chat.id);
+      this.c.run("UPDATE chats SET cleared_through_ts = ? WHERE id = ?+0", barrier, chat.id);
+      updated.push(chat.id);
+      if (chat.id === keepId) recomputedKeep = true;
     }
+    // Recompute last_* only after every sibling's barrier is raised, because
+    // RECOMPUTE_LAST reads each family member's cleared_through_ts. If any
+    // sibling's barrier rose, keepId must also be recomputed.
+    if (updated.length > 0 && !recomputedKeep) {
+      updated.push(keepId);
+      recomputedKeep = true;
+    }
+    for (const chatId of updated) {
+      this.c.run(RECOMPUTE_LAST, chatId);
+    }
+    return recomputedKeep;
   }
 
   /** One person's two rows become one; references move later, in chunks. Returns the survivor. */
@@ -164,8 +187,9 @@ export class Merger {
     const merged = mergeNotes(this.identity.notesById(byPhone.id), this.identity.notesById(byLid.id));
     this.c.run("DELETE FROM contact_notes WHERE contact_id IN (?, ?)", keep, drop);
     this.identity.writeNotes(keep, merged.note, merged.tags, merged.fields);
-    this.c.run("UPDATE contacts SET phone_jid = NULL, lid = NULL, merged_into = ?, updated_at = ? WHERE id = ?", keep, now, drop);
-    this.c.run("UPDATE contacts SET merged_into = ? WHERE merged_into = ?", keep, drop);
+    this.c.run("UPDATE contacts SET phone_jid = NULL, lid = NULL, merged_into = ?, updated_at = ? WHERE id = ?+0", keep, now, drop);
+    this.c.run("UPDATE contacts SET merged_into = ? WHERE merged_into = ?+0", keep, drop);
+    this.c.mergesChanged();
     this.c.run(
       `UPDATE contacts SET phone_jid = ?, lid = ?, name = ?, notify = ?, push_name = ?, verified_name = ?, is_business = ?,
          listed = ?, updated_at = ?
@@ -350,25 +374,33 @@ export class Merger {
 
   /** Moves up to `limit` messages from the folding chat into the number's chat; true while more remain. */
   private moveChunk(keepId: number, dropId: number, report: MergeReport, limit: number): boolean {
-    const rows = this.c.all<{ id: number; from_me: number; key_id: string }>(
-      "SELECT id, from_me, key_id FROM messages WHERE chat_id = ? ORDER BY id LIMIT ?",
-      dropId,
-      limit
-    );
-    for (const row of rows) {
-      const twin = this.c.get<{ id: number }>(
-        "SELECT id FROM messages WHERE chat_id = ? AND from_me = ? AND key_id = ?",
-        keepId,
-        row.from_me,
-        row.key_id
-      );
-      if (twin === undefined) {
-        this.c.run("UPDATE messages SET chat_id = ? WHERE id = ?", keepId, row.id);
-      } else {
-        this.mergeTwin(twin.id, row.id, report);
-      }
-      report.movedMessages++;
+    const rows = this.c
+      .arrayStmt(
+        `SELECT d.id, k.id AS twin_id
+         FROM messages d
+           LEFT JOIN messages k ON k.chat_id = ?+0 AND k.from_me = d.from_me AND k.key_id = d.key_id
+         WHERE d.chat_id = ?+0
+         ORDER BY d.id ASC LIMIT ${sqlLimit(limit)}`
+      )
+      .all(keepId, dropId) as unknown as [number, number | null][];
+    if (rows.length === 0) return false;
+    const moveIds: number[] = [];
+    const twins: Array<[twinId: number, dropMsgId: number]> = [];
+    for (const [id, twinId] of rows) {
+      if (twinId === null) moveIds.push(id);
+      else twins.push([twinId, id]);
     }
+    if (moveIds.length === 1) {
+      this.c.run("UPDATE messages SET chat_id = ? WHERE id = ?+0", keepId, moveIds[0]!);
+    } else if (moveIds.length > 1) {
+      this.c.run(
+        "UPDATE messages SET chat_id = ? WHERE id IN (SELECT value FROM json_each(?))",
+        keepId,
+        JSON.stringify(moveIds)
+      );
+    }
+    for (const [twinId, dropMsgId] of twins) this.mergeTwin(twinId, dropMsgId, report);
+    report.movedMessages += rows.length;
     return rows.length === limit;
   }
 
@@ -388,10 +420,11 @@ export class Merger {
       id: number; type: string; quoted_sid: string | null; quoted_from_me: number | null; quoted_key_id: string | null;
       status: number | null; edited_at: number | null;
       expires_at: number | null; observed_expires_at: number | null; deleted_at: number | null; sender_id: number | null;
-      text: string | null; transcript: string | null; transcript_info: string | null; raw: Uint8Array | null; content_hash: string | null; flags: number;
+      text: string | null; transcript: string | null; transcript_info: string | null;
+      ocr_text: string | null; doc_text: string | null; raw: Uint8Array | null; content_hash: string | null; flags: number;
     };
     const columns =
-      "id, type, quoted_sid, quoted_from_me, quoted_key_id, status, edited_at, expires_at, observed_expires_at, deleted_at, sender_id, text, transcript, transcript_info, raw, content_hash, flags";
+      "id, type, quoted_sid, quoted_from_me, quoted_key_id, status, edited_at, expires_at, observed_expires_at, deleted_at, sender_id, text, transcript, transcript_info, ocr_text, doc_text, raw, content_hash, flags";
     const keep = this.c.get<Twin>(`SELECT ${columns} FROM messages WHERE id = ?`, keepId)!;
     const drop = this.c.get<Twin>(`SELECT ${columns} FROM messages WHERE id = ?`, dropId)!;
 
@@ -411,19 +444,26 @@ export class Merger {
     const dropNewer = (drop.edited_at ?? -1) > (keep.edited_at ?? -1);
     const [winner, other] = dropNewer ? [drop, keep] : [keep, drop];
     const earliest = [keep.expires_at, drop.expires_at].filter((at): at is number => at !== null);
+    const mergedText = winner.text ?? other.text;
+    const mergedTranscript = keep.transcript ?? drop.transcript;
+    // Prefer non-empty extracted text over empty "" (attempted with no text) over null (not yet extracted).
+    const mergedOcr = keep.ocr_text || drop.ocr_text || (keep.ocr_text ?? drop.ocr_text);
+    const mergedDoc = keep.doc_text || drop.doc_text || (keep.doc_text ?? drop.doc_text);
     this.c.run(
       `UPDATE messages SET type = ?, text = ?, raw = ?, content_hash = ?, quoted_sid = ?, quoted_from_me = ?, quoted_key_id = ?, edited_at = ?,
-         transcript = ?, transcript_info = ?, status = ?, expires_at = ?, sender_id = ?, flags = ? WHERE id = ?`,
+         transcript = ?, transcript_info = ?, ocr_text = ?, doc_text = ?, status = ?, expires_at = ?, sender_id = ?, flags = ? WHERE id = ?+0`,
       winner.type,
-      winner.text ?? other.text,
+      mergedText,
       winner.raw ?? other.raw,
       winner.raw !== null ? winner.content_hash : other.content_hash,
       winner.quoted_sid ?? other.quoted_sid,
       winner.quoted_key_id === null ? other.quoted_from_me : winner.quoted_from_me,
       winner.quoted_key_id ?? other.quoted_key_id,
       winner.edited_at ?? other.edited_at,
-      keep.transcript ?? drop.transcript,
+      mergedTranscript,
       keep.transcript !== null ? keep.transcript_info : drop.transcript_info,
+      mergedOcr,
+      mergedDoc,
       keep.status === null || drop.status === null
         ? (keep.status ?? drop.status)
         : statusRank(drop.status) > statusRank(keep.status)
@@ -495,23 +535,22 @@ export class Merger {
     );
 
     // The embedding still describes the survivor when it was made from the survivor's words.
-    const merged = this.c.get<{ text: string | null; transcript: string | null }>(
-      "SELECT text, transcript FROM messages WHERE id = ?",
-      keepId
-    )!;
     this.c.run(
-      `UPDATE embeddings SET message_id = ? WHERE message_id = ? AND content_hash = ?
-         AND NOT EXISTS (SELECT 1 FROM embeddings WHERE message_id = ?)`,
+      `UPDATE embeddings SET message_id = ? WHERE message_id = ?+0 AND content_hash = ?||''
+         AND NOT EXISTS (SELECT 1 FROM embeddings WHERE message_id = ?+0)`,
       keepId,
       dropId,
-      contentHash(merged.text, merged.transcript),
+      contentHash(mergedText, mergedTranscript, mergedOcr, mergedDoc),
       keepId
     );
     // A survivor left without a vector of the fed model is owed one.
     this.c.run(
       `INSERT OR IGNORE INTO embed_queue(message_id)
          SELECT m.id FROM messages m, meta f WHERE m.id = ? AND f.key = 'embed_model'
-           AND m.deleted_at IS NULL AND (m.text IS NOT NULL OR m.transcript IS NOT NULL)
+           AND m.deleted_at IS NULL
+           AND (m.text IS NOT NULL OR m.transcript IS NOT NULL
+             OR (m.ocr_text IS NOT NULL AND m.ocr_text <> '')
+             OR (m.doc_text IS NOT NULL AND m.doc_text <> ''))
            AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.message_id = m.id AND e.model = f.value)`,
       keepId
     );
@@ -529,6 +568,7 @@ export class Merger {
     this.c.run("UPDATE events SET message_id = ? WHERE message_id = ?", keepId, dropId);
     this.c.run("UPDATE handled SET ask_message_id = ? WHERE ask_message_id = ?", keepId, dropId);
     this.c.run("DELETE FROM messages WHERE id = ?", dropId);
+    this.onVisualChanged?.();
     for (const path of paths) {
       if (this.c.get("SELECT 1 FROM media WHERE path = ?", path) === undefined) report.mediaPaths.push(path);
     }

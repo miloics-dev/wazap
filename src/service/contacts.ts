@@ -157,9 +157,8 @@ export class AccountContacts {
       const db = this.storage.readyDb();
       if (db === null) return 0;
       let named = 0;
-      for (const { contact } of db.identity.listContacts()) {
-        const jid = contact.phoneJid ?? contact.lid ?? "";
-        if (!isGroupId(jid) && realName(contact.name)) named++;
+      for (const name of db.identity.namedContactNames()) {
+        if (realName(name)) named++;
       }
       this.namedContactsCache = named;
     }
@@ -185,8 +184,13 @@ export class AccountContacts {
       if (tag === "") {
         throw new WazapError("INVALID_ID", `"${opts.tag}" is not a usable tag.`, 'Pass a label like "client"');
       }
+      const db = this.storage.db;
       const matches: Array<{ summary: ContactSummary; last: number }> = [];
-      for (const { contact, notes } of this.storage.db.identity.listContacts()) {
+      const rows =
+        tag !== undefined
+          ? db.identity.listContactsByTag(tag)
+          : db.identity.listContacts().map((entry) => ({ ...entry, lastTs: 0 }));
+      for (const { contact, notes, lastTs } of rows) {
         const person = contact.phoneJid ?? contact.lid;
         if (person === null || isGroupId(person) || isNoiseJid(person)) continue;
         // The address book (the account's own entry too, when it is in it) and the people the user filed: not everyone who ever wrote.
@@ -205,7 +209,7 @@ export class AccountContacts {
           Object.entries(notes?.fields ?? {}).some(([key, value]) => key.includes(needle) || value.toLowerCase().includes(needle));
         if (!hit) continue;
         // A tag's people are listed by their last direct message, newest first, so all of them are read before the cut.
-        matches.push({ summary: this.views.contactSummary(person), last: tag === undefined ? 0 : (this.storage.db.identity.chat(person)?.lastTs ?? 0) });
+        matches.push({ summary: this.views.contactSummary(person, { contact, notes }), last: tag === undefined ? 0 : lastTs });
         if (tag === undefined && matches.length >= limit) break;
       }
       if (tag !== undefined) matches.sort((a, b) => b.last - a.last);

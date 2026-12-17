@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolveAccount } from "./accounts.js";
-import { readLinkedAccount } from "./auth-state.js";
+import { readLinkedAccount } from "./credentials.js";
 import { banner } from "./banner.js";
 import {
   ask,

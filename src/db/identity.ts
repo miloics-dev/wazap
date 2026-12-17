@@ -10,7 +10,7 @@
  * lid answering for it. The canonical jid of a direct chat or contact is the
  * number once a pairing names one, the lid until then.
  */
-import type { Connection } from "./connection.js";
+import { sqlLimit, type Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
 import { chatFromRow, contactFromRow, type ChatRow, type ContactRow } from "./rows.js";
 import type {
@@ -66,6 +66,45 @@ export function parseSid(sid: string): { fromMe: boolean | null; chatJid: string
   return bare === null ? null : { fromMe: null, chatJid: bare[1]!, keyId: bare[2]! };
 }
 
+/** Lightweight chat metadata without the `proto` BLOB, for hot internal DB paths. */
+export interface ChatMeta {
+  id: number;
+  jid: string;
+  kind: ChatKind;
+  name: string | null;
+  contactId: number | null;
+  clearedThroughTs: number | null;
+  readThroughId: number | null;
+  hasProto: boolean;
+}
+
+interface ChatMetaRow {
+  id: number;
+  jid: string;
+  kind: string;
+  name: string | null;
+  contact_id: number | null;
+  cleared_through_ts: number | null;
+  read_through_id: number | null;
+  merged_into: number | null;
+  has_proto: number;
+}
+
+const CHAT_META_COLUMNS = "id, jid, kind, name, contact_id, cleared_through_ts, read_through_id, merged_into, (proto IS NOT NULL) AS has_proto";
+
+function chatMetaFromRow(row: ChatMetaRow): ChatMeta {
+  return {
+    id: row.id,
+    jid: row.jid,
+    kind: row.kind as ChatKind,
+    name: row.name,
+    contactId: row.contact_id,
+    clearedThroughTs: row.cleared_through_ts,
+    readThroughId: row.read_through_id,
+    hasProto: row.has_proto === 1,
+  };
+}
+
 /** The columns every write decision about an existing message needs, and no content. */
 export interface MessageKey {
   id: number;
@@ -80,13 +119,14 @@ export interface MessageKey {
   /** The clear barrier of the row's own chat. */
   cleared_through_ts: number | null;
   /** The chat a reader sees the message in. */
-  chat: ChatRecord;
+  chat: ChatMeta;
   /** The sid over that chat's canonical jid. */
   sid: string;
 }
 
 const KEY_COLUMNS =
   "m.id, m.chat_id, m.key_id, m.from_me, m.ts, m.edited_at, m.expires_at, m.deleted_at, c.cleared_through_ts";
+const KEY_COLUMNS_DIRECT = "id, chat_id, key_id, from_me, ts, edited_at, expires_at, deleted_at";
 
 interface NotesRow {
   note: string | null;
@@ -176,12 +216,12 @@ export class Identity {
       "(last_message_id IS NOT NULL OR proto IS NOT NULL)",
       ...(input.archived === undefined ? [] : [`archived = ${input.archived ? 1 : 0}`]),
       ...(input.unread === true ? ["unread > 0"] : []),
-      "(activity, coalesce(last_message_id, 0), id) < (?, ?, ?)",
+      "(activity, coalesce(last_message_id, 0), id) < (?+0, ?+0, ?+0)",
     ];
     return this.c
       .all<ChatRow>(
         `SELECT * FROM chats INDEXED BY chats_activity WHERE ${where.join(" AND ")}
-         ORDER BY activity DESC, coalesce(last_message_id, 0) DESC, id DESC LIMIT ${Math.max(1, Math.floor(input.limit))}`,
+         ORDER BY activity DESC, coalesce(last_message_id, 0) DESC, id DESC LIMIT ${sqlLimit(Math.max(1, Math.floor(input.limit)))}`,
         ...after
       )
       .map((row) => ({ chat: chatFromRow(row), key: [row.activity, row.last_message_id ?? 0, row.id] as const }));
@@ -192,9 +232,20 @@ export class Identity {
     return this.c.all<ChatRow>("SELECT * FROM chats WHERE merged_into IS NULL AND kind = 'direct' AND jid GLOB '*@lid'").map(chatFromRow);
   }
 
+  /** Jids of listed lid chats not folding into another (omits proto BLOBs). */
+  listedLidJids(): string[] {
+    return (
+      this.c
+        .arrayStmt(
+          "SELECT jid FROM chats WHERE merged_into IS NULL AND kind = 'direct' AND jid GLOB '*@lid' AND (last_message_id IS NOT NULL OR proto IS NOT NULL)"
+        )
+        .all() as unknown as [string][]
+    ).map((row) => row[0]);
+  }
+
   /** The number a lid was last learned with, or null. */
   phoneOfLid(lid: string): string | null {
-    return this.c.get<{ phone_jid: string }>("SELECT phone_jid FROM lid_phones WHERE lid = ?", normalizeJid(lid))?.phone_jid ?? null;
+    return this.c.get<{ phone_jid: string }>("SELECT phone_jid FROM lid_phones WHERE lid = ?||''", normalizeJid(lid))?.phone_jid ?? null;
   }
 
   /** The id wazap hands out: the number once a pairing names it, the lid until then, anything else as it is. */
@@ -231,6 +282,47 @@ export class Identity {
       }));
   }
 
+  /** Lean scan of saved contact names (excludes groups and merging rows), for namedContacts(). */
+  namedContactNames(): string[] {
+    return (
+      this.c
+        .arrayStmt(
+          `SELECT name FROM contacts
+           WHERE merged_into IS NULL AND name IS NOT NULL AND name <> ''
+             AND (phone_jid IS NOT NULL OR (lid IS NOT NULL AND lid NOT GLOB '*@g.us'))`
+        )
+        .all() as unknown as [string][]
+    ).map((row) => row[0]);
+  }
+
+  /** Contacts filed under `tag`, with their notes and newest direct chat timestamp, in one query. */
+  listContactsByTag(tag: string): Array<{ contact: ContactRecord; notes: ContactNotes; lastTs: number }> {
+    const needle = JSON.stringify(tag);
+    const out: Array<{ contact: ContactRecord; notes: ContactNotes; lastTs: number }> = [];
+    for (const row of this.c.all<
+      ContactRow & {
+        note: string | null;
+        tags: string | null;
+        fields: string | null;
+        notes_updated_at: number;
+        last_ts: number | null;
+      }
+    >(
+      `SELECT k.*, n.note, n.tags, n.fields, n.updated_at AS notes_updated_at,
+         (SELECT max(c.last_ts) FROM chats c WHERE c.contact_id = k.id AND c.kind = 'direct' AND c.merged_into IS NULL) AS last_ts
+       FROM contact_notes n
+       CROSS JOIN contacts k ON k.id = n.contact_id
+       WHERE k.merged_into IS NULL AND n.tags IS NOT NULL AND instr(n.tags, ?||'') > 0
+       ORDER BY k.listed IS NULL, k.listed, k.id`,
+      needle
+    )) {
+      const notes = notesFromRow({ note: row.note, tags: row.tags, fields: row.fields, updated_at: row.notes_updated_at });
+      if (!notes.tags.includes(tag)) continue;
+      out.push({ contact: contactFromRow(row), notes, lastTs: row.last_ts ?? 0 });
+    }
+    return out;
+  }
+
   /** Every chat that is not folding into another, with or without messages. Bounded by chats, not messages. */
   listChats(): ChatRecord[] {
     return this.c.all<ChatRow>("SELECT * FROM chats WHERE merged_into IS NULL ORDER BY id").map(chatFromRow);
@@ -262,15 +354,15 @@ export class Identity {
   }
 
   contactById(id: number): ContactRecord | null {
-    const row = this.c.get<ContactRow>("SELECT * FROM contacts WHERE id = ?", id);
+    const row = this.c.get<ContactRow>("SELECT * FROM contacts WHERE id = ?+0", id);
     return row === undefined ? null : contactFromRow(row);
   }
 
   contactIdOf(jid: string): number | null {
     const canonical = this.canonicalJid(jid);
     const row = isLidJid(canonical)
-      ? this.c.get<{ id: number }>("SELECT id FROM contacts WHERE lid = ? AND phone_jid IS NULL", canonical)
-      : this.c.get<{ id: number }>("SELECT id FROM contacts WHERE phone_jid = ?", canonical);
+      ? this.c.get<{ id: number }>("SELECT id FROM contacts WHERE lid = ?||'' AND phone_jid IS NULL", canonical)
+      : this.c.get<{ id: number }>("SELECT id FROM contacts WHERE phone_jid = ?||''", canonical);
     return row?.id ?? null;
   }
 
@@ -278,32 +370,53 @@ export class Identity {
   contactIdsOf(jid: string): number[] {
     const id = this.contactIdOf(jid);
     if (id === null) return [];
-    return [id, ...this.c.all<{ id: number }>("SELECT id FROM contacts WHERE merged_into = ?", id).map((row) => row.id)];
+    if (!this.c.hasMergingContacts()) return [id];
+    const merging = this.c.arrayStmt("SELECT id FROM contacts WHERE merged_into = ?+0").all(id) as unknown as [number][];
+    if (merging.length === 0) return [id];
+    const ids = [id];
+    for (const row of merging) ids.push(row[0]);
+    return ids;
   }
 
   /** The direct chats of the people filed under `tag`, with every chat still folding into one of them. */
   chatIdsTagged(tag: string): number[] {
-    return this.c
-      .all<{ id: number }>(
-        `SELECT c.id FROM chats c CROSS JOIN chats p ON p.id = coalesce(c.merged_into, c.id)
-         CROSS JOIN contacts k ON k.id = p.contact_id
-         WHERE p.kind = 'direct' AND coalesce(k.merged_into, k.id) IN
-           (SELECT n.contact_id FROM contact_notes n, json_each(n.tags) t WHERE t.value = ?)`,
-        tag
-      )
-      .map((row) => row.id);
+    return (
+      this.c
+        .arrayStmt(
+          `SELECT c.id FROM chats c CROSS JOIN chats p ON p.id = coalesce(c.merged_into, c.id)
+           CROSS JOIN contacts k ON k.id = p.contact_id
+           WHERE p.kind = 'direct' AND coalesce(k.merged_into, k.id) IN
+             (SELECT n.contact_id FROM contact_notes n, json_each(n.tags) t WHERE t.value = ?||'')`
+        )
+        .all(tag) as unknown as [number][]
+    ).map((row) => row[0]);
   }
 
   contact(jid: string): ContactRecord | null {
-    const id = this.contactIdOf(jid);
-    return id === null ? null : this.contactById(id);
+    const canonical = this.canonicalJid(jid);
+    const row = isLidJid(canonical)
+      ? this.c.get<ContactRow>("SELECT * FROM contacts WHERE lid = ?||'' AND phone_jid IS NULL", canonical)
+      : this.c.get<ContactRow>("SELECT * FROM contacts WHERE phone_jid = ?||''", canonical);
+    return row === undefined ? null : contactFromRow(row);
+  }
+
+  /** Lightweight single-column push_name read; undefined when the contact row does not exist. */
+  contactPushName(jid: string): string | null | undefined {
+    const canonical = this.canonicalJid(jid);
+    const row = isLidJid(canonical)
+      ? this.c.get<{ push_name: string | null }>("SELECT push_name FROM contacts WHERE lid = ?||'' AND phone_jid IS NULL", canonical)
+      : this.c.get<{ push_name: string | null }>("SELECT push_name FROM contacts WHERE phone_jid = ?||''", canonical);
+    return row === undefined ? undefined : row.push_name;
   }
 
   ensureContact(jid: string): number {
-    const found = this.contactIdOf(jid);
-    if (found !== null) return found;
     const canonical = this.canonicalJid(jid);
-    const column = isLidJid(canonical) ? "lid" : "phone_jid";
+    const isLid = isLidJid(canonical);
+    const found = isLid
+      ? this.c.get<{ id: number }>("SELECT id FROM contacts WHERE lid = ?||'' AND phone_jid IS NULL", canonical)
+      : this.c.get<{ id: number }>("SELECT id FROM contacts WHERE phone_jid = ?||''", canonical);
+    if (found !== undefined) return found.id;
+    const column = isLid ? "lid" : "phone_jid";
     this.c.namesChanged();
     return this.c.write(
       () =>
@@ -314,7 +427,20 @@ export class Identity {
 
   upsertContact(input: ContactInput): ContactRecord {
     return this.c.write(() => {
-      const id = this.ensureContact(input.jid);
+      const canonical = this.canonicalJid(input.jid);
+      const isLid = isLidJid(canonical);
+      let current = isLid
+        ? this.c.get<ContactRow>("SELECT * FROM contacts WHERE lid = ?||'' AND phone_jid IS NULL", canonical)
+        : this.c.get<ContactRow>("SELECT * FROM contacts WHERE phone_jid = ?||''", canonical);
+      if (current === undefined) {
+        const column = isLid ? "lid" : "phone_jid";
+        this.c.namesChanged();
+        current = this.c.get<ContactRow>(
+          `INSERT INTO contacts(${column}, updated_at) VALUES (?, ?) RETURNING *`,
+          canonical,
+          this.c.now()
+        )!;
+      }
       const sets: string[] = [];
       const values: Array<string | number | null> = [];
       const assign = (column: string, value: string | number | null | undefined): void => {
@@ -328,28 +454,63 @@ export class Identity {
       assign("verified_name", input.verifiedName);
       assign("is_business", input.isBusiness === undefined ? undefined : input.isBusiness === null ? null : input.isBusiness ? 1 : 0);
       if (input.listed === true) {
-        const current = this.c.get<{ listed: number | null }>("SELECT listed FROM contacts WHERE id = ?", id)?.listed ?? null;
-        if (current === null) {
-          const last = this.c.get<{ n: number | null }>("SELECT max(listed) AS n FROM contacts WHERE listed IS NOT NULL")?.n ?? 0;
-          sets.push("listed = ?");
-          values.push(last + 1);
+        if (current.listed === null) {
+          sets.push("listed = coalesce((SELECT max(listed) FROM contacts WHERE listed IS NOT NULL), 0) + 1");
         }
-      }
-      else if (typeof input.listed === "number") {
+      } else if (typeof input.listed === "number") {
         sets.push("listed = min(coalesce(listed, ?), ?)");
         values.push(input.listed, input.listed);
       }
-      if (sets.length > 0) {
-        this.c.run(`UPDATE contacts SET ${sets.join(", ")}, updated_at = ? WHERE id = ?`, ...values, this.c.now(), id);
-        this.c.namesChanged();
-      }
-      return this.contactById(id)!;
+      if (sets.length === 0) return contactFromRow(current);
+      const updated = this.c.get<ContactRow>(
+        `UPDATE contacts SET ${sets.join(", ")}, updated_at = ? WHERE id = ?+0 RETURNING *`,
+        ...values,
+        this.c.now(),
+        current.id
+      )!;
+      this.c.namesChanged();
+      return contactFromRow(updated);
     });
   }
 
   chatById(id: number): ChatRecord | null {
-    const row = this.c.get<ChatRow>("SELECT * FROM chats WHERE id = ?", id);
+    const row = this.c.get<ChatRow>("SELECT * FROM chats WHERE id = ?+0", id);
     return row === undefined ? null : chatFromRow(row);
+  }
+
+  private chatMetaById(id: number): ChatMeta | null {
+    const row = this.c.get<ChatMetaRow>(`SELECT ${CHAT_META_COLUMNS} FROM chats WHERE id = ?+0`, id);
+    return row === undefined ? null : chatMetaFromRow(row);
+  }
+
+  /** Lightweight chat lookup omitting the `proto` BLOB, using the same resolution rules as `chat()`. */
+  chatMeta(jid: string): ChatMeta | null {
+    const normalized = normalizeJid(jid);
+    const canonical = chatKindOf(normalized) === "direct" ? this.canonicalJid(normalized) : normalized;
+    const row = this.c.get<ChatMetaRow>(`SELECT ${CHAT_META_COLUMNS} FROM chats WHERE jid = ?||''`, canonical);
+    if (row !== undefined) return row.merged_into === null ? chatMetaFromRow(row) : this.chatMetaById(row.merged_into);
+    if (canonical === normalized) return null;
+    const spelled = this.c.get<ChatMetaRow>(
+      `SELECT ${CHAT_META_COLUMNS} FROM chats WHERE jid = ?||'' AND merged_into IS NULL`,
+      normalized
+    );
+    return spelled === undefined ? null : chatMetaFromRow(spelled);
+  }
+
+  /** Lightweight single-column name read for a chat (no `proto` BLOB). */
+  chatName(jid: string): string | null {
+    const normalized = normalizeJid(jid);
+    const canonical = chatKindOf(normalized) === "direct" ? this.canonicalJid(normalized) : normalized;
+    const row = this.c.get<{ name: string | null; merged_into: number | null }>(
+      "SELECT name, merged_into FROM chats WHERE jid = ?||''",
+      canonical
+    );
+    if (row !== undefined) {
+      if (row.merged_into === null) return row.name;
+      return this.c.get<{ name: string | null }>("SELECT name FROM chats WHERE id = ?+0", row.merged_into)?.name ?? null;
+    }
+    if (canonical === normalized) return null;
+    return this.c.get<{ name: string | null }>("SELECT name FROM chats WHERE jid = ?||'' AND merged_into IS NULL", normalized)?.name ?? null;
   }
 
   /**
@@ -362,35 +523,77 @@ export class Identity {
   chat(jid: string): ChatRecord | null {
     const normalized = normalizeJid(jid);
     const canonical = chatKindOf(normalized) === "direct" ? this.canonicalJid(normalized) : normalized;
-    const row = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ?", canonical);
+    const row = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ?||''", canonical);
     if (row !== undefined) return row.merged_into === null ? chatFromRow(row) : this.chatById(row.merged_into);
     if (canonical === normalized) return null;
-    const spelled = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ? AND merged_into IS NULL", normalized);
+    const spelled = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ?||'' AND merged_into IS NULL", normalized);
     return spelled === undefined ? null : chatFromRow(spelled);
   }
 
   /** The chat and every chat still folding into it: where its messages may sit right now. */
-  chatIdsOf(chat: ChatRecord): number[] {
-    return [chat.id, ...this.c.all<{ id: number }>("SELECT id FROM chats WHERE merged_into = ?", chat.id).map((row) => row.id)];
+  chatIdsOf(chat: Pick<ChatMeta, "id">): number[] {
+    if (!this.c.hasMergingChats()) return [chat.id];
+    const merging = this.c.arrayStmt("SELECT id FROM chats WHERE merged_into = ?+0").all(chat.id) as unknown as [number][];
+    if (merging.length === 0) return [chat.id];
+    const ids = [chat.id];
+    for (const row of merging) ids.push(row[0]);
+    return ids;
+  }
+
+  /** Lightweight ensureChat returning ChatMeta (avoids reading `proto` BLOB on existing chats). */
+  ensureChatMeta(jid: string, kind?: ChatKind): ChatMeta {
+    const normalized = normalizeJid(jid);
+    const chatKind = kind ?? chatKindOf(normalized);
+    const canonical = chatKind === "direct" ? this.canonicalJid(normalized) : normalized;
+    const row = this.c.get<ChatMetaRow>(`SELECT ${CHAT_META_COLUMNS} FROM chats WHERE jid = ?||''`, canonical);
+    if (row !== undefined) {
+      const resolved = row.merged_into === null ? chatMetaFromRow(row) : this.chatMetaById(row.merged_into);
+      if (resolved !== null) return resolved;
+    }
+    if (canonical !== normalized) {
+      const spelled = this.c.get<ChatMetaRow>(
+        `SELECT ${CHAT_META_COLUMNS} FROM chats WHERE jid = ?||'' AND merged_into IS NULL`,
+        normalized
+      );
+      if (spelled !== undefined) return chatMetaFromRow(spelled);
+    }
+    return this.c.write(() => {
+      const contactId = chatKind === "direct" ? this.ensureContact(canonical) : null;
+      this.c.namesChanged();
+      const inserted = this.c.get<ChatMetaRow>(
+        `INSERT INTO chats(jid, kind, contact_id) VALUES (?, ?, ?) RETURNING ${CHAT_META_COLUMNS}`,
+        canonical,
+        chatKind,
+        contactId
+      )!;
+      return chatMetaFromRow(inserted);
+    });
   }
 
   /** The chat for `jid`, created under its canonical jid when unknown. */
   ensureChat(jid: string, kind?: ChatKind): ChatRecord {
-    const existing = this.chat(jid);
-    if (existing !== null) return existing;
+    const normalized = normalizeJid(jid);
+    const chatKind = kind ?? chatKindOf(normalized);
+    const canonical = chatKind === "direct" ? this.canonicalJid(normalized) : normalized;
+    const row = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ?||''", canonical);
+    if (row !== undefined) {
+      const resolved = row.merged_into === null ? chatFromRow(row) : this.chatById(row.merged_into);
+      if (resolved !== null) return resolved;
+    }
+    if (canonical !== normalized) {
+      const spelled = this.c.get<ChatRow>("SELECT * FROM chats WHERE jid = ?||'' AND merged_into IS NULL", normalized);
+      if (spelled !== undefined) return chatFromRow(spelled);
+    }
     return this.c.write(() => {
-      const normalized = normalizeJid(jid);
-      const chatKind = kind ?? chatKindOf(normalized);
-      const canonical = chatKind === "direct" ? this.canonicalJid(normalized) : normalized;
       const contactId = chatKind === "direct" ? this.ensureContact(canonical) : null;
       this.c.namesChanged();
-      const row = this.c.get<ChatRow>(
+      const inserted = this.c.get<ChatRow>(
         "INSERT INTO chats(jid, kind, contact_id) VALUES (?, ?, ?) RETURNING *",
         canonical,
         chatKind,
         contactId
       )!;
-      return chatFromRow(row);
+      return chatFromRow(inserted);
     });
   }
 
@@ -411,9 +614,10 @@ export class Identity {
       assign("unread", input.unread);
       assign("proto", input.proto);
       if (input.proto !== undefined) assign("described_ts", this.describedTs(input.proto));
-      if (sets.length > 0) this.c.run(`UPDATE chats SET ${sets.join(", ")} WHERE id = ?`, ...values, chat.id);
+      if (sets.length === 0) return chat;
+      const updated = this.c.get<ChatRow>(`UPDATE chats SET ${sets.join(", ")} WHERE id = ?+0 RETURNING *`, ...values, chat.id)!;
       if (input.name !== undefined) this.c.namesChanged();
-      return this.chatById(chat.id)!;
+      return chatFromRow(updated);
     });
   }
 
@@ -423,18 +627,32 @@ export class Identity {
    * both spellings; a tombstone on either side is the one that answers, as
    * the fold itself will decide, so a delete reads as done before it lands.
    */
-  findByKey(chat: ChatRecord, fromMe: boolean, keyId: string): MessageKey | null {
+  findByKey(chat: ChatMeta, fromMe: boolean, keyId: string, family?: readonly number[]): MessageKey | null {
+    const ids = family ?? this.chatIdsOf(chat);
+    const dir = fromMe ? 1 : 0;
     let found: MessageKey | null = null;
-    for (const chatId of this.chatIdsOf(chat)) {
-      const row = this.c.get<Omit<MessageKey, "chat" | "sid">>(
-        `SELECT ${KEY_COLUMNS} FROM messages m JOIN chats c ON c.id = m.chat_id
-         WHERE m.chat_id = ? AND m.from_me = ? AND m.key_id = ?`,
-        chatId,
-        fromMe ? 1 : 0,
-        keyId
-      );
-      if (row === undefined) continue;
-      const key = { ...row, chat, sid: sidOf(fromMe, chat.jid, keyId) };
+    for (const chatId of ids) {
+      let key: MessageKey;
+      if (chatId === chat.id) {
+        const row = this.c.get<Omit<MessageKey, "chat" | "sid" | "cleared_through_ts">>(
+          `SELECT ${KEY_COLUMNS_DIRECT} FROM messages WHERE chat_id = ?+0 AND from_me = ?+0 AND key_id = ?||''`,
+          chatId,
+          dir,
+          keyId
+        );
+        if (row === undefined) continue;
+        key = { ...row, cleared_through_ts: chat.clearedThroughTs, chat, sid: sidOf(fromMe, chat.jid, keyId) };
+      } else {
+        const row = this.c.get<Omit<MessageKey, "chat" | "sid">>(
+          `SELECT ${KEY_COLUMNS} FROM messages m JOIN chats c ON c.id = m.chat_id
+           WHERE m.chat_id = ?+0 AND m.from_me = ?+0 AND m.key_id = ?||''`,
+          chatId,
+          dir,
+          keyId
+        );
+        if (row === undefined) continue;
+        key = { ...row, chat, sid: sidOf(fromMe, chat.jid, keyId) };
+      }
       if (key.deleted_at !== null) return key;
       found ??= key;
     }
@@ -449,19 +667,24 @@ export class Identity {
   findMessage(sid: string): MessageKey | null {
     const parsed = parseSid(sid);
     if (parsed === null) return null;
-    const chat = this.chat(parsed.chatJid);
+    const chat = this.chatMeta(parsed.chatJid);
     if (chat === null) return null;
-    for (const fromMe of parsed.fromMe === null ? [true, false] : [parsed.fromMe]) {
-      const found = this.findByKey(chat, fromMe, parsed.keyId);
-      if (found !== null) return found;
-    }
-    return null;
+    if (parsed.fromMe !== null) return this.findByKey(chat, parsed.fromMe, parsed.keyId);
+    const family = this.chatIdsOf(chat);
+    return this.findByKey(chat, true, parsed.keyId, family) ?? this.findByKey(chat, false, parsed.keyId, family);
   }
 
   notes(jid: string): ContactNotes | null {
-    const id = this.contactIdOf(jid);
-    if (id === null) return null;
-    const row = this.c.get<NotesRow>("SELECT note, tags, fields, updated_at FROM contact_notes WHERE contact_id = ?", id);
+    const canonical = this.canonicalJid(jid);
+    const row = isLidJid(canonical)
+      ? this.c.get<NotesRow>(
+          "SELECT n.note, n.tags, n.fields, n.updated_at FROM contacts k JOIN contact_notes n ON n.contact_id = k.id WHERE k.lid = ?||'' AND k.phone_jid IS NULL",
+          canonical
+        )
+      : this.c.get<NotesRow>(
+          "SELECT n.note, n.tags, n.fields, n.updated_at FROM contacts k JOIN contact_notes n ON n.contact_id = k.id WHERE k.phone_jid = ?||''",
+          canonical
+        );
     return row === undefined ? null : notesFromRow(row);
   }
 
@@ -514,7 +737,7 @@ export class Identity {
   }
 
   notesById(contactId: number): ContactNotes | null {
-    const row = this.c.get<NotesRow>("SELECT note, tags, fields, updated_at FROM contact_notes WHERE contact_id = ?", contactId);
+    const row = this.c.get<NotesRow>("SELECT note, tags, fields, updated_at FROM contact_notes WHERE contact_id = ?+0", contactId);
     return row === undefined ? null : notesFromRow(row);
   }
 
@@ -524,7 +747,7 @@ export class Identity {
    */
   markHandled(chatJid: string, askSid: string | null, at: number = this.c.now()): HandledRecord {
     return this.c.write(() => {
-      const chat = this.ensureChat(chatJid);
+      const chat = this.ensureChatMeta(chatJid);
       const ask = askSid === null ? null : this.findMessage(askSid);
       if (askSid !== null && ask === null) {
         throw new StorageError("INVALID_INPUT", `No stored message is filed under ${askSid}.`);
@@ -541,14 +764,14 @@ export class Identity {
   }
 
   handled(chatJid: string): HandledRecord | null {
-    const chat = this.chat(chatJid);
+    const chat = this.chatMeta(chatJid);
     return chat === null ? null : this.handledByChatId(chat.id);
   }
 
   handledByChatId(chatId: number): HandledRecord | null {
     const row = this.c.get<{ ask_message_id: number | null; from_me: number | null; key_id: string | null; jid: string; at: number }>(
       `SELECT h.ask_message_id, m.from_me, m.key_id, c.jid, h.at
-       FROM handled h JOIN chats c ON c.id = h.chat_id LEFT JOIN messages m ON m.id = h.ask_message_id WHERE h.chat_id = ?`,
+       FROM handled h JOIN chats c ON c.id = h.chat_id LEFT JOIN messages m ON m.id = h.ask_message_id WHERE h.chat_id = ?+0`,
       chatId
     );
     if (row === undefined) return null;

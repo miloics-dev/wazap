@@ -53,7 +53,7 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { AccountRegistry } from "./accounts.js";
-import { readLinkedAccount } from "./auth-state.js";
+import { readLinkedAccount } from "./credentials.js";
 import { accountPaths, type AccountPaths } from "./config.js";
 import { AccountDb } from "./db/index.js";
 import { IMPORT_META, readBetaIdentity, sameBetaImport, type BetaIdentity } from "./legacy-import/index.js";

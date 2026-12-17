@@ -24,11 +24,21 @@ import {
   type RecallStatus,
 } from "../recall/index.js";
 import type { TranscriptRecord } from "../transcribe/index.js";
-import type { RecallAnswer, RecallHit, SearchOptions, Synced } from "../wa-types.js";
+import { contentTokens } from "../search-query.js";
+import type { RecallAnswer, RecallHit, SearchContext, SearchOptions, Synced } from "../wa-types.js";
 import type { AccountIdentity } from "./identity.js";
 import { pageLimit } from "./util.js";
 import type { MessageViews } from "./views.js";
-import { CONTEXT_CANDIDATES, contextRows, extractPersonBoost, laterOf, namedEvidence, rankWithContext, renderContexts } from "./search-context.js";
+import {
+  CONTEXT_CANDIDATES,
+  CONTEXT_SHOWN,
+  contextRows,
+  extractPersonBoost,
+  hasNamedEvidence,
+  laterOf,
+  renderContexts,
+  scoreAndFilterContexts,
+} from "./search-context.js";
 
 /** Hybrid hits recall ranks for variety before it cuts the list to the limit. */
 const RECALL_RERANK_WINDOW = 100;
@@ -123,18 +133,34 @@ export class AccountRecall {
     return this.host.guarded(async () => {
       this.host.ensureConnected();
       await this.host.waitForSync();
-      const settings = this.readyRecall();
+      const { settings, status: initialStatus } = this.readyRecall();
       limit = pageLimit(limit);
       const scope = chatId === undefined ? undefined : this.identity.resolveId(chatId);
       const scopes = opts.chatIds !== undefined && opts.chatIds.length > 0 ? opts.chatIds.map((id) => this.identity.resolveId(id)) : undefined;
       const scoped = scope !== undefined || scopes !== undefined;
       const from = this.identity.senderFilter(opts.from);
-      const vector = await this.queryVector(query);
       const db = this.host.db();
+      let namesVerBefore = db.namesVersion;
+      const writeVerBefore = db.writeVersion;
+      const hasOtherAccounts = (opts.private?.others.length ?? 0) > 0 || (opts.noCatchup?.others.length ?? 0) > 0;
       let people = !scoped ? this.identity.privateScope(opts.private) : null;
       let author = people !== null && from !== undefined && people.names(from) ? from : undefined;
       const broad = !scoped && from === undefined && opts.tag === undefined;
       let noCatchup = broad ? this.identity.noCatchupScope(opts.noCatchup, query) : null;
+      // Extract person boost before embedding so uncached [query, strippedQuery] share one HTTP round-trip.
+      let personBoost = broad ? extractPersonBoost(db, this.identity, query, noCatchup) : null;
+      const preEmbedStrippedQuery = personBoost?.strippedQuery;
+      const { vector, strippedVector } = await this.embedQueryPair(query, preEmbedStrippedQuery);
+      if (hasOtherAccounts || db.readOnly || db.namesVersion !== namesVerBefore) {
+        namesVerBefore = db.namesVersion;
+        people = !scoped ? this.identity.privateScope(opts.private) : null;
+        author = people !== null && from !== undefined && people.names(from) ? from : undefined;
+        noCatchup = broad ? this.identity.noCatchupScope(opts.noCatchup, query) : null;
+        if (broad) personBoost = extractPersonBoost(db, this.identity, query, noCatchup);
+      } else if (broad && db.writeVersion !== writeVerBefore) {
+        personBoost = extractPersonBoost(db, this.identity, query, noCatchup);
+      }
+      const cacheOn = db.vectors.cacheStatus() !== undefined;
       // Wide enough that the variety rules below have something to promote, and as wide again when #private or #no-catchup hits may take slots.
       const window = Math.max(limit + 5, RECALL_RERANK_WINDOW);
       const widen = (people !== null && author === undefined) || noCatchup !== null;
@@ -159,14 +185,20 @@ export class AccountRecall {
       );
       // When a broad query names a person who has direct chats here, messages inside their chat rarely repeat their name:
       // score their chats against the name-stripped query too and fuse those hits in.
-      const personBoost = broad && vector !== undefined ? extractPersonBoost(db, this.identity, query, noCatchup) : null;
-      if (personBoost !== null) {
-        const strippedVector = await this.queryVector(personBoost.strippedQuery).catch(() => undefined);
-        if (strippedVector !== undefined) {
+      let awaitedBoostVec = false;
+      if (personBoost !== null && vector !== undefined) {
+        let boostVec: number[] | undefined;
+        if (strippedVector !== undefined && personBoost.strippedQuery === preEmbedStrippedQuery) {
+          boostVec = strippedVector;
+        } else {
+          awaitedBoostVec = true;
+          boostVec = await this.queryVector(personBoost.strippedQuery).catch(() => undefined);
+        }
+        if (boostVec !== undefined) {
           const perChat = personBoost.chats.flatMap((chatJid) =>
             db.vectors.vectorSearch({
               model: settings.model,
-              vector: strippedVector,
+              vector: boostVec,
               chat: chatJid,
               limit: PERSON_BOOST_LIMIT,
               minSimilarity: settings.minSimilarity,
@@ -200,21 +232,30 @@ export class AccountRecall {
           ranked.sort((a, b) => b.score - a.score || b.message.id - a.message.id);
         }
       }
-      // Read again after the scan: with the cache on it is awaited, and a #private or #no-catchup tag added meanwhile must still hide.
-      people = !scoped ? this.identity.privateScope(opts.private) : null;
-      author = people !== null && from !== undefined && people.names(from) ? from : undefined;
-      noCatchup = broad ? this.identity.noCatchupScope(opts.noCatchup, query) : null;
+      // Read again when the worker cache or fallback boost embed could have yielded, other accounts apply, read-only, or local names changed:
+      // a #private or #no-catchup tag added meanwhile must still hide.
+      if (cacheOn || awaitedBoostVec || hasOtherAccounts || db.readOnly || db.namesVersion !== namesVerBefore) {
+        people = !scoped ? this.identity.privateScope(opts.private) : null;
+        author = people !== null && from !== undefined && people.names(from) ? from : undefined;
+        noCatchup = broad ? this.identity.noCatchupScope(opts.noCatchup, query) : null;
+      }
       const hidden = new Set(people === null || author !== undefined ? [] : ranked.filter((hit) => people!.message(hit.message)));
       const hiddenNoCatchup = new Set(noCatchup === null ? [] : ranked.filter((hit) => !hidden.has(hit) && noCatchup!.message(hit.message)));
       // The window the variety rules walk stays as wide as without anyone #private or #no-catchup, so the rest rank as they would.
       const shown = ranked.filter((hit) => !hidden.has(hit) && !hiddenNoCatchup.has(hit)).slice(0, window);
       const contexts = new Map<number, StoredMessage[]>();
       const candidates = opts.includeContext ? shown.slice(0, Math.max(limit, CONTEXT_CANDIDATES)) : shown;
-      if (opts.includeContext) {
-        for (const hit of candidates) contexts.set(hit.message.id, contextRows(db, hit.message, opts, people, author));
+      const needsContextRanking =
+        opts.includeContext === true &&
+        (contentTokens(query).length >= 2 || hasNamedEvidence(query, personBoost?.names));
+      const authorIds = author === undefined ? [] : db.identity.contactIdsOf(author);
+      if (needsContextRanking) {
+        for (const hit of candidates) {
+          contexts.set(hit.message.id, contextRows(db, hit.message, opts, people, author, true, authorIds));
+        }
       }
-      const rankedContexts = opts.includeContext
-        ? rankWithContext(namedEvidence(candidates, query, contexts, this.identity, personBoost?.names), query, contexts, this.identity)
+      const rankedContexts = needsContextRanking
+        ? scoreAndFilterContexts(candidates, query, contexts, this.identity, personBoost?.names)
         : candidates;
       const boostChats = personBoost === null ? null : new Set(personBoost.chats);
       const boostCap = Math.max(CHAT_SLOT_CAP, Math.ceil(limit / 2));
@@ -224,7 +265,8 @@ export class AccountRecall {
           chat: hit.message.chatJid,
           text: `${hit.message.text ?? ""} ${hit.message.transcript ?? ""} ${hit.message.ocrText ?? ""} ${hit.message.docText ?? ""}`,
         }),
-        boostChats === null ? undefined : (chat) => (boostChats.has(chat) ? boostCap : CHAT_SLOT_CAP)
+        boostChats === null ? undefined : (chat) => (boostChats.has(chat) ? boostCap : CHAT_SLOT_CAP),
+        limit
       ).slice(0, limit);
       // The #private hits that would have been among these: ranked at or above the lowest one kept, or all of them when fewer came.
       const floor = kept.length < limit ? -Infinity : Math.min(...kept.map((hit) => hit.score));
@@ -248,16 +290,63 @@ export class AccountRecall {
         message: views[i]!,
         from_index: hit.message.raw === null,
       })) satisfies RecallAnswer["hits"];
+      let renderedContexts: SearchContext[] | undefined;
+      if (opts.includeContext && !opts.deferContext) {
+        const topKept = kept.slice(0, CONTEXT_SHOWN).map((hit) => hit.message);
+        if (!needsContextRanking) {
+          for (const message of topKept) {
+            contexts.set(message.id, contextRows(db, message, opts, people, author, false, authorIds));
+          }
+        } else {
+          const fullById = new Map<number, StoredMessage>(kept.map((hit) => [hit.message.id, hit.message]));
+          const needIds: number[] = [];
+          const seenNeed = new Set<number>();
+          for (const anchor of topKept) {
+            const win = contexts.get(anchor.id);
+            if (win === undefined) continue;
+            for (const row of win) {
+              if (!fullById.has(row.id) && !seenNeed.has(row.id)) {
+                seenNeed.add(row.id);
+                needIds.push(row.id);
+              }
+            }
+          }
+          if (needIds.length > 0) {
+            for (const row of db.messages.byIds(needIds)) fullById.set(row.id, row);
+          }
+          for (const anchor of topKept) {
+            const win = contexts.get(anchor.id);
+            if (win === undefined) continue;
+            contexts.set(
+              anchor.id,
+              win.flatMap((row) => {
+                const full = fullById.get(row.id);
+                return full === undefined ? [] : [full];
+              })
+            );
+          }
+        }
+        renderedContexts = renderContexts(
+          topKept,
+          contexts,
+          this.views,
+          people,
+          author,
+          query,
+          laterOf(db, topKept, contexts, opts, people, author)
+        );
+      }
+      const cacheAfter = db.vectors.cacheStatus();
+      const indexStatus =
+        cacheAfter === undefined ? initialStatus : { ...initialStatus, cache: cacheAfter };
       return this.host.synced({
         hits,
-        index: this.recallStatus(),
+        index: indexStatus,
         lexicalCapped: result.lexicalCapped,
         ...(privateOmitted > 0 ? { privateOmitted } : {}),
         ...(noCatchupOmitted > 0 ? { noCatchupOmitted } : {}),
         ...(noCatchupNames.length > 0 ? { noCatchupNames } : {}),
-        ...(opts.includeContext && !opts.deferContext
-          ? { contexts: renderContexts(kept.map((hit) => hit.message), contexts, this.views, people, author, query, laterOf(db, kept.map((hit) => hit.message), contexts, opts, people, author)) }
-          : {}),
+        ...(renderedContexts === undefined ? {} : { contexts: renderedContexts }),
       });
     });
   }
@@ -267,7 +356,7 @@ export class AccountRecall {
    * "off" splits by cause: the feature disabled, or the history it derives
    * from not persisted; "degraded" carries the line the status already found.
    */
-  private readyRecall(): RecallSettings {
+  private readyRecall(): { settings: RecallSettings; status: RecallStatus } {
     const status = this.recallStatus();
     if (status.state === "degraded") {
       throw new WazapError("RECALL_UNAVAILABLE", status.detail ?? "Semantic recall is unavailable.", status.fix);
@@ -282,7 +371,7 @@ export class AccountRecall {
         "Set WAZAP_PERSIST_HISTORY=1 and restart the server"
       );
     }
-    return this.recallEnv;
+    return { settings: this.recallEnv, status };
   }
 
   /** What the index embeds for a message: the words a person chose (plus OCR text on images), capped to the model's window. */
@@ -340,6 +429,62 @@ export class AccountRecall {
     return this.recallEngineP;
   }
 
+  private cacheQueryVector(key: string, vector: number[] | undefined): number[] | undefined {
+    if (vector === undefined || this.host.stopped()) return undefined;
+    this.queryVectors.set(key, vector);
+    if (this.queryVectors.size > QUERY_VECTORS_KEPT) this.queryVectors.delete(this.queryVectors.keys().next().value!);
+    return vector;
+  }
+
+  /** Embeds `query` and an optional person-stripped variant in one request when neither is cached or in flight. */
+  private async embedQueryPair(
+    query: string,
+    strippedQuery?: string
+  ): Promise<{ vector: number[] | undefined; strippedVector: number[] | undefined }> {
+    if (
+      strippedQuery !== undefined &&
+      strippedQuery !== query &&
+      !this.queryVectors.has(query) &&
+      !this.queryFlights.has(query) &&
+      !this.queryVectors.has(strippedQuery) &&
+      !this.queryFlights.has(strippedQuery) &&
+      this.queryFlights.size + 2 <= QUERY_VECTORS_KEPT
+    ) {
+      const batch = this.recallEmbed([query, strippedQuery], "query").then(([v0, v1]) => ({
+        v0: this.cacheQueryVector(query, v0),
+        v1: this.cacheQueryVector(strippedQuery, v1),
+      }));
+      const qFlight = batch.then((r) => r.v0).finally(() => this.queryFlights.delete(query));
+      const sFlight = batch.then((r) => r.v1).finally(() => this.queryFlights.delete(strippedQuery));
+      this.queryFlights.set(query, qFlight);
+      this.queryFlights.set(strippedQuery, sFlight);
+      qFlight.catch(() => {});
+      sFlight.catch(() => {});
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const seconds = Math.round(this.recallQueryWaitMs / 100) / 10;
+          reject(
+            new WazapError(
+              "TIMEOUT",
+              `Meaning search did not answer within ${seconds} s; the embedding model may still be starting.`,
+              "Search again in a minute for meaning too"
+            )
+          );
+        }, this.recallQueryWaitMs);
+        timer.unref();
+      });
+      try {
+        const res = await Promise.race([batch, late]);
+        return { vector: res.v0, strippedVector: res.v1 };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const vector = await this.queryVector(query);
+    return { vector, strippedVector: undefined };
+  }
+
   /**
    * The query's embedding, waited for at most recallQueryWaitMs: past it the
    * search answers by words (TIMEOUT), while the sidecar keeps starting and
@@ -355,12 +500,9 @@ export class AccountRecall {
     let embedding = this.queryFlights.get(query);
     if (embedding === undefined) {
       if (this.queryFlights.size >= QUERY_VECTORS_KEPT) throw new WazapError("RECALL_UNAVAILABLE", "The meaning search is busy; these results use words only.");
-      embedding = this.recallEmbed([query], "query").then(([vector]) => {
-        if (vector === undefined || this.host.stopped()) return undefined;
-        this.queryVectors.set(query, vector);
-        if (this.queryVectors.size > QUERY_VECTORS_KEPT) this.queryVectors.delete(this.queryVectors.keys().next().value!);
-        return vector;
-      }).finally(() => this.queryFlights.delete(query));
+      embedding = this.recallEmbed([query], "query")
+        .then(([vector]) => this.cacheQueryVector(query, vector))
+        .finally(() => this.queryFlights.delete(query));
       this.queryFlights.set(query, embedding);
     }
     let timer: NodeJS.Timeout | undefined;

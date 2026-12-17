@@ -29,7 +29,7 @@ import { proto, type WAMessage } from "baileys";
 import { closesAsk, readsAsAsk } from "./asks.js";
 import { isForwarded } from "./messages.js";
 import type { AccountDb, ChatRecord, DigestMedia, DigestSpan, InboundAggregate, TailMessage, WindowMessage } from "./db/index.js";
-import { idLowerBound, OPENED_MEDIA, secondOfId } from "./db/index.js";
+import { idLowerBound, isRealName, OPENED_MEDIA, secondOfId, sidOf as dbSidOf } from "./db/index.js";
 import { NO_CATCHUP_TAG, PRIVATE_TAG, privatePeople } from "./private-contacts.js";
 import { signalsOf, type Signal } from "./signals.js";
 
@@ -301,6 +301,8 @@ export interface AskReads {
   tail?: TailMessage[];
   waitingDays?: number;
   ownJid?: string;
+  /** Precomputed contact row id for the account's own JID, avoiding per-chat lookups. */
+  ownerId?: number | null;
 }
 
 /** The user's own last word in the chat at or below `untilId`: off the chat's row when that is low enough, walked back otherwise. */
@@ -329,24 +331,55 @@ export function openAsk(db: AccountDb, chat: ChatRecord, reads: AskReads): OpenA
   if (tail.length === 0) return null;
   const group = chat.kind === "group";
   if (!group && closesAsk(tail[0]!.transcript ?? tail[0]!.text)) return null;
-  const candidates = tail.filter((message) => message.id > after && (!group || (message.flags & 1) !== 0 || message.quotedFromMe) && readsAsAsk(message));
-  const forwarded = new Set(db.messages.byIds(candidates.map((message) => message.id)).filter((message) => {
-    if (message.raw === null) return false;
-    try {
-      return isForwarded(proto.WebMessageInfo.toObject(proto.WebMessageInfo.decode(message.raw), { longs: Number }) as unknown as WAMessage);
-    } catch {
-      return false;
+  const candidates = tail.filter(
+    (message) => message.id > after && (!group || (message.flags & 1) !== 0 || message.quotedFromMe) && readsAsAsk(message)
+  );
+  if (candidates.length === 0) return null;
+  let ask: TailMessage | undefined;
+  for (const candidate of candidates) {
+    const raw = db.digest.rawById(candidate.id);
+    if (raw === null) {
+      ask = candidate;
+      break;
     }
-  }).map((message) => message.id));
-  const ask = candidates.find((message) => !forwarded.has(message.id));
+    let forwarded: boolean;
+    try {
+      forwarded = isForwarded(proto.WebMessageInfo.decode(raw) as unknown as WAMessage);
+    } catch {
+      forwarded = false;
+    }
+    if (!forwarded) {
+      ask = candidate;
+      break;
+    }
+  }
   if (ask === undefined) return null;
-  const owner = reads.ownJid ?? db.getMeta("owner");
-  const ownerId = owner ? db.identity.contactIdOf(owner) : null;
-  if (ownerId !== null && [...db.messages.marksOf(tail.filter((message) => message.id >= ask.id).map((message) => message.id)).reactions.values()]
-    .some((reactions) => reactions.some((reaction) => reaction.contactId === ownerId))) return null;
+  let ownerId: number | null;
+  if (reads.ownerId !== undefined) {
+    ownerId = reads.ownerId;
+  } else {
+    const owner = reads.ownJid ?? db.getMeta("owner");
+    ownerId = owner ? db.identity.contactIdOf(owner) : null;
+  }
+  if (ownerId !== null) {
+    const reactedIds: number[] = [];
+    for (const message of tail) {
+      if (message.id >= ask.id) reactedIds.push(message.id);
+    }
+    if (db.digest.hasReactionBy(reactedIds, ownerId)) return null;
+  }
   if (group) {
-    const later = tail.filter((message) => message.id > ask.id && message.senderId !== ask.senderId);
-    if (later.length >= 3 || later.some((message) => new Date(message.ts).toDateString() !== new Date(ask.ts).toDateString())) return null;
+    const askDate = new Date(ask.ts);
+    const askY = askDate.getFullYear(),
+      askM = askDate.getMonth(),
+      askD = askDate.getDate();
+    let laterCount = 0;
+    for (const message of tail) {
+      if (message.id <= ask.id || message.senderId === ask.senderId) continue;
+      if (++laterCount >= 3) return null;
+      const d = new Date(message.ts);
+      if (d.getFullYear() !== askY || d.getMonth() !== askM || d.getDate() !== askD) return null;
+    }
   }
   const mark = reads.handled.get(chat.id);
   if (mark !== undefined && (mark.askId !== null ? ask.id <= mark.askId : ask.ts <= mark.at)) return null;
@@ -464,21 +497,16 @@ export function readCallText(text: string): CallReading | null {
 
 // ---------------------------------------------------------------- helpers
 
-/** Written like a phone number rather than a name (service/identity.ts realName). */
-const NOT_A_NAME = /^[+\d\s()\-.·•∙…*]+$/u;
-
-function isRealName(value: string | null): boolean {
-  const trimmed = value?.trim() ?? "";
-  return trimmed !== "" && !NOT_A_NAME.test(trimmed);
-}
+const VOICE_LEN_RE = /· (\d+:\d{2}(?::\d{2})?)\]/;
+const PLACEHOLDER_RE = /^\[[^\]]*\]$/;
 
 /** "0:42" out of "[voice message · 0:42]". */
 function voiceLength(text: string): string | undefined {
-  return /· (\d+:\d{2}(?::\d{2})?)\]/.exec(text)?.[1];
+  return VOICE_LEN_RE.exec(text)?.[1];
 }
 
 function sidOf(chatJid: string, keyId: string, fromMe = false): string {
-  return `${fromMe}_${chatJid}_${keyId}`;
+  return dbSidOf(fromMe, chatJid, keyId);
 }
 
 /** Whether a chat's window holds media get_media opens as a view or text. */
@@ -490,7 +518,7 @@ function opensMedia(aggregate: InboundAggregate): boolean {
 function quotable(message: TailMessage): boolean {
   if (message.transcript !== null && message.transcript.trim() !== "") return true;
   const text = message.text.trim();
-  return text !== "" && !/^\[[^\]]*\]$/.test(text);
+  return text !== "" && !PLACEHOLDER_RE.test(text);
 }
 
 const byJid = (a: { chat: string }, b: { chat: string }): number => (a.chat < b.chat ? -1 : a.chat > b.chat ? 1 : 0);
@@ -585,10 +613,20 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
   const inWindow = (message: { id: number; storedSeq: number }): boolean => message.id > sinceId && message.storedSeq > afterSeq;
   const digest = db.digest;
   const own = host.ownJid();
+  const ownerContactId = (own || db.getMeta("owner")) ? db.identity.contactIdOf(own || db.getMeta("owner")!) : null;
   const families = digest.families();
   const familyOf = (chat: ChatRecord): number[] => families.get(chat.id) ?? [chat.id];
   const isExcluded = tags.excludedChat;
   const muted = (chat: ChatRecord): boolean => chat.archived || (chat.mutedUntil !== null && chat.mutedUntil > now);
+  const leftGroupCache = new Map<number, boolean>();
+  const isLeftGroup = (chat: ChatRecord): boolean => {
+    let left = leftGroupCache.get(chat.id);
+    if (left === undefined) {
+      left = host.leftGroup(chat);
+      leftGroupCache.set(chat.id, left);
+    }
+    return left;
+  };
   const ownThroughs = new Map<number, number | null>();
   const ownThrough = (chat: ChatRecord): number | null => {
     if (!ownThroughs.has(chat.id)) ownThroughs.set(chat.id, ownThroughOf(db, chat, familyOf(chat), untilId));
@@ -640,11 +678,12 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
     return chats;
   };
 
-  // -------------------------------------------------------------- calls, 14 days
-  const horizonTs = now - WAITING_HORIZON_MS;
-  const horizonId = idBefore(horizonTs);
+  // -------------------------------------------------------------- calls & waiting horizon
+  const waitingDays = request.waitingDays ?? 7;
+  const waitingHorizonTs = now - waitingDays * DAY;
+  const waitingHorizonId = idBefore(waitingHorizonTs);
   const needCalls = include.has("waiting") || include.has("calls");
-  const calls = needCalls ? digest.calls(openSpan(Math.min(horizonId, sinceId)), now) : [];
+  const calls = needCalls ? digest.calls(openSpan(Math.min(waitingHorizonId, sinceId)), now) : [];
   const callsByChat = new Map<number, Array<WindowMessage & { reading: CallReading }>>();
   for (const call of calls) {
     const reading = readCallText(call.text);
@@ -660,11 +699,11 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
   const waitingChats = new Set<number>();
   if (include.has("waiting")) {
     const handled = digest.handled();
-    const eligible = activeSince(horizonTs).filter((chat) => !host.isNoise(chat.jid) && chat.jid !== own &&
+    const eligible = activeSince(waitingHorizonTs).filter((chat) => !host.isNoise(chat.jid) && chat.jid !== own &&
       (chat.kind === "direct" || chat.kind === "group") && !chat.archived &&
       !(chat.lastFromMe === true && chat.lastMessageId !== null && chat.lastMessageId <= untilId));
     const tails = digest.inboundTails(eligible.map((chat) => {
-      const span = openSpan(Math.max(horizonId, ownThrough(chat) ?? 0));
+      const span = openSpan(Math.max(waitingHorizonId, ownThrough(chat) ?? 0));
       return { chatId: chat.id, family: familyOf(chat), span: isExcluded(chat) ? counting(span) : span };
     }), now, ASK_SCAN);
     for (const chat of eligible) {
@@ -678,13 +717,14 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
         span: (afterId) => (isExcluded(chat) ? counting(openSpan(afterId)) : openSpan(afterId)),
         ownThrough: ownThrough(chat),
         handled,
-        waitingDays: request.waitingDays ?? 7,
+        waitingDays,
         ownJid: own,
+        ownerId: ownerContactId,
       });
       if (open === null) continue;
       const { ask, tail, after } = open;
       const group = chat.kind === "group";
-      if (group && host.leftGroup(chat)) continue;
+      if (group && isLeftGroup(chat)) continue;
       if (isExcluded(chat)) {
         noteExcluded(chat, 0);
         continue;
@@ -772,6 +812,8 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
     (batch) => digest.inboundMany(batch.map(({ chat, floor }) => ({ chatId: chat.id, afterId: floor })), windowSpan(0), now),
     ({ chat, family, floor }) => digest.inbound(family, isExcluded(chat) ? counting(windowSpan(floor)) : windowSpan(floor), now)
   );
+  const pendingAddressed: Array<{ chat: ChatRecord; addressedId: number; more: number }> = [];
+  const pendingDirectQuotes: Array<{ entry: RawDirect; chat: ChatRecord; family: readonly number[]; floor: number }> = [];
   for (const [index, { chat, family, floor }] of windowChats.entries()) {
     const aggregate: InboundAggregate = aggregates[index]!;
     if (aggregate.count === 0) continue;
@@ -785,7 +827,7 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
       noteExcluded(chat, aggregate.count);
       continue;
     }
-    if (chat.kind === "group" && host.leftGroup(chat)) {
+    if (chat.kind === "group" && isLeftGroup(chat)) {
       leftGroups.add(chat.id);
       skipped.leftGroups.chats++;
       skipped.leftGroups.messages += aggregate.count;
@@ -795,21 +837,7 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
       const addressedId = Math.max(aggregate.lastMentionId ?? 0, aggregate.lastReplyId ?? 0);
       const inWaiting = waitingChats.has(chat.id);
       if (include.has("addressed") && addressedId > 0 && !inWaiting) {
-        const [message] = digest.inboundTail(family, { ...windowSpan(addressedId - 1), untilId: addressedId }, now, 1);
-        if (message !== undefined) {
-          rawAddressed.push({
-            chat: chat.jid,
-            kind: (message.flags & 1) !== 0 ? "mention" : "reply",
-            id: message.id,
-            sid: sidOf(chat.jid, message.keyId),
-            ts: message.ts,
-            more: Math.max(0, aggregate.mentions + aggregate.replies - 1),
-            private: privateChat(chat) || privateSender(message.senderId),
-            senderId: message.senderId,
-          });
-          if (message.senderId !== null) contactIds.add(message.senderId);
-          groupsToName.add(chat.jid);
-        }
+        pendingAddressed.push({ chat, addressedId, more: Math.max(0, aggregate.mentions + aggregate.replies - 1) });
       }
       if (!include.has("groups")) continue;
       if (muted(chat)) {
@@ -837,14 +865,18 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
       continue;
     }
     // A direct chat.
+    const isPrivate = privateChat(chat);
     if (aggregate.voiceUntranscribed > 0) {
-      const voices = digest.untranscribedVoice(family, windowSpan(floor), now, VOICE_IDS_MAX);
-      for (const voice of voices) noteVoice(sidOf(chat.jid, voice.keyId), privateChat(chat));
-      voiceCount += Math.max(0, aggregate.voiceUntranscribed - voices.length);
+      if (!waitingChats.has(chat.id) && (isPrivate || voiceIds.length >= VOICE_IDS_MAX)) {
+        voiceCount += aggregate.voiceUntranscribed;
+      } else {
+        const voices = digest.untranscribedVoice(family, windowSpan(floor), now, VOICE_IDS_MAX);
+        for (const voice of voices) noteVoice(sidOf(chat.jid, voice.keyId), isPrivate);
+        voiceCount += Math.max(0, aggregate.voiceUntranscribed - voices.length);
+      }
     }
     if (!include.has("direct") || waitingChats.has(chat.id)) continue;
-    const newest = digest.inboundTail(family, windowSpan(floor), now, 5, 400).find(quotable);
-    rawDirect.push({
+    const entry: RawDirect = {
       chat: chat.jid,
       chatRecord: chat,
       count: aggregate.count,
@@ -852,14 +884,47 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
       polls: aggregate.polls,
       newestTs: aggregate.newestTs ?? 0,
       muted: muted(chat),
-      private: privateChat(chat),
-      quoteId: privateChat(chat) ? null : (newest?.id ?? null),
-      ...(request.mediaIds === true && !privateChat(chat) && opensMedia(aggregate)
+      private: isPrivate,
+      quoteId: null,
+      ...(request.mediaIds === true && !isPrivate && opensMedia(aggregate)
         ? { mediaIds: digest.mediaTail(family, windowSpan(floor), now, MEDIA_IDS_MAX).map((media) => sidOf(chat.jid, media.keyId)) }
         : {}),
-    });
+    };
+    rawDirect.push(entry);
+    if (!isPrivate) pendingDirectQuotes.push({ entry, chat, family, floor });
     if (chat.contactId !== null) contactIds.add(chat.contactId);
     peopleToName.add(chat.jid);
+  }
+  if (pendingAddressed.length > 0) {
+    const addressedMsgs = digest.tailsByIds(pendingAddressed.map((item) => item.addressedId));
+    for (const { chat, addressedId, more } of pendingAddressed) {
+      const message = addressedMsgs.get(addressedId);
+      if (message === undefined) continue;
+      rawAddressed.push({
+        chat: chat.jid,
+        kind: (message.flags & 1) !== 0 ? "mention" : "reply",
+        id: message.id,
+        sid: sidOf(chat.jid, message.keyId),
+        ts: message.ts,
+        more,
+        private: privateChat(chat) || privateSender(message.senderId),
+        senderId: message.senderId,
+      });
+      if (message.senderId !== null) contactIds.add(message.senderId);
+      groupsToName.add(chat.jid);
+    }
+  }
+  if (pendingDirectQuotes.length > 0) {
+    const directTails = digest.inboundTails(
+      pendingDirectQuotes.map(({ chat, family, floor }) => ({ chatId: chat.id, family, span: windowSpan(floor) })),
+      now,
+      5,
+      400
+    );
+    for (const { entry, chat } of pendingDirectQuotes) {
+      const newest = (directTails.get(chat.id) ?? []).find(quotable);
+      entry.quoteId = newest?.id ?? null;
+    }
   }
 
   // Who wrote most in each group, every group in one statement.
@@ -876,10 +941,10 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
 
   // Polls and events nobody has answered for the user, even in a muted group.
   if (include.has("addressed") && hasWindow) {
-    const me = own === "" ? null : db.identity.contactIdOf(own);
+    const me = own === "" ? null : ownerContactId;
     for (const poll of digest.openPolls(windowSpan(sinceId), now, me)) {
       const chat = chatsById.get(poll.chatId) ?? db.identity.chatById(poll.chatId);
-      if (chat === null || chat.kind !== "group" || leftGroups.has(chat.id) || host.leftGroup(chat)) continue;
+      if (chat === null || chat.kind !== "group" || leftGroups.has(chat.id) || isLeftGroup(chat)) continue;
       if (isExcluded(chat)) continue;
       const hidden = privateChat(chat) || privateSender(poll.senderId);
       rawAddressed.push({
@@ -909,13 +974,28 @@ export async function scanCatchup(db: AccountDb, host: CatchupHost, request: Cat
       }),
     (group) => digest.mostReacted(group.family, windowSpan(group.floor), now, { excludeSenders: tags.privateSenders })
   );
+  const unReactedGroups: RawGroup[] = [];
   for (const [index, group] of quotedGroups.entries()) {
-    group.hotId =
-      reacted[index] ??
-      digest
-        .inboundTail(group.family, windowSpan(group.floor), now, 10, 400)
-        .find((message) => quotable(message) && message.text.length >= 20 && !privateSender(message.senderId))?.id ??
-      null;
+    const reactedId = reacted[index];
+    if (reactedId !== null && reactedId !== undefined) {
+      group.hotId = reactedId;
+    } else {
+      unReactedGroups.push(group);
+    }
+  }
+  if (unReactedGroups.length > 0) {
+    const groupTails = digest.inboundTails(
+      unReactedGroups.map((group) => ({ chatId: group.chatRecord.id, family: group.family, span: windowSpan(group.floor) })),
+      now,
+      10,
+      400
+    );
+    for (const group of unReactedGroups) {
+      group.hotId =
+        (groupTails.get(group.chatRecord.id) ?? []).find(
+          (message) => quotable(message) && message.text.length >= 20 && !privateSender(message.senderId)
+        )?.id ?? null;
+    }
   }
 
   // The newest media of each group, from nobody #private, when ids were asked for.

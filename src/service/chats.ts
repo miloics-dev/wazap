@@ -66,7 +66,7 @@ export class AccountChats {
   deleteMessage(messageId: string, forEveryone: boolean): Promise<{ message_id: string; for_everyone: boolean }> {
     return this.host.guarded(async () => {
       const stored = this.views.storedOrThrow(messageId);
-      const raw = this.views.messageOrThrow(messageId);
+      const raw = this.views.rawOf(stored) ?? this.views.keyOnly(stored);
       const chat = stored.chatJid;
       const target: MessageRef = { chatJid: chat, fromMe: stored.fromMe, keyId: stored.keyId };
       if (!forEveryone) {
@@ -116,8 +116,15 @@ export class AccountChats {
     return this.host.guarded(async () => {
       const sock = action === "mark_read" ? this.host.beginReadMark() : this.host.beginWrite();
       const jid = this.identity.resolveId(chatId);
-      const last = this.views.lastMessageOf(jid);
-      const lastMessages = last ? [last] : [];
+      let cachedLast: WAMessage | null | undefined;
+      const lastMessage = (): WAMessage | null => {
+        if (cachedLast === undefined) cachedLast = this.views.lastMessageOf(jid);
+        return cachedLast;
+      };
+      const lastMessagesList = (): WAMessage[] => {
+        const last = lastMessage();
+        return last ? [last] : [];
+      };
       const muteHours = opts.muteHours ?? 8;
       let detail = "";
       let messageId: string | undefined;
@@ -125,7 +132,7 @@ export class AccountChats {
       switch (action) {
         case "archive":
         case "unarchive":
-          await sock.chatModify({ archive: action === "archive", lastMessages }, jid);
+          await sock.chatModify({ archive: action === "archive", lastMessages: lastMessagesList() }, jid);
           break;
         case "pin":
         case "unpin":
@@ -138,13 +145,15 @@ export class AccountChats {
         case "unmute":
           await sock.chatModify({ mute: null }, jid);
           break;
-        case "mark_read":
+        case "mark_read": {
+          const last = lastMessage();
           if (last) await sock.readMessages([last.key]);
           // WhatsApp sends this device no echo of its own read, so the count is cleared here, or the chat stays unread.
           this.storage.db.identity.upsertChat({ jid, unread: 0 });
           break;
+        }
         case "mark_unread":
-          await sock.chatModify({ markRead: false, lastMessages }, jid);
+          await sock.chatModify({ markRead: false, lastMessages: lastMessagesList() }, jid);
           break;
         case "pin_message":
         case "unpin_message": {
@@ -171,7 +180,10 @@ export class AccountChats {
         }
         case "clear":
         case "delete":
-          await sock.chatModify(action === "clear" ? { clear: true, lastMessages } : { delete: true, lastMessages }, jid);
+          await sock.chatModify(
+            action === "clear" ? { clear: true, lastMessages: lastMessagesList() } : { delete: true, lastMessages: lastMessagesList() },
+            jid
+          );
           this.storage.requireCleanupOwner();
           // The same forgetting the phone's own clear or delete gets, done now rather than on WhatsApp's echo.
           await this.forgetChat(jid, action === "delete");
@@ -205,8 +217,8 @@ export class AccountChats {
         "Pass a message_id from read_messages on this chat"
       );
     }
-    const raw = this.views.messageOrThrow(messageId);
-    const chat = this.views.chatOfOrThrow(messageId);
+    const stored = this.views.storedOrThrow(messageId);
+    const chat = stored.chatJid;
     if (chat !== jid) {
       throw new WazapError(
         "MESSAGE_NOT_FOUND",
@@ -214,6 +226,6 @@ export class AccountChats {
         "Pass the chat_id the message belongs to, or a message_id from read_messages on this chat"
       );
     }
-    return raw;
+    return this.views.rawOf(stored) ?? this.views.keyOnly(stored);
   }
 }

@@ -46,13 +46,19 @@ export function planSearch(
   };
 }
 
-/** Automatic literals are whole values: INV-104 must not match INV-1040. Explicit words keeps substring search. */
-export function literalMatches(text: string, literal: string): boolean {
+/** Precompiles a whole-value literal matcher once so callers scanning many rows avoid rebuilding RegExp per row. */
+export function literalMatcher(literal: string): (text: string) => boolean {
   const value = foldText(literal);
   const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const left = /^[\p{L}\p{N}]/u.test(value) ? "(?<![\\p{L}\\p{N}])" : "";
   const right = /[\p{L}\p{N}]$/u.test(value) ? "(?![\\p{L}\\p{N}])" : "";
-  return new RegExp(left + escaped + right, "u").test(foldText(text));
+  const regex = new RegExp(left + escaped + right, "u");
+  return (text: string): boolean => regex.test(foldText(text));
+}
+
+/** Automatic literals are whole values: INV-104 must not match INV-1040. Explicit words keeps substring search. */
+export function literalMatches(text: string, literal: string): boolean {
+  return literalMatcher(literal)(text);
 }
 
 /** Broad question nouns name a kind of answer, not which event/person it belongs to. */

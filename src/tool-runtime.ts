@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import type { z } from "zod";
+import { z } from "zod";
 import type { AccountSource } from "./account-hub.js";
 import { attachAccountId, resolveToolAccount, stringArg } from "./account-resolve.js";
 import { CLIENT_META_KEY, isAssistantClient, LOCAL_CLIENT, localClient, type AnswerFormat } from "./client-name.js";
@@ -12,7 +12,7 @@ import { requireDraftOwner } from "./send-guard.js";
 import { requireChatAction, staleChatAction } from "./chat-action-drafts.js";
 import { buildToolCatalogue, publishToolCatalogue } from "./tool-catalogue.js";
 import type { MediaLinks } from "./media-links.js";
-import type { WhatsAppApi } from "./wa-types.js";
+import { statusSummaryOf, type WhatsAppApi } from "./wa-types.js";
 
 export type ContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
@@ -221,6 +221,10 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
       def.rate === undefined ? [] : [[def.name, new RateLimiter(def.rate, undefined, rateLabel(def.name))] as const]
     )
   );
+  // Precompile each tool's input schema once across all sessions on real MCP servers.
+  const compiledInputs = new Map<string, z.ZodObject<z.ZodRawShape>>(
+    defs.map((def) => [def.name, z.object(def.schema)])
+  );
   // tools/list for each permission key, built on the first session that has
   // it: converting every zod schema to JSON Schema is most of what an
   // initialize costs, and the answer is the same for every such session.
@@ -272,6 +276,7 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
     };
     const registered = selected(opts);
     const text = opts.format === "text";
+    const hasRealServer = (server as { server?: unknown }).server !== undefined;
     for (const def of registered) {
       const own = buckets.get(def.name);
       server.registerTool(
@@ -279,7 +284,7 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
         {
           title: def.title,
           description: def.description,
-          inputSchema: def.schema,
+          inputSchema: (hasRealServer ? (compiledInputs.get(def.name) ?? def.schema) : def.schema) as z.ZodRawShape,
           // The SDK refuses an answer without structured content from a tool that declares a shape.
           ...(def.outputSchema === undefined || text ? {} : { outputSchema: def.outputSchema }),
           annotations: def.hints,
@@ -341,7 +346,11 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
             }
             if (
               def.write &&
-              (live?.writes === false || hub.record(resolved.id)?.writes === false || resolved.wa.getStatus?.().read_only === true)
+              (live?.writes === false ||
+                hub.record(resolved.id)?.writes === false ||
+                (typeof resolved.wa.getStatus === "function" || typeof resolved.wa.statusSummary === "function"
+                  ? statusSummaryOf(resolved.wa).read_only === true
+                  : false))
             ) {
               throw new WazapError(
                 "READ_ONLY",

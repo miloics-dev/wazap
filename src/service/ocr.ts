@@ -6,16 +6,18 @@
  *
  * Off by default, and never downloads media from WhatsApp on its own.
  */
+import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AccountPaths, Config } from "../config.js";
 import type { AccountDb } from "../db/index.js";
 import { log, logError } from "../logger.js";
-import { cleanOcrText, ocrAvailable, ocrBufferWith, type OcrRunner } from "../ocr.js";
+import { cleanOcrText, ocrAvailable, ocrBufferWith, ocrFilesBatch, type OcrRunner } from "../ocr.js";
 import type { EmbedFeed } from "../recall/index.js";
 
 const KEPT_NAME = /^\d+-[0-9a-f]{8}\.[a-z0-9]{1,16}$/i;
 const OCR_PAGE = 50;
+const OCR_VISION_BATCH = 16;
 const OCR_MAX_TRIES = 2;
 const STOP_WAIT_MS = 3_000;
 const DEFAULT_PACE_MS = 50;
@@ -95,7 +97,7 @@ export class AccountOcr {
     if (!this.available() || !/^image\//i.test(mime) || /^image\/svg/i.test(mime)) return;
     const db = this.host.readyDb();
     if (db === null) return;
-    const msg = db.messages.get(sid);
+    const msg = db.messages.get(sid, { light: true });
     if (msg === null || msg.type !== "image" || msg.ocrText !== null) return;
     void (async () => {
       const abort = new AbortController();
@@ -147,11 +149,28 @@ export class AccountOcr {
         this.backlogPending = false;
         return;
       }
-      for (const item of page) {
-        if (this.stopping || this.host.stopped()) return;
-        if ((this.failures.get(item.sid) ?? 0) >= OCR_MAX_TRIES) continue;
-        await this.scanKept(item.sid, item.path);
-        if (this.paceMs > 0 && !this.stopping) await sleep(this.paceMs);
+      const eligible = page.filter((item) => (this.failures.get(item.sid) ?? 0) < OCR_MAX_TRIES);
+      if (!this.host.customRunner() && eligible.length > 1) {
+        for (let i = 0; i < eligible.length; i += OCR_VISION_BATCH) {
+          if (this.stopping || this.host.stopped()) return;
+          const chunk = eligible.slice(i, i + OCR_VISION_BATCH);
+          const handled = await this.scanKeptBatch(chunk);
+          if (!handled) {
+            for (const item of chunk) {
+              if (this.stopping || this.host.stopped()) return;
+              await this.scanKept(item.sid, item.path);
+              if (this.paceMs > 0 && !this.stopping) await sleep(this.paceMs);
+            }
+          } else if (this.paceMs > 0 && !this.stopping) {
+            await sleep(this.paceMs);
+          }
+        }
+      } else {
+        for (const item of eligible) {
+          if (this.stopping || this.host.stopped()) return;
+          await this.scanKept(item.sid, item.path);
+          if (this.paceMs > 0 && !this.stopping) await sleep(this.paceMs);
+        }
       }
       cursor = page[page.length - 1]!.id;
       if (page.length < OCR_PAGE) {
@@ -161,10 +180,64 @@ export class AccountOcr {
     }
   }
 
+  /** Attempts one macOS Vision --stdin0 batch; returns false to fall back to per-item scanKept. */
+  private async scanKeptBatch(items: readonly { sid: string; path: string }[]): Promise<boolean> {
+    const db = this.host.readyDb();
+    if (db === null || !db.isOpen || this.stopping || this.host.stopped()) return true;
+    const ready: Array<{ sid: string; storedPath: string; filePath: string }> = [];
+    for (const item of items) {
+      const msg = db.messages.get(item.sid, { light: true });
+      if (msg === null || msg.type !== "image" || msg.ocrText !== null) continue;
+      const filePath = this.located(item.path);
+      if (filePath === null || !existsSync(filePath)) continue;
+      ready.push({ sid: item.sid, storedPath: item.path, filePath });
+    }
+    if (ready.length <= 1) return false;
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    try {
+      const results = await ocrFilesBatch(
+        ready.map((r) => r.filePath),
+        abort.signal,
+        this.config.dataDir
+      );
+      if (results === null) return false;
+      if (this.stopping || this.host.stopped()) return true;
+      const byPath = new Map(results.map((r) => [r.path, r]));
+      let kicked = false;
+      const fallback: Array<{ sid: string; storedPath: string }> = [];
+      const liveDb = this.host.readyDb();
+      if (liveDb === null || !liveDb.isOpen) return true;
+      liveDb.transaction(() => {
+        for (const entry of ready) {
+          const res = byPath.get(entry.filePath);
+          if (res !== undefined && res.ok) {
+            const text = res.text ?? "";
+            if (liveDb.messages.setOcrText(entry.sid, text) && text !== "") kicked = true;
+            this.failures.delete(entry.sid);
+          } else {
+            fallback.push({ sid: entry.sid, storedPath: entry.storedPath });
+          }
+        }
+      });
+      if (kicked) this.host.embedFeed()?.kick();
+      for (const item of fallback) {
+        if (this.stopping || this.host.stopped()) return true;
+        await this.scanKept(item.sid, item.storedPath);
+      }
+      return true;
+    } catch (err) {
+      if (this.stopping || this.host.stopped() || isAborted(err)) return true;
+      return false;
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = null;
+    }
+  }
+
   private async scanKept(sid: string, storedPath: string): Promise<void> {
     const db = this.host.readyDb();
     if (db === null || !db.isOpen || this.stopping || this.host.stopped()) return;
-    const msg = db.messages.get(sid);
+    const msg = db.messages.get(sid, { light: true });
     if (msg === null || msg.type !== "image" || msg.ocrText !== null) return;
     const filePath = this.located(storedPath);
     if (filePath === null) return;

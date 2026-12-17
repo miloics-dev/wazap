@@ -285,19 +285,19 @@ export type IndexDocumentsMode = "off" | "local";
 export type ChangeFeedMode = "off" | "on";
 export type VisualIndexMode = "off" | "local";
 
+function localModeSetting(envName: string, value: string | undefined, fixText: string): "off" | "local" {
+  const normalized = (value ?? "").trim().toLowerCase();
+  if (normalized === "" || normalized === "off" || normalized === "0" || normalized === "false") return "off";
+  if (normalized === "local") return "local";
+  throw new WazapError("INVALID_ID", `${envName} must be off or local.`, fixText);
+}
+
 /**
  * WAZAP_OCR: opt-in local OCR for kept and opened images (`off` by default;
  * `local` uses Apple Vision on macOS or tesseract). Anything else is refused at start.
  */
 export function ocrSetting(value: string | undefined): OcrMode {
-  const normalized = (value ?? "").trim().toLowerCase();
-  if (normalized === "" || normalized === "off" || normalized === "0" || normalized === "false") return "off";
-  if (normalized === "local") return "local";
-  throw new WazapError(
-    "INVALID_ID",
-    "WAZAP_OCR must be off or local.",
-    "Set WAZAP_OCR=local to index text inside kept images locally, or leave it unset"
-  );
+  return localModeSetting("WAZAP_OCR", value, "Set WAZAP_OCR=local to index text inside kept images locally, or leave it unset");
 }
 
 /**
@@ -322,12 +322,9 @@ export function changeFeedSetting(value: string | undefined): ChangeFeedMode {
  * a worker thread). Anything else is refused at start.
  */
 export function indexDocumentsSetting(value: string | undefined): IndexDocumentsMode {
-  const normalized = (value ?? "").trim().toLowerCase();
-  if (normalized === "" || normalized === "off" || normalized === "0" || normalized === "false") return "off";
-  if (normalized === "local") return "local";
-  throw new WazapError(
-    "INVALID_ID",
-    "WAZAP_INDEX_DOCUMENTS must be off or local.",
+  return localModeSetting(
+    "WAZAP_INDEX_DOCUMENTS",
+    value,
     "Set WAZAP_INDEX_DOCUMENTS=local to index text inside kept documents locally, or leave it unset"
   );
 }
@@ -346,12 +343,9 @@ export function visualIndexOn(config: Pick<Config, "visualIndex" | "persistHisto
 }
 
 export function visualIndexSetting(value: string | undefined): VisualIndexMode {
-  const normalized = (value ?? "").trim().toLowerCase();
-  if (normalized === "" || normalized === "off" || normalized === "0" || normalized === "false") return "off";
-  if (normalized === "local") return "local";
-  throw new WazapError(
-    "INVALID_ID",
-    "WAZAP_VISUAL_INDEX must be off or local.",
+  return localModeSetting(
+    "WAZAP_VISUAL_INDEX",
+    value,
     "Set WAZAP_VISUAL_INDEX=local to index kept images visually for search_by_image, or leave it unset"
   );
 }

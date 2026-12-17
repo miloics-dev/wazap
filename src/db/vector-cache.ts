@@ -7,12 +7,15 @@ import type { Connection } from "./connection.js";
 import { TopK } from "./vectors.js";
 
 export const ADMISSION_CAP = 4096;
+const TOTAL_ADMISSION_CAP = ADMISSION_CAP * 4;
 const DIRTY_THRESHOLD = 4096;
 const EXTERNAL_LIMIT = 10; // Warms in a row undone by another connection's writes before the cache gives up.
 const BOOKKEEPING_BYTES = 56; // IDs plus three reusable (ID, slot) indexes.
 export interface ScanRequest {
   vectors: SharedArrayBuffer;
+  vectorsByteLength: number;
   order: SharedArrayBuffer;
+  orderLength: number;
   dimensions: number;
   start: number;
   end: number;
@@ -25,7 +28,9 @@ export interface ScoredId {
   score: number;
 }
 export interface ScanResult {
-  admissions: ScoredId[];
+  /** Interleaved [id0, score0, id1, score1, ...] transferred zero-copy from the worker. */
+  admissions: Float64Array;
+  count: number;
   capped: boolean;
 }
 export interface VectorCacheStatus {
@@ -270,7 +275,7 @@ export class VectorCache {
         for (;;) {
           this.checkDeadline(deadline);
           const rows = this.c.all<{ message_id: number; model: string; dimensions: number }>(
-            "SELECT message_id, model, length(vec) AS dimensions FROM embeddings WHERE message_id > ? ORDER BY message_id LIMIT 256",
+            "SELECT message_id, model, length(vec) AS dimensions FROM embeddings WHERE message_id > ?+0 ORDER BY message_id LIMIT 1024",
             after
           );
           if (rows.length === 0) break;
@@ -303,15 +308,17 @@ export class VectorCache {
         for (;;) {
           this.checkDeadline(deadline);
           const rows = this.c.all<Row>(
-            "SELECT message_id, model, vec FROM embeddings WHERE message_id > ? ORDER BY message_id LIMIT 256",
+            "SELECT message_id, model, vec FROM embeddings WHERE message_id > ?+0 ORDER BY message_id LIMIT 1024",
             after
           );
           if (rows.length === 0) break;
-          await this.capacityFor(
-            rows.filter(
-              (row) => row.model === model && row.vec.length === this.dimensions && !this.slots.has(row.message_id)
-            ).length
-          );
+          let additions = 0;
+          for (const row of rows) {
+            if (row.model === model && row.vec.length === this.dimensions && !this.slots.has(row.message_id)) {
+              additions++;
+            }
+          }
+          await this.capacityFor(additions);
           this.checkGeneration(generation);
           for (const row of rows) if (row.model === model && row.vec.length === this.dimensions) this.put(row);
           after = rows[rows.length - 1]!.message_id;
@@ -377,11 +384,12 @@ export class VectorCache {
       }
     }
     this.checkGeneration(generation);
-    this.vectors = new Int8Array(buffers[0]!);
-    this.ids = new Float64Array(buffers[1]!);
-    this.order = new Float64Array(buffers[2]!);
-    this.incoming = new Float64Array(buffers[3]!);
-    this.scratch = new Float64Array(buffers[4]!);
+    // Fixed-length views on the growable SAB avoid V8's GSAB length-tracking slow path.
+    this.vectors = new Int8Array(buffers[0]!, 0, sizes[0]);
+    this.ids = new Float64Array(buffers[1]!, 0, capacity);
+    this.order = new Float64Array(buffers[2]!, 0, capacity * 2);
+    this.incoming = new Float64Array(buffers[3]!, 0, capacity * 2);
+    this.scratch = new Float64Array(buffers[4]!, 0, capacity * 2);
     this.capacity = capacity;
   }
 
@@ -453,15 +461,22 @@ export class VectorCache {
     let after = 0;
     while (!this.closed && after < last) {
       const rows = this.c.all<{ id: number; model: string | null; vec: Uint8Array | null }>(
-        `SELECT d.id,e.model,e.vec FROM vector_cache_dirty d LEFT JOIN embeddings e ON e.message_id=d.id WHERE d.id>? AND d.id<=? ORDER BY d.id LIMIT 128`,
+        `SELECT d.id,e.model,e.vec FROM vector_cache_dirty d LEFT JOIN embeddings e ON e.message_id=d.id WHERE d.id>?+0 AND d.id<=?+0 ORDER BY d.id LIMIT 512`,
         after,
         last
       );
       if (rows.length === 0) break;
-      const additions = rows.filter(
-        (row) =>
-          row.model === this.model && row.vec !== null && row.vec.length === this.dimensions && !this.slots.has(row.id)
-      ).length;
+      let additions = 0;
+      for (const row of rows) {
+        if (
+          row.model === this.model &&
+          row.vec !== null &&
+          row.vec.length === this.dimensions &&
+          !this.slots.has(row.id)
+        ) {
+          additions++;
+        }
+      }
       if (
         Math.max(this.used + Math.max(0, additions - this.free.length), this.incomingCount + additions) > this.capacity
       ) {
@@ -496,8 +511,9 @@ export class VectorCache {
   }
 
   private startWorkers(): void {
-    if (this.workers.length !== 0) return;
-    for (let i = 0; i < Math.max(1, Math.min(4, availableParallelism() - 1)); i++) {
+    const cap = this.orderCount >= 16_384 ? 8 : 4;
+    const target = Math.max(1, Math.min(cap, availableParallelism() - 1));
+    for (let i = this.workers.length; i < target; i++) {
       const worker = new Worker(new URL("./vector-worker.js", import.meta.url));
       worker.on("message", (hits: ScanResult) => {
         const task = this.pending.get(worker);
@@ -544,11 +560,15 @@ export class VectorCache {
           return null;
         }
         const span = Math.ceil(this.orderCount / this.workers.length);
+        const vectorsByteLength = this.vectors.byteLength;
+        const orderLength = this.orderCount * 2;
         const parts = await Promise.all(
           this.workers.map((worker, i) =>
             this.scan(worker, {
               vectors: this.vectors.buffer,
+              vectorsByteLength,
               order: this.order.buffer,
+              orderLength,
               dimensions: this.dimensions,
               start: i * span,
               end: Math.min(this.orderCount, (i + 1) * span),
@@ -559,7 +579,16 @@ export class VectorCache {
           )
         );
         this.checkGeneration(generation);
-        if (parts.some((part) => part.capped)) {
+        let totalAdmissions = 0;
+        let capped = false;
+        for (const part of parts) {
+          if (part.capped) {
+            capped = true;
+            break;
+          }
+          totalAdmissions += part.count;
+        }
+        if (capped || totalAdmissions > TOTAL_ADMISSION_CAP) {
           this.capFallbacks++;
           return null;
         }
@@ -570,22 +599,29 @@ export class VectorCache {
           return null;
         }
         // Every locally rejected score is below the global prefix's floor.
-        // Replaying all local admissions reproduces the original heap history.
-        const candidates = parts.flatMap((part) => part.admissions).sort((a, b) => a.id - b.id);
+        // Worker shards partition `order` in ascending ID order, so walking parts
+        // in shard order replays all local admissions in exact ascending ID order.
         const top = new TopK(k);
-        for (const hit of candidates) if (hit.score > top.floor) top.push(hit.score, hit.id);
+        for (const part of parts) {
+          const admissions = part.admissions;
+          for (let j = 0; j < part.count; j++) {
+            const id = admissions[2 * j]!;
+            const score = admissions[2 * j + 1]!;
+            if (score > top.floor) top.push(score, id);
+          }
+        }
         const hits = top.sorted();
-        const changed = new Set(
-          this.c
-            .all<{ id: number }>(
-              "SELECT id FROM vector_cache_dirty WHERE id IN (SELECT value FROM json_each(?))",
-              JSON.stringify(hits.map((hit) => hit.id))
-            )
-            .map((row) => row.id)
-        );
         // A hit edited or deleted during the scan scored old content, and dropping it would leave the list short of
         // what SQLite ranks from current data: the whole search goes to SQLite instead.
-        if (changed.size > 0) return null;
+        if (
+          hits.length > 0 &&
+          this.c.get<{ id: number }>(
+            "SELECT id FROM vector_cache_dirty WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1",
+            JSON.stringify(hits.map((hit) => hit.id))
+          ) !== undefined
+        ) {
+          return null;
+        }
         // A search served from the recovered cache closes the incident.
         this.recoveries = this.externals = 0;
         this.attempting = false;

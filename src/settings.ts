@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { parseAuthHeader } from "./auth-header.js";
 import { TRANSCRIBE_AUTH_FIX } from "./transcribe/settings.js";
 import { AccountRegistry, accountPolicy, draftContextEnabled, resolveAccount, type AccountRecord } from "./accounts.js";
-import { ask, askSecret, warnIfServerRunning } from "./cli.js";
+import { ask, askSecret, warnIfServerRunning } from "./cli-prompt.js";
 import { paths, writesHints, type Config } from "./config.js";
 import { WazapError, asWazapError } from "./errors.js";
 import { lockHolder } from "./lock.js";

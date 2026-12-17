@@ -87,6 +87,8 @@ const WAL_SIZE_LIMIT_BYTES = 8 * 1024 * 1024;
  * the next read of a lost page; see docs/data.md.
  */
 const MMAP_BYTES = 256 * 1024 * 1024;
+/** Upper bound on cached prepared statements so callers passing varied limits cannot grow the map without bound. */
+const MAX_STATEMENTS = 1_024;
 
 /**
  * A row count written into a statement's text (`LIMIT ${sqlLimit(n)}`) rather
@@ -162,11 +164,30 @@ export interface CheckpointResult {
   checkpointed: number;
 }
 
-/** Owner-only, whatever the umask: the file holds every message of the account. */
-function enforceMode(path: string, mode: number): void {
+/** Ensures `target` exists (via `create` on ENOENT) and is owner-only in one stat on the warm path. */
+function ensureMode(target: string, mode: number, create: () => void): void {
+  let currentMode: number | null = null;
+  try {
+    currentMode = statSync(target).mode & 0o777;
+  } catch (err) {
+    if (errorCode(err) !== "ENOENT") throw err;
+    create();
+    if (process.platform !== "win32") currentMode = statSync(target).mode & 0o777;
+  }
+  if (process.platform !== "win32" && currentMode !== null && (currentMode & ~mode) !== 0) {
+    chmodSync(target, mode);
+  }
+}
+
+/** Tightens a sidecar file (-wal, -shm) when present, using a single stat syscall. */
+function enforceModeIfPresent(path: string, mode: number): void {
   if (process.platform === "win32") return;
-  const current = statSync(path).mode & 0o777;
-  if ((current & ~mode) !== 0) chmodSync(path, mode);
+  try {
+    const current = statSync(path).mode & 0o777;
+    if ((current & ~mode) !== 0) chmodSync(path, mode);
+  } catch (err) {
+    if (errorCode(err) !== "ENOENT") throw err;
+  }
 }
 
 function userVersion(db: DatabaseSync): number {
@@ -207,7 +228,7 @@ function beginCopy(live: string, destination: string): Copy {
   mkdirSync(dir, { recursive: true, mode: DIR_MODE });
   const temp = join(dir, `.${basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   closeSync(openSync(temp, "wx", FILE_MODE));
-  enforceMode(temp, FILE_MODE);
+  enforceModeIfPresent(temp, FILE_MODE);
   return { target, temp };
 }
 
@@ -376,6 +397,7 @@ function backUpBeforeMigrating(db: DatabaseSync, path: string, timeoutMs: number
 
 export class Connection {
   readonly readOnly: boolean;
+  readonly immutable: boolean;
   readonly now: () => number;
   readonly chunkSize: number;
   readonly chunkBudgetMs: number;
@@ -395,6 +417,9 @@ export class Connection {
   private readonly timeoutMs: number;
   private closed = false;
   private namesEpoch = 0;
+  private writeEpoch = 0;
+  private txMergingChats: boolean | null = null;
+  private txMergingContacts: boolean | null = null;
 
   private constructor(
     readonly path: string,
@@ -402,6 +427,7 @@ export class Connection {
     options: ConnectionOptions
   ) {
     this.readOnly = options.readOnly === true;
+    this.immutable = this.readOnly && options.immutable === true;
     this.now = options.now ?? Date.now;
     this.chunkSize = Math.max(1, Math.floor(options.chunkSize ?? DEFAULT_CHUNK_SIZE));
     this.chunkBudgetMs = Math.max(1, options.chunkBudgetMs ?? DEFAULT_CHUNK_BUDGET_MS);
@@ -438,13 +464,12 @@ export class Connection {
     }
 
     const dir = dirname(path);
-    mkdirSync(dir, { recursive: true, mode: DIR_MODE });
-    enforceMode(dir, DIR_MODE);
+    ensureMode(dir, DIR_MODE, () => mkdirSync(dir, { recursive: true, mode: DIR_MODE }));
     // Created here, not by SQLite, so the file is never briefly world-readable;
     // SQLite gives the -wal and -shm files the database file's mode.
-    closeSync(openSync(path, "a", FILE_MODE));
-    enforceMode(path, FILE_MODE);
-    for (const side of [`${path}-wal`, `${path}-shm`]) if (existsSync(side)) enforceMode(side, FILE_MODE);
+    ensureMode(path, FILE_MODE, () => closeSync(openSync(path, "a", FILE_MODE)));
+    enforceModeIfPresent(`${path}-wal`, FILE_MODE);
+    enforceModeIfPresent(`${path}-shm`, FILE_MODE);
 
     const db = new DatabaseSync(path, { timeout, enableForeignKeyConstraints: true });
     try {
@@ -463,13 +488,15 @@ export class Connection {
       if (mode !== "wal") {
         throw new StorageError("INVALID_INPUT", `${path} could not switch to WAL journaling.`);
       }
-      db.exec("PRAGMA synchronous = FULL; PRAGMA secure_delete = ON; PRAGMA foreign_keys = ON;");
       const connection = new Connection(path, db, options);
-      db.exec(`PRAGMA mmap_size = ${MMAP_BYTES}`);
-      if (connection.idleCheckpointMs > 0) {
-        db.exec(`PRAGMA wal_autocheckpoint = ${WAL_GUARD_PAGES}; PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
-      }
-      connection.migrate();
+      db.exec(
+        `PRAGMA synchronous = FULL; PRAGMA secure_delete = ON; PRAGMA foreign_keys = ON; ` +
+          `PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = ${MMAP_BYTES};` +
+          (connection.idleCheckpointMs > 0
+            ? ` PRAGMA wal_autocheckpoint = ${WAL_GUARD_PAGES}; PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`
+            : "")
+      );
+      if (version < SCHEMA_VERSION) connection.migrate();
       return connection;
     } catch (err) {
       db.close();
@@ -505,6 +532,7 @@ export class Connection {
   }
 
   get schemaVersion(): number {
+    this.assertOpen();
     return userVersion(this.db);
   }
 
@@ -542,6 +570,7 @@ export class Connection {
     this.assertOpen();
     let statement = this.statements.get(sql);
     if (statement === undefined) {
+      if (this.statements.size >= MAX_STATEMENTS) this.statements.clear();
       statement = this.db.prepare(sql);
       this.statements.set(sql, statement);
     }
@@ -554,6 +583,7 @@ export class Connection {
     const key = `arrays:${sql}`;
     let statement = this.statements.get(key);
     if (statement === undefined) {
+      if (this.statements.size >= MAX_STATEMENTS) this.statements.clear();
       statement = this.db.prepare(sql);
       statement.setReturnArrays(true);
       this.statements.set(key, statement);
@@ -586,8 +616,51 @@ export class Connection {
     return this.namesEpoch;
   }
 
+  /** Moves whenever this connection commits a write: callers caching query results can skip re-checks when unchanged. */
+  get writeVersion(): number {
+    return this.writeEpoch;
+  }
+
   namesChanged(): void {
     this.namesEpoch++;
+    this.mergesChanged();
+  }
+
+  mergesChanged(): void {
+    this.txMergingChats = null;
+    this.txMergingContacts = null;
+  }
+
+  /** Whether any chat row is currently folding into another; cached inside an active transaction or immutable open. */
+  hasMergingChats(): boolean {
+    this.assertOpen();
+    if ((this.immutable || this.db.isTransaction) && this.txMergingChats !== null) return this.txMergingChats;
+    const active = this.stmt("SELECT 1 FROM chats WHERE merged_into IS NOT NULL LIMIT 1").get() !== undefined;
+    if (this.immutable || this.db.isTransaction) this.txMergingChats = active;
+    return active;
+  }
+
+  /** Whether any contact row is currently merging into another; cached inside an active transaction or immutable open. */
+  hasMergingContacts(): boolean {
+    this.assertOpen();
+    if ((this.immutable || this.db.isTransaction) && this.txMergingContacts !== null) return this.txMergingContacts;
+    const active = this.stmt("SELECT 1 FROM contacts WHERE merged_into IS NOT NULL LIMIT 1").get() !== undefined;
+    if (this.immutable || this.db.isTransaction) this.txMergingContacts = active;
+    return active;
+  }
+
+  /** A consistent read snapshot; joins an outer transaction when one is already open. */
+  read<T>(body: () => T): T {
+    this.assertOpen();
+    if (this.db.isTransaction) return body();
+    this.db.exec("BEGIN");
+    this.mergesChanged();
+    try {
+      return body();
+    } finally {
+      if (this.db.isTransaction) this.db.exec("COMMIT");
+      this.mergesChanged();
+    }
   }
 
   /**
@@ -598,14 +671,17 @@ export class Connection {
     this.assertWritable();
     if (this.db.isTransaction) return body();
     this.db.exec("BEGIN IMMEDIATE");
+    this.mergesChanged();
     try {
       const result = body();
       this.db.exec("COMMIT");
+      this.mergesChanged();
       this.committed();
       return result;
     } catch (err) {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
-      this.namesEpoch++;
+      this.writeEpoch++;
+      this.namesChanged();
       throw err;
     }
   }
@@ -633,7 +709,8 @@ export class Connection {
     try {
       body();
     } catch (err) {
-      this.namesEpoch++;
+      this.writeEpoch++;
+      this.namesChanged();
       if (!this.db.isTransaction) throw err;
       this.db.exec("ROLLBACK TO wazap_part");
       this.db.exec("RELEASE wazap_part");
@@ -650,6 +727,7 @@ export class Connection {
    * on every commit.
    */
   private committed(): void {
+    this.writeEpoch++;
     if (this.idleCheckpointMs === 0) return;
     const now = performance.now();
     this.lastCommitAt = now;
@@ -699,7 +777,7 @@ export class Connection {
   private passiveCheckpoint(): boolean {
     this.dirtySince = null;
     try {
-      const row = this.db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as CheckpointResult | undefined;
+      const row = this.stmt("PRAGMA wal_checkpoint(PASSIVE)").get() as CheckpointResult | undefined;
       return row === undefined || (row.busy === 0 && row.checkpointed >= row.log);
     } catch {
       return true;
@@ -777,7 +855,7 @@ export class Connection {
     this.db.exec("PRAGMA busy_timeout = 0");
     let row: CheckpointResult | undefined;
     try {
-      row = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as CheckpointResult | undefined;
+      row = this.stmt("PRAGMA wal_checkpoint(TRUNCATE)").get() as CheckpointResult | undefined;
     } finally {
       this.db.exec(`PRAGMA busy_timeout = ${this.timeoutMs}`);
     }

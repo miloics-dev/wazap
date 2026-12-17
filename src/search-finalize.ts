@@ -1,10 +1,12 @@
 /** Final search snapshots after identity/metadata awaits; never reuses old words. */
 import { WazapError } from "./errors.js";
 import type { AccountSource } from "./account-hub.js";
-import type { SearchSource, SearchContext, SearchOptions, WhatsAppApi } from "./wa-types.js";
+import { statusSummaryOf, type SearchSource, type SearchContext, type SearchOptions, type WhatsAppApi } from "./wa-types.js";
 
 export function searchOwner(wa: WhatsAppApi): string | null {
-  return typeof wa.getStatus === "function" ? (wa.getStatus().account?.id ?? null) : null;
+  return typeof wa.getStatus === "function" || typeof wa.statusSummary === "function"
+    ? (statusSummaryOf(wa).account?.id ?? null)
+    : null;
 }
 
 export function checkSearchSource(hub: AccountSource, accountId: string, wa: WhatsAppApi, owner: string | null): void {

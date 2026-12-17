@@ -12,7 +12,7 @@ import { accountPaths, type Config } from "./config.js";
 import { WazapError } from "./errors.js";
 import { log, logError } from "./logger.js";
 import { logoutAccount, type LogoutOutcome } from "./logout.js";
-import type { WhatsAppApi } from "./wa-types.js";
+import { statusSummaryOf, type WhatsAppApi } from "./wa-types.js";
 import { WhatsAppService } from "./whatsapp.js";
 
 const FIX_ENABLE = "Run `wazap account enable <id>` or `wazap account add <id>`";
@@ -58,7 +58,7 @@ function bind(id: string, wa: WhatsAppApi): AccountBinding {
 
 function readSingletonId(wa: WhatsAppApi): string {
   try {
-    const id = wa.getStatus().account_id;
+    const id = statusSummaryOf(wa).account_id;
     return typeof id === "string" && id.length > 0 ? id : "default";
   } catch {
     return "default";
@@ -67,7 +67,7 @@ function readSingletonId(wa: WhatsAppApi): string {
 
 function readSingletonName(wa: WhatsAppApi, fallback: string): string {
   try {
-    const name = wa.getStatus().account_name;
+    const name = statusSummaryOf(wa).account_name;
     return typeof name === "string" && name.length > 0 ? name : fallback;
   } catch {
     return fallback;

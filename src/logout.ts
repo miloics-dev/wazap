@@ -7,7 +7,7 @@ import { DisconnectReason, type WASocket } from "baileys";
 import { AccountRegistry } from "./accounts.js";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { clearSession, readLinkedAccount } from "./auth-state.js";
+import { clearSession, readLinkedAccount } from "./credentials.js";
 import { LINK_FILE } from "./service/link.js";
 import { accountPaths } from "./config.js";
 import { WazapError } from "./errors.js";

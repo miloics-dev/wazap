@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ask } from "./cli.js";
+import { ask } from "./cli-prompt.js";
 import { paths, writesHints, type Config } from "./config.js";
 import { REAL_PROBES, commandOnPath, type Probes } from "./connect.js";
 import { DEPS, ensureDeps } from "./deps.js";

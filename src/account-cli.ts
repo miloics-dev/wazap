@@ -1,6 +1,6 @@
 import { AccountRegistry, ownerNumber, parseAccountId } from "./accounts.js";
-import { readLinkedAccount, type LinkedAccount } from "./auth-state.js";
-import { ask, leftoverFix } from "./cli.js";
+import { readLinkedAccount, type LinkedAccount } from "./credentials.js";
+import { ask, leftoverFix } from "./cli-prompt.js";
 import { ACCOUNT_USAGE, MIGRATE_USAGE, accountPaths, paths, type Config } from "./config.js";
 import { CONTROL_ROUTES, RELOAD_TIMEOUT_MS, askRunningServer, publishedControl } from "./control.js";
 import { WazapError, asWazapError } from "./errors.js";

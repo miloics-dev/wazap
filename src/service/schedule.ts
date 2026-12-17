@@ -30,7 +30,7 @@ import {
 import { DRAFT_TTL_MS, type FrozenDraft } from "../drafts.js";
 import { asWazapError, WazapError } from "../errors.js";
 import { log, logError } from "../logger.js";
-import { isoWithOffset } from "../messages.js";
+import { isoWithOffset } from "../format.js";
 import { describeInstant, serverTimeZone } from "../schedule-time.js";
 import { assertSendable, sendPolicyOf } from "../send-guard.js";
 import type { WebhookReminderPayload, WebhookScheduledPayload, WebhookSink } from "../webhook.js";

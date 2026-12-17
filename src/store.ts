@@ -7,8 +7,18 @@
 import { proto, type Chat as BaileysChat, type Contact as BaileysContact, type WAMessage } from "baileys";
 import { LidRegistry } from "./identity.js";
 import { isNoiseJid } from "./ids.js";
-import { isControlMessage, messageTimestampMs, protoNumber, viewText } from "./messages.js";
+import { isControlMessage, messageTimestampMs, viewText } from "./messages.js";
 import type { TranscriptRecord } from "./transcribe/index.js";
+import {
+  chatMetadata,
+  decodeChatBytes,
+  momentsOf,
+  raiseStatus,
+  raiseUser,
+  type Receipt,
+  type UserMoments,
+} from "./wa-proto.js";
+export { chatMetadata, decodeChatBytes, momentsOf, raiseStatus, raiseUser, type Receipt, type UserMoments };
 
 // One window for memory and disk: this must stay equal to
 // HISTORY_STORE_CAP_PER_CHAT in whatsapp.ts, so keyword search covers
@@ -58,75 +68,11 @@ export interface StoreSnapshot {
   receipts?: Record<string, Receipt>;
 }
 
-/** How far one of the account's own messages got, as WhatsApp confirmed it. */
-export interface Receipt {
-  /** proto.WebMessageInfo.Status: 0 error, 1 pending, 2 sent, 3 delivered, 4 read, 5 played. */
-  status?: number;
-  /** In a group, per participant jid: when it reached them. */
-  users?: Record<string, UserMoments>;
-}
-
-/** When a message was delivered to, read and played by one person, epoch ms. */
-export interface UserMoments {
-  delivered?: number;
-  read?: number;
-  played?: number;
-}
-
-const STATUS = proto.WebMessageInfo.Status;
-
-/**
- * A status only climbs. ERROR is the one out of order: it can only follow a
- * send still pending, so it outranks that and nothing WhatsApp confirmed.
- */
-function statusRank(status: number): number {
-  return status === STATUS.ERROR ? STATUS.PENDING + 0.5 : status;
-}
-
-export function raiseStatus(receipt: Receipt, status: number): void {
-  if (receipt.status === undefined || statusRank(status) > statusRank(receipt.status)) receipt.status = status;
-}
-
-/** Each moment keeps its latest; the message's status climbs to the furthest any one person got. */
-export function raiseUser(receipt: Receipt, user: string, moments: UserMoments): void {
-  const users = (receipt.users ??= {});
-  const standing = (users[user] ??= {});
-  for (const field of ["delivered", "read", "played"] as const) {
-    const at = moments[field];
-    if (at !== undefined && at > (standing[field] ?? 0)) standing[field] = at;
-  }
-  if (standing.read !== undefined || standing.played !== undefined) raiseStatus(receipt, STATUS.READ);
-  else if (standing.delivered !== undefined) raiseStatus(receipt, STATUS.DELIVERY_ACK);
-}
-
-/** A receipt's timestamps, which WhatsApp sends in seconds, as epoch ms. */
-export function momentsOf(receipt: proto.IUserReceipt): UserMoments {
-  const ms = (value: typeof receipt.readTimestamp): number | undefined => {
-    const seconds = protoNumber(value);
-    return seconds ? seconds * 1000 : undefined;
-  };
-  const moments: UserMoments = {};
-  const delivered = ms(receipt.receiptTimestamp);
-  const read = ms(receipt.readTimestamp);
-  const played = ms(receipt.playedTimestamp);
-  if (delivered !== undefined) moments.delivered = delivered;
-  if (read !== undefined) moments.read = read;
-  if (played !== undefined) moments.played = played;
-  return moments;
-}
-
 /** One person's standing vote on a poll or answer to an event. An empty choice is a withdrawn vote. */
 export interface Vote {
   choice: string[];
   /** When it was cast, epoch ms. */
   at: number;
-}
-
-/** History-sync chat rows can embed the latest full message. Keep one payload store, not a hidden second copy. */
-export function chatMetadata(chat: BaileysChat): BaileysChat {
-  const metadata = { ...chat };
-  delete metadata.messages;
-  return metadata;
 }
 
 /** In-memory state fed from Baileys events, keyed by canonical jid. */
@@ -513,15 +459,6 @@ export function decodeMessage(b64: string): WAMessage | null {
 export function decodeChat(b64: string): BaileysChat | null {
   try {
     return proto.Conversation.decode(Buffer.from(b64, "base64")) as unknown as BaileysChat;
-  } catch {
-    return null;
-  }
-}
-
-/** decodeChat over the stored bytes themselves, without the base64 round trip. */
-export function decodeChatBytes(bytes: Uint8Array): BaileysChat | null {
-  try {
-    return proto.Conversation.decode(bytes) as unknown as BaileysChat;
   } catch {
     return null;
   }

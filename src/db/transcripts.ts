@@ -93,10 +93,11 @@ export class Transcripts {
    * for an API may run locally.
    */
   next(providerClass: ProviderClass): TranscribeItem | null {
+    if (this.c.get("SELECT 1 FROM transcribe_queue LIMIT 1") === undefined) return null;
     return this.c.write(() => {
       this.expire();
+      const now = this.c.now();
       if (providerClass === "api") {
-        const now = this.c.now();
         this.c.run(
           `UPDATE transcribe_queue SET failed_at = ?, error = 'provider_changed', error_at = ?
            WHERE failed_at IS NULL AND started_at IS NULL AND provider_class = 'local'`,
@@ -104,23 +105,38 @@ export class Transcripts {
           now
         );
       }
-      const rows = this.c.all<{ id: number; sid: string | null; attempts: number; queued_at: number; transcribed: number }>(
+      const merging = this.c.hasMergingChats();
+      const rows = this.c.all<{
+        id: number;
+        sid: string | null;
+        attempts: number;
+        queued_at: number;
+        transcribed: number;
+        visible: number;
+      }>(
         `SELECT q.message_id AS id, q.attempts, q.queued_at,
            (CASE WHEN m.from_me = 1 THEN 'true' ELSE 'false' END) || '_' || coalesce(ck.jid, c.jid) || '_' || m.key_id AS sid,
-           (m.transcript IS NOT NULL) AS transcribed
+           (m.transcript IS NOT NULL) AS transcribed,
+           (m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0)
+             AND m.ts > coalesce(c.cleared_through_ts, 0) AND m.ts > coalesce(ck.cleared_through_ts, 0)) AS visible
          FROM transcribe_queue q
            JOIN messages m ON m.id = q.message_id
            JOIN chats c ON c.id = m.chat_id LEFT JOIN chats ck ON ck.id = c.merged_into
-         WHERE q.failed_at IS NULL AND q.started_at IS NULL AND q.next_at <= ?
-         ORDER BY q.message_id DESC LIMIT ?`,
-        this.c.now(),
-        NEXT_SCAN
+         WHERE q.failed_at IS NULL AND q.started_at IS NULL AND q.next_at <= ?+0
+         ORDER BY q.message_id DESC LIMIT ${NEXT_SCAN}`,
+        now,
+        now
       );
       for (const row of rows) {
-        if (row.sid !== null && row.transcribed === 0 && this.messages.visibleKey(row.sid)?.id === row.id) {
+        if (
+          row.sid !== null &&
+          row.transcribed === 0 &&
+          row.visible === 1 &&
+          (!merging || this.messages.visibleKey(row.sid)?.id === row.id)
+        ) {
           return { id: row.id, sid: row.sid, attempts: row.attempts, queuedAt: row.queued_at };
         }
-        this.c.run("DELETE FROM transcribe_queue WHERE message_id = ?", row.id);
+        this.c.run("DELETE FROM transcribe_queue WHERE message_id = ?+0", row.id);
       }
       // A full page of gone notes: the caller asks again, and the next page is due too.
       return rows.length === NEXT_SCAN ? this.next(providerClass) : null;
@@ -153,13 +169,13 @@ export class Transcripts {
    */
   claim(id: number): number | null {
     return this.c.write(() => {
-      const changed = this.c.run(
-        "UPDATE transcribe_queue SET attempts = attempts + 1, started_at = ? WHERE message_id = ? AND failed_at IS NULL AND started_at IS NULL",
+      const row = this.c.get<{ attempts: number }>(
+        `UPDATE transcribe_queue SET attempts = attempts + 1, started_at = ?
+         WHERE message_id = ?+0 AND failed_at IS NULL AND started_at IS NULL RETURNING attempts`,
         this.c.now(),
         id
       );
-      if (changed === 0) return null;
-      return this.c.get<{ attempts: number }>("SELECT attempts FROM transcribe_queue WHERE message_id = ?", id)!.attempts;
+      return row?.attempts ?? null;
     });
   }
 
@@ -218,16 +234,17 @@ export class Transcripts {
    * look for the next note, and on the worker's hourly round.
    */
   expire(): void {
+    if (this.c.get("SELECT 1 FROM transcribe_queue LIMIT 1") === undefined) return;
     this.c.write(() => {
       const now = this.c.now();
       this.c.run(
         `UPDATE transcribe_queue SET failed_at = ?, error = 'too_old', error_at = ?
-         WHERE failed_at IS NULL AND started_at IS NULL AND queued_at <= ?`,
+         WHERE failed_at IS NULL AND started_at IS NULL AND queued_at <= ?+0`,
         now,
         now,
         now - TRANSCRIBE_QUEUE_MAX_AGE_MS
       );
-      this.c.run("DELETE FROM transcribe_queue WHERE failed_at IS NOT NULL AND failed_at < ?", now - FAILED_KEPT_MS);
+      this.c.run("DELETE FROM transcribe_queue WHERE failed_at IS NOT NULL AND failed_at < ?+0", now - FAILED_KEPT_MS);
     });
   }
 

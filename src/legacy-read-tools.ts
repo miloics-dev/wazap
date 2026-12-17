@@ -11,7 +11,7 @@ import { compactRecent } from "./recent-compact.js";
 import { WazapError } from "./errors.js";
 import { MAX_PREVIEWS, previewsLine } from "./previews.js";
 import { mediaAnswer, parsePages } from "./media-answer.js";
-import { MESSAGE_TYPES, type MediaDetail, type MessageView, type RecentConversation, type RecentMessageRefs, type SearchContext, type WhatsAppApi } from "./wa-types.js";
+import { MESSAGE_TYPES, statusSummaryOf, type MediaDetail, type MessageView, type RecentConversation, type RecentMessageRefs, type SearchContext, type WhatsAppApi } from "./wa-types.js";
 import type { ToolArgs, ToolCtx, ToolDef, ToolResult } from "./tool-runtime.js";
 
 const account = {
@@ -31,7 +31,7 @@ const sourceIds = new WeakMap<WhatsAppApi, symbol>();
 function sourceStamp(wa: WhatsAppApi) {
   let instance = sourceIds.get(wa);
   if (instance === undefined) { instance = Symbol(); sourceIds.set(wa, instance); }
-  return { instance, owner: wa.getStatus().account?.id ?? null };
+  return { instance, owner: statusSummaryOf(wa).account?.id ?? null };
 }
 
 function result(payload: Record<string, unknown>, images: ToolResult["content"] = []): ToolResult {
@@ -81,7 +81,7 @@ async function recent(args: ToolArgs, ctx: ToolCtx): Promise<ToolResult> {
       if (expected.instance !== current.instance || expected.owner !== current.owner) {
         throw new WazapError("CURSOR_EXPIRED", "The account behind this recent-message page changed.", "Start again without cursor");
       }
-      const sync = wa.getStatus().sync;
+      const sync = statusSummaryOf(wa).sync;
       if (sync !== "done") page.sync = sync;
     }
     return bindings;

@@ -54,7 +54,7 @@ import { formatPhone } from "./contact-display.js";
 import { ADDRESS_BOOK_MAX_PAGE, type AccountDb, type AddressBookKey, type AddressBookOrder } from "./db/index.js";
 import { privateRule } from "./catchup.js";
 import { WazapError } from "./errors.js";
-import { isoWithOffset } from "./messages.js";
+import { isoWithOffset } from "./format.js";
 import type { PrivatePeople } from "./private-contacts.js";
 import type { ToolCtx, ToolResult } from "./tool-runtime.js";
 import type { ContactList, ListContactsQuery, ListedContact } from "./wa-types.js";

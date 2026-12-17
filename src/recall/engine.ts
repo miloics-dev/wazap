@@ -95,6 +95,8 @@ interface EmbeddingTarget {
   authHeaders(): Record<string, string>;
   /** Resolves once the server answers /health, or immediately for an external URL. */
   waitReady(): Promise<void>;
+  /** Clears cached readiness after a failed request so the next call probes /health. */
+  markUnhealthy?(): void;
   stop(): Promise<void>;
 }
 
@@ -105,6 +107,7 @@ class LlamaSidecar implements EmbeddingTarget {
   private readonly apiKey = randomBytes(24).toString("base64url");
   private child: ChildProcess | null = null;
   private stopping = false;
+  private isReady = false;
   private backoff = BACKOFF_INIT_MS;
   private restartTimer: NodeJS.Timeout | null = null;
   /** Set when the current child answers /health; cleared when it exits. */
@@ -126,6 +129,7 @@ class LlamaSidecar implements EmbeddingTarget {
   }
 
   private spawnChild(): void {
+    this.isReady = false;
     const port = new URL(this.base).port;
     const child = spawn(
       this.bin,
@@ -154,6 +158,7 @@ class LlamaSidecar implements EmbeddingTarget {
     child.on("exit", (code, signal) => {
       if (this.child !== child) return;
       this.child = null;
+      this.isReady = false;
       if (this.stopping) {
         this.readyReject?.(new WazapError("RECALL_FAILED", "embedding backend stopped"));
         return;
@@ -175,9 +180,14 @@ class LlamaSidecar implements EmbeddingTarget {
 
   private childFailed(): void {
     this.child = null;
+    this.isReady = false;
     if (this.stopping) return;
     this.onLog("recall: llama-server could not start");
     this.readyReject?.(new WazapError("RECALL_FAILED", "llama-server could not start."));
+  }
+
+  markUnhealthy(): void {
+    this.isReady = false;
   }
 
   authHeaders(): Record<string, string> {
@@ -185,6 +195,7 @@ class LlamaSidecar implements EmbeddingTarget {
   }
 
   async waitReady(): Promise<void> {
+    if (this.isReady && this.child !== null && !this.stopping) return;
     if (this.readyPromise === null) {
       throw new WazapError("RECALL_FAILED", "embedding backend is not running");
     }
@@ -199,6 +210,7 @@ class LlamaSidecar implements EmbeddingTarget {
         await discardResponse(response);
         if (response.ok) {
           this.backoff = BACKOFF_INIT_MS;
+          this.isReady = true;
           this.readyResolve?.();
           return;
         }
@@ -225,6 +237,7 @@ class LlamaSidecar implements EmbeddingTarget {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.isReady = false;
     if (this.restartTimer !== null) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -393,6 +406,10 @@ class SharedSidecar implements EmbeddingTarget {
     await entry.sidecar.waitReady();
   }
 
+  markUnhealthy(): void {
+    this.entry.sidecar.markUnhealthy?.();
+  }
+
   /** The claim's entry while the registry holds it; a fresh claim once it was evicted. */
   private liveEntry(): SidecarEntry {
     if (!this.released && sharedSidecars.get(this.key) !== this.entry) {
@@ -479,6 +496,7 @@ export class EmbedEngine {
         redirect: "error",
       });
     } catch {
+      this.target.markUnhealthy?.();
       throw new WazapError(
         "RECALL_FAILED",
         "Embedding request failed.",

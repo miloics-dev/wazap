@@ -69,6 +69,8 @@ export class AccountIdentity {
   constructor(private readonly host: IdentityHost) {}
 
   private cache: NameCache | null = null;
+  private persistedLidsDb: AccountDb | null = null;
+  private readonly persistedLids = new Map<string, string>();
 
   /** Every lid ↔ number pairing, mirrored from the account database: the ids every read hands out. */
   lids = new LidRegistry();
@@ -168,10 +170,33 @@ export class AccountIdentity {
     if (db === null) return;
     const key = lidKey(lid);
     const phone = this.lids.phoneOf(key);
-    if (phone === undefined || (!paired && db.identity.phoneOfLid(key) === phone)) return;
+    if (phone === undefined) return;
+    if (this.persistedLidsDb !== db) {
+      this.persistedLidsDb = db;
+      this.persistedLids.clear();
+    }
+    const inTx = db.inTransaction;
+    if (!paired) {
+      if (!inTx && this.persistedLids.get(key) === phone) return;
+      if (db.identity.phoneOfLid(key) === phone) {
+        if (!inTx) this.persistedLids.set(key, phone);
+        return;
+      }
+    }
     try {
       const fold = db.learnLidPhone(key, phone).then(
-        (report) => (report.mediaPaths.length > 0 ? this.host.scheduleFileCleanup() : undefined),
+        (report) => {
+          if (
+            this.persistedLidsDb === db &&
+            this.lids.phoneOf(key) === phone &&
+            db.isOpen &&
+            !db.inTransaction &&
+            (!inTx || db.identity.phoneOfLid(key) === phone)
+          ) {
+            this.persistedLids.set(key, phone);
+          }
+          return report.mediaPaths.length > 0 ? this.host.scheduleFileCleanup() : undefined;
+        },
         (err: unknown) => logError("lid pairing", err)
       );
       this.host.folds.add(fold);
@@ -191,9 +216,17 @@ export class AccountIdentity {
     const missing = [...new Set(jids)].filter((jid) => jid.endsWith("@lid") && this.lids.phoneOf(jid) === undefined);
     if (missing.length === 0) return;
     const mappings = await this.host.sock()?.signalRepository?.lidMapping?.getPNsForLIDs(missing).catch(() => null);
+    if (!mappings || mappings.length === 0) return;
     // A pairing from WhatsApp's own table is as good as one from a contact:
     // the chat moves in with the phone chat, history included.
-    for (const { lid, pn } of mappings ?? []) this.learnLid(lid, pn);
+    const db = this.host.readyDb();
+    if (db !== null && !db.readOnly) {
+      db.transaction(() => {
+        for (const { lid, pn } of mappings) this.learnLid(lid, pn);
+      });
+    } else {
+      for (const { lid, pn } of mappings) this.learnLid(lid, pn);
+    }
   }
 
   /**
@@ -268,16 +301,17 @@ export class AccountIdentity {
     let name = cache.names.get(jid);
     if (name !== undefined) return name;
     if (isGroupId(jid)) {
-      name = db.identity.chat(jid)?.name ?? "";
+      name = db.identity.chatName(jid) ?? "";
     } else {
       const contact = db.identity.contact(jid);
-      const chat = chatKindOf(jid) === "direct" ? db.identity.chat(jid) : null;
       name =
         realName(contact?.name) ||
         realName(contact?.verifiedName) ||
         realName(contact?.notify) ||
-        realName(contact?.pushName) ||
-        realName(chat?.name);
+        realName(contact?.pushName);
+      if (!name && chatKindOf(jid) === "direct") {
+        name = realName(db.identity.chatName(jid));
+      }
     }
     cache.names.set(jid, name);
     return name;

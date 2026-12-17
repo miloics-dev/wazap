@@ -36,7 +36,7 @@ import { FIND_SCORES, LOOKUP_MIN_DIGITS, RELATIONSHIPS, inflectionForms, nameWor
 import { styleLine, type DraftContext } from "./draft-style.js";
 import { WazapError, asWazapError } from "./errors.js";
 import { resolveChatId } from "./ids.js";
-import { formatAge, isoWithOffset } from "./messages.js";
+import { formatAge, isoWithOffset } from "./format.js";
 import { hasPrivateTag } from "./private-contacts.js";
 import { READ_ONLY_RULE, assertSendable, sendPolicyOf } from "./send-guard.js";
 import type { ToolCtx, ToolResult } from "./tool-runtime.js";
@@ -48,6 +48,8 @@ export interface FindContactQuery {
   qualifier?: string;
   kind?: FindKind;
   limit?: number;
+  /** False on single-account calls where a resolved verdict does not display `waiting`. */
+  waitingOnResolved?: boolean;
 }
 
 /** A candidate as one account found it, with the note and details the user filed on them. */
@@ -109,6 +111,8 @@ function waitingByChat(db: AccountDb, candidates: readonly ContactCandidate[]): 
   const untilSeq = db.digest.storedTop();
   const families = db.digest.families();
   const handled = db.digest.handled();
+  const owner = db.getMeta("owner");
+  const ownerId = owner ? db.identity.contactIdOf(owner) : null;
   for (const { chat, asked } of db.digest.chatsByIds(chatIds)) {
     const family = families.get(chat.id) ?? [chat.id];
     const open = openAsk(db, chat, {
@@ -118,6 +122,8 @@ function waitingByChat(db: AccountDb, candidates: readonly ContactCandidate[]): 
       span: (afterId) => ({ afterId, untilId, afterSeq: -1, untilSeq }),
       ownThrough: ownThroughOf(db, chat, family, untilId),
       handled,
+      ...(owner === null ? {} : { ownJid: owner }),
+      ownerId,
     });
     // A chat folding into another answers for both ids it was asked for under.
     if (open !== null) for (const id of asked) waiting.set(id, open.ask.ts);
@@ -148,14 +154,27 @@ export function findInAccount(db: AccountDb, accountId: string, query: FindConta
       : lookup.source === "number"
         ? db.contacts.lookup({ source: "number", digits: lookup.digits, kind, limit: query.limit })
         : db.contacts.lookup({ source: "id", jids: [...new Set([resolveChatId(lookup.id), resolveId?.(lookup.id) ?? lookup.id])], kind, limit: query.limit });
-  const waiting = waitingByChat(db, [...candidates, ...closest]);
+  const skipWaiting = verdict === "resolved" && query.waitingOnResolved === false;
+  const waiting = skipWaiting ? new Map<number, number>() : waitingByChat(db, [...candidates, ...closest]);
   const withNote = (candidate: ContactCandidate): FoundContact => {
-    const filed = candidate.kind === "person" ? db.identity.notes(candidate.jid) : null;
+    let note: string | null = null;
+    let fields: Record<string, string> | null = null;
+    if (candidate.kind === "person") {
+      const cached = candidate.contactId === null ? null : db.contacts.filedNotes(candidate.contactId);
+      if (cached !== null) {
+        note = cached.note;
+        fields = cached.fields;
+      } else {
+        const filed = db.identity.notes(candidate.jid);
+        note = filed?.note ?? null;
+        fields = filed === null || Object.keys(filed.fields).length === 0 ? null : filed.fields;
+      }
+    }
     return {
       accountId,
       candidate,
-      note: filed?.note ?? null,
-      fields: filed === null || Object.keys(filed.fields).length === 0 ? null : filed.fields,
+      note,
+      fields,
       waiting: candidate.chatId === null ? null : (waiting.get(candidate.chatId) ?? null),
     };
   };
@@ -721,9 +740,15 @@ export async function runFindContact(args: FindContactArgs, ctx: ToolCtx): Promi
     );
   }
   const limit = Math.max(1, Math.min(10, Math.floor(args.limit ?? FIND_SCORES.ambiguousMax)));
-  const query: FindContactQuery = { name, qualifier: args.qualifier, kind: args.kind ?? "any", limit };
   const everyone = args.account_id === undefined ? ctx.hub.bindings() : [];
   const multi = everyone.length > 1;
+  const query: FindContactQuery = {
+    name,
+    qualifier: args.qualifier,
+    kind: args.kind ?? "any",
+    limit,
+    ...(!multi ? { waitingOnResolved: false } : {}),
+  };
   const targets: Array<Pick<AccountBinding, "id" | "wa">> = multi ? everyone : [{ id: ctx.accountId, wa: ctx.wa }];
 
   const settled = await Promise.allSettled(

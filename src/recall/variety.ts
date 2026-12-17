@@ -9,10 +9,24 @@
  * paste — since it would only repeat that answer.
  */
 
+import { splitFoldedWords } from "../db/names.js";
+
 /** One chat holds at most this many leading slots; further hits yield to other chats first. */
 export const CHAT_SLOT_CAP = 3;
 /** Word overlap at or above this marks a hit a near-duplicate of a picked one. */
 export const NEAR_DUP_JACCARD = 0.8;
+
+const WS_RUN_RE = /\s+/g;
+const COMBINING_DIACRITICS_RE = /[\u0300-\u036f]/g;
+
+function foldForVariety(text: string): string {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) {
+      return text.toLowerCase().normalize("NFD").replace(COMBINING_DIACRITICS_RE, "").normalize("NFC");
+    }
+  }
+  return text.toLowerCase();
+}
 
 interface Profile {
   /** Folded, whitespace-collapsed text: two hits equal here differ only in case, accents or spacing. */
@@ -20,30 +34,29 @@ interface Profile {
   words: Set<string>;
 }
 
-/** Case- and diacritic-insensitive, so "Sâmbătă" and "sambata" are one word. */
-function fold(text: string): string {
-  return text.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
-}
-
 function profile(text: string): Profile {
-  const folded = fold(text);
-  const words = new Set<string>();
-  for (const match of folded.matchAll(/[\p{L}\p{N}]+/gu)) words.add(match[0]);
-  return { norm: folded.replace(/\s+/g, " ").trim(), words };
+  const folded = foldForVariety(text);
+  const words = new Set<string>(splitFoldedWords(folded));
+  return { norm: folded.replace(WS_RUN_RE, " ").trim(), words };
 }
 
 /** Word Jaccard: two texts sharing most of their words are one answer. */
 function nearDuplicate(a: Set<string>, b: Set<string>): boolean {
   if (a.size === 0 || b.size === 0) return false;
+  const small = a.size <= b.size ? a : b;
+  const big = a.size <= b.size ? b : a;
+  // Upper bound on Jaccard is small.size / big.size; reject immediately if impossible.
+  if (small.size < NEAR_DUP_JACCARD * big.size) return false;
   let shared = 0;
-  for (const word of a) if (b.has(word)) shared++;
+  for (const word of small) if (big.has(word)) shared++;
   return shared / (a.size + b.size - shared) >= NEAR_DUP_JACCARD;
 }
 
 export function diversify<T>(
   ranked: readonly T[],
   of: (hit: T) => { chat: string; text: string },
-  chatCap: (chat: string) => number = () => CHAT_SLOT_CAP
+  chatCap: (chat: string) => number = () => CHAT_SLOT_CAP,
+  limit?: number
 ): T[] {
   const picked: T[] = [];
   const overflow: T[] = [];
@@ -54,7 +67,7 @@ export function diversify<T>(
   const said = new Set<string>();
   for (const hit of ranked) {
     const { chat, text } = of(hit);
-    const exact = text.replace(/\s+/g, " ").trim();
+    const exact = text.replace(WS_RUN_RE, " ").trim();
     if (exact !== "") {
       if (said.has(exact)) continue;
       said.add(exact);
@@ -71,6 +84,7 @@ export function diversify<T>(
     }
     perChat.set(chat, held + 1);
     picked.push(hit);
+    if (limit !== undefined && picked.length >= limit) break;
     chosen.push(current);
   }
   return [...picked, ...overflow, ...duplicates];

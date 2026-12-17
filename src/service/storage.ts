@@ -33,7 +33,7 @@ import {
   settleBetaArchive,
 } from "../legacy-files.js";
 import { log, logError } from "../logger.js";
-import { isoWithOffset } from "../messages.js";
+import { isoWithOffset } from "../format.js";
 import type { EmbedFeed } from "../recall/index.js";
 import { IMPORT_UNVERIFIED_META, importProgress } from "../storage-status.js";
 import type { StorageInfo } from "../wa-types.js";
@@ -455,13 +455,14 @@ export class AccountStorage {
     } catch {
       return;
     }
+    const knownPaths = db.isOpen ? db.messages.visiblePreviewPaths() : new Set<string>();
     for (const name of names) {
       if (!name.endsWith(".jpg")) continue;
       const path = join(this.paths.previewsDir, name);
+      if (knownPaths.has(path)) continue;
       if (!db.isOpen) return;
       const sid = name.slice(0, -".jpg".length);
-      const known = db.messages.get(sid);
-      if (known !== null && db.messages.media(sid).some((media) => media.kind === "preview" && media.path === path)) continue;
+      const known = db.messages.get(sid, { light: true });
       if (known === null || !db.messages.setMedia(sid, "preview", path).stored) await rm(path, { force: true });
     }
   }

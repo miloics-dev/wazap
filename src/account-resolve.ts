@@ -9,7 +9,7 @@ import { WazapError } from "./errors.js";
 import { historyFreshness, historyLine } from "./freshness.js";
 import { transcriptionStatusLine } from "./transcribe-status.js";
 import { maskNumber } from "./ui.js";
-import type { ListedAccount, StatusInfo } from "./wa-types.js";
+import { statusSummaryOf, type AccountStatusSummary, type ListedAccount, type StatusInfo } from "./wa-types.js";
 
 export interface ToolPayload {
   content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
@@ -49,7 +49,7 @@ export function attachAccountId(result: ToolPayload, accountId: string): ToolPay
 
 /** Write tools register when any live account allows writes. */
 export function anyAccountAllowsWrites(hub: AccountSource): boolean {
-  return hub.bindings().some((row) => row.wa.getStatus().read_only !== true);
+  return hub.bindings().some((row) => statusSummaryOf(row.wa).read_only !== true);
 }
 
 function pickFromMatches(
@@ -127,7 +127,7 @@ export function resolveToolAccount(
   return hub.defaultBinding();
 }
 
-function listedFromStatus(s: StatusInfo, enabled: boolean, id = s.account_id): ListedAccount {
+function listedFromStatus(s: Pick<AccountStatusSummary, "account_id" | "account_name" | "status" | "account" | "read_only">, enabled: boolean, id = s.account_id): ListedAccount {
   return {
     id,
     name: s.account_name,
@@ -166,7 +166,7 @@ function renderAccountLines(rows: ListedAccount[]): string[] {
 function accountRows(hub: AccountSource): ListedAccount[] {
   return hub.records().map((record) => {
     const live = hub.binding(record.id);
-    return live === undefined ? listedFromRecord(record) : listedFromStatus(live.wa.getStatus(), record.enabled, live.id);
+    return live === undefined ? listedFromRecord(record) : listedFromStatus(statusSummaryOf(live.wa), record.enabled, live.id);
   });
 }
 

@@ -1,5 +1,5 @@
 import type { WAMessage, WAMessageContent } from "baileys";
-import { protoNumber } from "./messages.js";
+import { protoNumber } from "./format.js";
 
 /** undefined: ordinary message; 0: marked ephemeral but no safe deadline can be determined. */
 export function messageExpiry(raw: WAMessage): number | undefined {

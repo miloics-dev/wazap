@@ -43,7 +43,7 @@ import { log, logError } from "./logger.js";
 import { describe } from "./outgoing-media.js";
 import { PinnedStore } from "./pinned-media.js";
 import type { MediaNetwork } from "./safe-media.js";
-import { momentsOf } from "./store.js";
+import { momentsOf } from "./wa-proto.js";
 import { cdnOnlyMessage, downloadableMessage, isoWithOffset, mediaInfo, messageIdFor, protoNumber, reuploadableMessage } from "./messages.js";
 import { ocrFile, type OcrRunner } from "./ocr.js";
 import {
@@ -87,6 +87,7 @@ import { WebhookSink } from "./webhook.js";
 import { WebhookOutbox } from "./webhook-outbox.js";
 import type { SearchCoverage } from "./coverage.js";
 import type {
+  AccountStatusSummary,
   ChatAction,
   ChatActionOptions,
   ChatActionResult,
@@ -340,12 +341,25 @@ export class WhatsAppService implements WhatsAppApi {
     account: AccountRecord,
     paths: AccountPaths
   ) {
-    this.identity = new AccountIdentity({
+    // Shared dynamic closures for sub-services: each reads `this.*` at call time so test hooks stay live.
+    const core = {
       db: () => this.storage.db,
       readyDb: () => this.storage.readyDb(),
-      sock: () => this.sockClient,
-      account: () => this.account,
       stopped: () => this.stopped,
+      status: () => this.status,
+      statusSince: () => this.statusSince,
+      sock: () => this.sockClient,
+      guarded: <T>(work: () => Promise<T>) => this.guarded(work),
+      ensureConnected: () => this.ensureConnected(),
+      waitForSync: () => this.waitForSync(),
+      synced: <T>(data: T) => this.synced(data),
+      beginWrite: () => this.beginWrite(),
+      hasMessage: (id: string) => this.hasMessage(id),
+      embedFeed: () => this.recallIndex.embedFeed,
+    };
+    this.identity = new AccountIdentity({
+      ...core,
+      account: () => this.account,
       cachedGroup: (jid) => this.groups.groupCache.get(jid),
       folds: this.folds,
       scheduleFileCleanup: () => this.storage.scheduleFileCleanup(),
@@ -355,13 +369,12 @@ export class WhatsAppService implements WhatsAppApi {
     });
     this.storage = new AccountStorage(
       {
-        stopped: () => this.stopped,
+        ...core,
         adoptDatabase: (db) => this.adoptDatabase(db),
         recoverSends: (db) => this.sends.recoverSends(db),
         recoverTranscriptions: (db) => this.voice.recoverTranscriptions(db),
         startOutbox: () => this.outbox.start(),
         scheduleFlagsBackfill: (db) => this.ingest.scheduleFlagsBackfill(db),
-        embedFeed: () => this.recallIndex.embedFeed,
         bootKeep: () => this.keep.boot(),
         bootOcr: () => {
           this.ocr.boot();
@@ -376,8 +389,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.views = new MessageViews(
       {
-        db: () => this.storage.db,
-        readyDb: () => this.storage.readyDb(),
+        ...core,
         settleExpired: (db, id) => this.storage.settleExpired(db, id),
         transcriptOf: (message) => this.voice.transcriptOf(message),
       },
@@ -385,9 +397,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.groups = new AccountGroups(
       {
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => this.ensureConnected(),
-        beginWrite: () => this.beginWrite(),
+        ...core,
         learnGroup: (meta) => this.ingest.learnGroup(meta),
       },
       this.identity,
@@ -396,7 +406,7 @@ export class WhatsAppService implements WhatsAppApi {
     this.accountRecord = account;
     this.webhook = new WebhookSink(process.env, { account });
     this.outbox = new WebhookOutbox({
-      db: () => this.storage.readyDb(),
+      db: core.readyDb,
       sink: () => this.webhook,
       payload: (event, message) => this.webhooks.webhookPayload(event, message),
       awaitingTranscript: (message) => this.voice.webhookAwaitsTranscript(message),
@@ -411,19 +421,13 @@ export class WhatsAppService implements WhatsAppApi {
     this.pinnedMedia = new PinnedStore(paths.outgoingDir);
     this.sends = new AccountSends(
       {
-        db: () => this.storage.db,
-        readyDb: () => this.storage.readyDb(),
-        stopped: () => this.stopped,
+        ...core,
         drafts: () => this.drafts,
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => this.ensureConnected(),
-        beginWrite: () => this.beginWrite(),
         getMessage: (messageId) => this.getMessage(messageId),
         hasChat: (jid) => this.hasChat(jid),
         handling: (what, work, fallback) => this.handling(what, work, fallback),
         storeRaw: (raw, chatJid, live) => this.ingest.storeRaw(raw, chatJid, live),
         kept: (result) => this.ingest.kept(result),
-        embedFeed: () => this.recallIndex.embedFeed,
         keepsHistory: () => this.config.persistHistory,
         refuseNewChat: async (jid, sock) => {
           if (!this.health.blocksNewChats()) return;
@@ -439,18 +443,12 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.voice = new AccountVoice(
       {
-        db: () => this.storage.db,
-        readyDb: () => this.storage.readyDb(),
-        stopped: () => this.stopped,
-        status: () => this.status,
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => this.ensureConnected(),
+        ...core,
         mediaBuffer: (sock, messageId, raw, opts) => this.mediaBuffer(sock, messageId, raw, undefined, opts),
         keptMedia: (messageId, raw) => this.keep.read(messageId, raw),
         transcriber: (...args) => this.transcriber(...args),
         transcribeReadiness: (...args) => this.transcribeReadiness(...args),
         transcribeAudio: (messageId, opts) => this.transcribeAudio(messageId, undefined, opts),
-        embedFeed: () => this.recallIndex.embedFeed,
         webhookTranscriptSettled: (sid) => this.webhooks.webhookTranscriptSettled(sid),
       },
       this.views,
@@ -460,16 +458,8 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.recallIndex = new AccountRecall(
       {
-        db: () => this.storage.db,
-        readyDb: () => this.storage.readyDb(),
-        stopped: () => this.stopped,
+        ...core,
         storageState: () => this.storage.storageState,
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => {
-          this.ensureConnected();
-        },
-        waitForSync: () => this.waitForSync(),
-        synced: (data) => this.synced(data),
         transcriptRecordOf: (message) => this.voice.transcriptRecordOf(message),
       },
       this.identity,
@@ -478,12 +468,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.waits = new MessageWaits(
       {
-        readyDb: () => this.storage.readyDb(),
-        stopped: () => this.stopped,
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => {
-          this.ensureConnected();
-        },
+        ...core,
         addressesMe: (raw) => this.reads.addressesMe(raw),
       },
       this.identity,
@@ -491,8 +476,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.ingest = new AccountIngest(
       {
-        stopped: () => this.stopped,
-        sock: () => this.sockClient,
+        ...core,
         drafts: () => this.drafts,
         handling: (what, work, fallback) => this.handling(what, work, fallback),
         namesChanged: () => {
@@ -506,7 +490,6 @@ export class WhatsAppService implements WhatsAppApi {
         markSyncDone: () => this.markSyncDone(),
         announced: (stored, type) => this.webhooks.announced(stored, type),
         nudgeOutbox: () => this.outbox.nudge(),
-        embedFeed: () => this.recallIndex.embedFeed,
         keepMedia: (stored) => this.keep.noteArrivals(stored),
       },
       this.identity,
@@ -519,13 +502,8 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.contacts = new AccountContacts(
       {
-        stopped: () => this.stopped,
-        status: () => this.status,
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => this.ensureConnected(),
-        waitForSync: () => this.waitForSync(),
+        ...core,
         notesChanged: () => this.outbox.kick(),
-        synced: (data) => this.synced(data),
       },
       this.identity,
       this.views,
@@ -534,13 +512,8 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.reads = new AccountReads(
       {
-        status: () => this.status,
-        statusSince: () => this.statusSince,
+        ...core,
         syncState: () => this.syncState(),
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => this.ensureConnected(),
-        waitForSync: () => this.waitForSync(),
-        synced: (data) => this.synced(data),
         foldsSettled: () => this.foldsSettled(),
         fetchOlder: (sock, anchor, limit) => this.fetchOlder(sock, anchor, limit),
       },
@@ -553,11 +526,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.media = new AccountMedia(
       {
-        status: () => this.status,
-        sock: () => this.sockClient,
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => this.ensureConnected(),
-        hasMessage: (id) => this.hasMessage(id),
+        ...core,
         mediaBuffer: (sock, messageId, raw, opts) => this.mediaBuffer(sock, messageId, raw, undefined, opts),
         keptMedia: (messageId, raw) => this.keep.read(messageId, raw),
         offerKept: (messageId, raw, buffer) => this.keep.offer(messageId, raw, buffer),
@@ -574,10 +543,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.keep = new AccountKeep(
       {
-        stopped: () => this.stopped,
-        status: () => this.status,
-        sock: () => this.sockClient,
-        hasMessage: (id) => this.hasMessage(id),
+        ...core,
         mediaBuffer: (sock, messageId, raw, maxBytes) => this.mediaBuffer(sock, messageId, raw, maxBytes),
         scheduleFileCleanup: () => this.storage.scheduleFileCleanup(),
         onKept: (sid, path, type) => {
@@ -597,9 +563,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.ocr = new AccountOcr(
       {
-        readyDb: () => this.storage.readyDb(),
-        stopped: () => this.stopped,
-        embedFeed: () => this.recallIndex.embedFeed,
+        ...core,
         runner: () => this.ocrRunner,
         customRunner: () => this.ocrRunner !== this.defaultOcrRunner,
       },
@@ -608,9 +572,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.docIndex = new AccountDocIndex(
       {
-        readyDb: () => this.storage.readyDb(),
-        stopped: () => this.stopped,
-        embedFeed: () => this.recallIndex.embedFeed,
+        ...core,
         extractor: () => this.docExtractor,
       },
       this.views,
@@ -619,13 +581,8 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.visualIndex = new AccountVisualIndex(
       {
+        ...core,
         db: () => this.db,
-        readyDb: () => this.storage.readyDb(),
-        stopped: () => this.stopped,
-        guarded: (work) => this.guarded(work),
-        ensureConnected: () => this.ensureConnected(),
-        waitForSync: () => this.waitForSync(),
-        synced: (data) => this.synced(data),
         infoRunner: () => this.visualInfoRunner,
         queryRunner: () => this.visualQueryRunner,
         batchRunner: () => this.visualBatchRunner,
@@ -641,8 +598,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.chats = new AccountChats(
       {
-        guarded: (work) => this.guarded(work),
-        beginWrite: () => this.beginWrite(),
+        ...core,
         beginReadMark: () => this.beginWrite(this.readMarks),
         storageIdle: () => this.storageIdle(),
       },
@@ -656,8 +612,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.webhooks = new AccountWebhooks(
       {
-        stopped: () => this.stopped,
-        statusSince: () => this.statusSince,
+        ...core,
         webhook: () => this.webhook,
         outbox: () => this.outbox,
         health: () => this.health.summary(),
@@ -671,10 +626,7 @@ export class WhatsAppService implements WhatsAppApi {
     );
     this.schedule = new AccountSchedule(
       {
-        readyDb: () => this.storage.readyDb(),
-        db: () => this.storage.db,
-        stopped: () => this.stopped,
-        guarded: (work) => this.guarded(work),
+        ...core,
         connectedSince: () => (this.status === "connected" ? this.statusSince : null),
         readOnly: () => this.effectiveReadOnly,
         confirm: (draftId, owner, notAfter) => this.sends.confirm(draftId, owner, { scheduled: true, notAfter }),
@@ -877,6 +829,7 @@ export class WhatsAppService implements WhatsAppApi {
     this.lastInboundAt = db.messages.lastInboundTs();
     this.contacts.namedContactsCache = null;
     this.recallIndex.vectorCount = null;
+    this.visualIndex.clearStatusCache();
   }
 
   private async stopPairing(): Promise<void> {
@@ -1078,6 +1031,22 @@ export class WhatsAppService implements WhatsAppApi {
       this.voice.backfillTranscripts();
       this.voice.transcribeWorker.kick();
     }
+  }
+
+  /** Cheap in-memory status summary (zero DB or FS I/O) for hot paths and liveness checks. */
+  statusSummary(): AccountStatusSummary {
+    const inboundAt = this.latestInboundAt();
+    return {
+      status: this.status,
+      status_since: isoWithOffset(this.statusSince),
+      sync: this.syncState(),
+      account: this.account,
+      account_id: this.accountRecord.id,
+      account_name: this.accountRecord.name,
+      enabled: this.accountRecord.enabled,
+      read_only: this.effectiveReadOnly,
+      last_message_received_at: inboundAt === null ? null : isoWithOffset(inboundAt),
+    };
   }
 
   getStatus(): StatusInfo {
@@ -1438,7 +1407,12 @@ export class WhatsAppService implements WhatsAppApi {
   /** The folds a pairing started, let land within a bound: list_chats reads the merged rows. */
   private async foldsSettled(): Promise<void> {
     if (this.folds.size === 0) return;
-    await Promise.race([Promise.allSettled([...this.folds]), sleep(FOLD_SETTLE_MS, undefined, { ref: false })]);
+    const deadline = Date.now() + FOLD_SETTLE_MS;
+    while (this.folds.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await Promise.race([Promise.allSettled([...this.folds]), sleep(remaining, undefined, { ref: false })]);
+    }
   }
 
   draft(payload: DraftPayload, owner?: string, schedule?: DraftSchedule): Promise<DraftView> {
@@ -1633,7 +1607,7 @@ export class WhatsAppService implements WhatsAppApi {
    */
   private heardFrom(jid: string): boolean {
     try {
-      return this.storage.readyDb()?.messages.chatPage(jid, { limit: 200 }).items.some((message) => !message.fromMe) ?? false;
+      return this.storage.readyDb()?.messages.hasInbound(jid, 200) ?? false;
     } catch {
       return false;
     }
@@ -1949,23 +1923,28 @@ export class WhatsAppService implements WhatsAppApi {
     sock.ev.on("messages.reaction", (items) => {
       this.ingest.markLater(
         "reactions",
-        () => {
-          for (const { key, reaction } of items) {
-            const jid = key.remoteJid ? this.identity.canonical(key.remoteJid) : undefined;
-            if (!jid) continue;
-            const author = reaction.key?.fromMe
-              ? this.identity.ownJid()
-              : this.identity.canonical(reaction.key?.participant || reaction.key?.remoteJid || "");
-            if (!author) continue;
-            const at = protoNumber(reaction.senderTimestampMs) || Date.now();
-            this.ingest.react(messageIdFor(key, jid), author, reaction.text ?? "", at);
-          }
-        }
+        () =>
+          this.storage.db.transaction(() => {
+            for (const { key, reaction } of items) {
+              const jid = key.remoteJid ? this.identity.canonical(key.remoteJid) : undefined;
+              if (!jid) continue;
+              const author = reaction.key?.fromMe
+                ? this.identity.ownJid()
+                : this.identity.canonical(reaction.key?.participant || reaction.key?.remoteJid || "");
+              if (!author) continue;
+              const at = protoNumber(reaction.senderTimestampMs) || Date.now();
+              this.ingest.react(messageIdFor(key, jid), author, reaction.text ?? "", at);
+            }
+          })
       );
     });
 
     sock.ev.on("groups.upsert", (groups) => {
-      this.handling("groups", () => groups.forEach((meta) => this.groups.cacheGroup(this.identity.canonical(meta.id), meta)), undefined);
+      this.handling(
+        "groups",
+        () => this.storage.db.transaction(() => groups.forEach((meta) => this.groups.cacheGroup(this.identity.canonical(meta.id), meta))),
+        undefined
+      );
     });
 
     sock.ev.on("groups.update", (updates) => {
@@ -2261,7 +2240,7 @@ export class WhatsAppService implements WhatsAppApi {
         {
           open: () => this.openMediaStream(message),
           stillThere: () => {
-            this.views.messageOrThrow(messageId);
+            this.views.assertExists(messageId);
           },
         },
         // A caller that cancels stops the download at its next chunk, or its wait for a slot, instead of holding either.

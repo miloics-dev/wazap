@@ -96,6 +96,17 @@ export class AccountGroups {
       }
       const iAmAdmin = isAdmin(mine);
 
+      const shown = meta.participants.slice(0, MAX_GROUP_PARTICIPANTS);
+      const nameCache = new Map<string, string>();
+      const participants = shown.map((p) => {
+        const id = this.identity.canonical(p.id);
+        let name = nameCache.get(id);
+        if (name === undefined) {
+          name = this.identity.displayName(id);
+          nameCache.set(id, name);
+        }
+        return { contact_id: id, name, is_admin: isAdmin(p) };
+      });
       const info: GroupInfo = {
         chat_id: jid,
         name: meta.subject,
@@ -103,10 +114,7 @@ export class AccountGroups {
         owner: meta.owner ? this.identity.canonical(meta.owner) : null,
         created_at: meta.creation ? isoWithOffset(meta.creation * 1000) : null,
         participant_count: meta.participants.length,
-        participants: meta.participants.slice(0, MAX_GROUP_PARTICIPANTS).map((p) => {
-          const id = this.identity.canonical(p.id);
-          return { contact_id: id, name: this.identity.displayName(id), is_admin: isAdmin(p) };
-        }),
+        participants,
         announcement_only: Boolean(meta.announce),
         i_am_admin: iAmAdmin,
         info_locked: Boolean(meta.restrict),

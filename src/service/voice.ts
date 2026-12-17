@@ -402,11 +402,15 @@ export class AccountVoice {
     try {
       const db = this.host.readyDb();
       if (db === null) return;
+      const sids = db.transcripts.untranscribedVoice(BACKFILL_LIMIT);
+      if (sids.length === 0) return;
       let queued = 0;
-      for (const sid of db.transcripts.untranscribedVoice(BACKFILL_LIMIT)) {
-        const raw = this.views.rawOf(this.views.storedOrThrow(sid));
-        if (raw !== null && transcribable(raw, true) && db.transcripts.enqueue(sid, "local")) queued++;
-      }
+      db.transaction(() => {
+        for (const sid of sids) {
+          const raw = this.views.rawOf(this.views.storedOrThrow(sid));
+          if (raw !== null && transcribable(raw, true) && db.transcripts.enqueue(sid, "local")) queued++;
+        }
+      });
       if (queued > 0) this.transcribeWorker.kick();
     } catch (err) {
       logError("transcribe", err);

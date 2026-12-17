@@ -9,7 +9,7 @@
  * prints is silenced here, and the thread's own stdout is drained by the
  * parent, so nothing reaches the MCP channel.
  */
-import { parentPort, workerData } from "node:worker_threads";
+import { parentPort } from "node:worker_threads";
 import { extractText, type TextJob } from "./document-text.js";
 import { pdfBombReason } from "./pdf-guard.js";
 
@@ -20,13 +20,18 @@ console.debug = quiet;
 console.warn = quiet;
 console.error = quiet;
 
-const job = workerData as TextJob;
-const refused = job.format === "pdf" ? pdfBombReason(job.bytes) : null;
-if (refused !== null) {
-  parentPort?.postMessage({ ok: false, message: refused, hostile: true });
-} else {
+parentPort?.on("message", (job: TextJob) => {
+  const refused = job.format === "pdf" ? pdfBombReason(job.bytes) : null;
+  if (refused !== null) {
+    parentPort?.postMessage({ ok: false, message: refused, hostile: true });
+    return;
+  }
   extractText(job).then(
     (result) => parentPort?.postMessage({ ok: true, result }),
-    (err: unknown) => parentPort?.postMessage({ ok: false, message: err instanceof Error ? err.message.split("\n")[0] : "unreadable" })
+    (err: unknown) =>
+      parentPort?.postMessage({
+        ok: false,
+        message: err instanceof Error ? err.message.split("\n")[0] : "unreadable",
+      })
   );
-}
+});

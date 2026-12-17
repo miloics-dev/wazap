@@ -4,7 +4,7 @@
  * already prints.
  */
 import { spawnSync } from "node:child_process";
-import { ask } from "./cli.js";
+import { ask } from "./cli-prompt.js";
 import type { Config } from "./config.js";
 import { REAL_PROBES, type Probes } from "./connect.js";
 import { say } from "./logger.js";

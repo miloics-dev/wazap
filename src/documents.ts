@@ -31,6 +31,63 @@ const TEXT_TIMEOUT_MS = 20_000;
 const WORKER_LIMITS = { maxOldGenerationSizeMb: 384, maxYoungGenerationSizeMb: 48, stackSizeMb: 4 };
 /** Document reads running at once, process-wide; the rest wait their turn. */
 const readSlots = new Slots(2);
+/** Pooled document workers stay warm for this long between parses so pdf.js/unpdf is imported once. */
+const WORKER_IDLE_MS = 30_000;
+const WORKER_POOL_MAX = 2;
+
+interface IdleWorker {
+  worker: Worker;
+  reap: NodeJS.Timeout;
+  onDrop: () => void;
+}
+const idleWorkers: IdleWorker[] = [];
+
+function takeWorker(): Worker {
+  const entry = idleWorkers.pop();
+  if (entry !== undefined) {
+    clearTimeout(entry.reap);
+    entry.worker.off("error", entry.onDrop);
+    entry.worker.off("exit", entry.onDrop);
+    entry.worker.ref();
+    return entry.worker;
+  }
+  const worker = new Worker(new URL("./document-worker.js", import.meta.url), {
+    resourceLimits: WORKER_LIMITS,
+    stdout: true,
+    stderr: true,
+  });
+  worker.stdout.resume();
+  worker.stderr.resume();
+  return worker;
+}
+
+function releaseWorker(worker: Worker): void {
+  if (idleWorkers.length >= WORKER_POOL_MAX) {
+    void worker.terminate();
+    return;
+  }
+  const entry: IdleWorker = {
+    worker,
+    reap: setTimeout(() => {
+      drop();
+      void worker.terminate();
+    }, WORKER_IDLE_MS),
+    onDrop: () => drop(),
+  };
+  function drop(): void {
+    const idx = idleWorkers.indexOf(entry);
+    if (idx !== -1) idleWorkers.splice(idx, 1);
+    clearTimeout(entry.reap);
+    worker.off("error", entry.onDrop);
+    worker.off("exit", entry.onDrop);
+  }
+  entry.reap.unref();
+  worker.once("error", entry.onDrop);
+  worker.once("exit", entry.onDrop);
+  worker.unref();
+  idleWorkers.push(entry);
+}
+
 /** Page pictures drawn at once, process-wide: one renderer child at a time. */
 const renderSlots = new Slots(1);
 const RENDER_TIMEOUT_MS = 20_000;
@@ -118,7 +175,8 @@ export function documentText(
   bytes: Buffer,
   pages: { from: number; to: number | null },
   budget = TEXT_BUDGET,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { maxCharsOnly?: boolean }
 ): Promise<TextResult> {
   if (bytes.length > DOCUMENT_TEXT_MAX_BYTES) {
     return Promise.reject(new DocumentReadError(`it is over ${DOCUMENT_TEXT_MAX_BYTES / 1_000_000} MB, more than is read here`));
@@ -126,47 +184,56 @@ export function documentText(
   return readSlots.run(
     () =>
       new Promise<TextResult>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(callCancelled());
+          return;
+        }
         // A copy of its own, handed over: the download's buffer may share memory with others.
         const copy = new Uint8Array(bytes);
         const base = process.memoryUsage.rss();
-        const worker = new Worker(new URL("./document-worker.js", import.meta.url), {
-          workerData: { format, bytes: copy, pages, budget },
-          transferList: [copy.buffer],
-          resourceLimits: WORKER_LIMITS,
-          stdout: true,
-          stderr: true,
-        });
-        worker.stdout.resume();
-        worker.stderr.resume();
+        const worker = takeWorker();
         let settled = false;
-        const finish = (outcome: () => void): void => {
+        const finish = (outcome: () => void, reusable: boolean): void => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           clearInterval(watch);
           signal?.removeEventListener("abort", cancel);
+          worker.off("message", onMessage);
+          worker.off("error", onError);
+          worker.off("exit", onExit);
           outcome();
-          void worker.terminate();
+          if (reusable) releaseWorker(worker);
+          else void worker.terminate();
         };
-        const fail = (message: string, hostile = false): void => finish(() => reject(new DocumentReadError(message, hostile)));
+        const fail = (message: string, hostile = false): void =>
+          finish(() => reject(new DocumentReadError(message, hostile)), false);
         const timer = setTimeout(() => fail(`reading it took over ${TEXT_TIMEOUT_MS / 1000} s`), TEXT_TIMEOUT_MS);
         // The heap limit misses the ArrayBuffers a PDF's streams unpack into: the process's resident memory does not.
         const watch = setInterval(() => {
-          if (process.memoryUsage.rss() - base > DOCUMENT_MEMORY.readGrowthBytes) fail("it needs more memory than a document read is given", true);
+          if (process.memoryUsage.rss() - base > DOCUMENT_MEMORY.readGrowthBytes)
+            fail("it needs more memory than a document read is given", true);
         }, WATCH_MS);
         watch.unref();
         // A cancelled call ends its read: the worker is terminated, its memory given back.
-        const cancel = (): void => finish(() => reject(callCancelled()));
-        if (signal?.aborted) cancel();
-        else signal?.addEventListener("abort", cancel, { once: true });
-        worker.on("message", (message: { ok?: boolean; result?: TextResult; message?: string; hostile?: boolean }) => {
-          if (message.ok === true) finish(() => resolve(message.result!));
+        const cancel = (): void => finish(() => reject(callCancelled()), false);
+        signal?.addEventListener("abort", cancel, { once: true });
+        const onMessage = (message: { ok?: boolean; result?: TextResult; message?: string; hostile?: boolean }): void => {
+          if (message.ok === true) finish(() => resolve(message.result!), true);
           else fail(message.message ?? "unreadable", message.hostile === true);
-        });
-        worker.once("error", (err: Error & { code?: string }) =>
-          err.code === "ERR_WORKER_OUT_OF_MEMORY" ? fail("it needs more memory than a document read is given", true) : fail("the reader failed")
+        };
+        const onError = (err: Error & { code?: string }): void =>
+          err.code === "ERR_WORKER_OUT_OF_MEMORY"
+            ? fail("it needs more memory than a document read is given", true)
+            : fail("the reader failed");
+        const onExit = (): void => fail("the reader stopped");
+        worker.on("message", onMessage);
+        worker.once("error", onError);
+        worker.once("exit", onExit);
+        worker.postMessage(
+          { format, bytes: copy, pages, budget, ...(options?.maxCharsOnly ? { maxCharsOnly: true } : {}) },
+          [copy.buffer]
         );
-        worker.once("exit", () => fail("the reader stopped"));
       }),
     signal
   );

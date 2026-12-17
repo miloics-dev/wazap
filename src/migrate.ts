@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { AccountRegistry, DEFAULT_ACCOUNT_ID, ensureAccountsFile, isRecord, writeJsonFile } from "./accounts.js";
-import { readLinkedAccount } from "./auth-state.js";
+import { readLinkedAccount } from "./credentials.js";
 import { accountPaths, paths } from "./config.js";
 import { WazapError } from "./errors.js";
 import { lockHolder } from "./lock.js";

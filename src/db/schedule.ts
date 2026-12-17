@@ -18,6 +18,7 @@
  */
 import type { Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
+import { idLowerBound } from "./ids.js";
 import { STORED_SEQ_TOP } from "./messages.js";
 import type { SQLInputValue } from "./sqlite.js";
 
@@ -221,9 +222,10 @@ export class Schedule {
         throw new StorageError("SCHEDULE_FULL", `The account already holds ${max} scheduled messages waiting to be sent.`);
       }
       this.c.run("DELETE FROM sends WHERE draft_id = ? AND state = 'draft'", input.draftId);
-      this.c.run(
+      const row = this.c.get<ScheduledRow>(
         `INSERT INTO scheduled(${SCHEDULED_COLUMNS})
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, 0, NULL, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, 0, NULL, NULL, ?, ?)
+         RETURNING ${SCHEDULED_COLUMNS}`,
         input.id,
         input.draftId,
         input.owner,
@@ -235,8 +237,8 @@ export class Schedule {
         input.timeZone,
         input.now,
         input.now
-      );
-      return this.scheduled(input.id);
+      )!;
+      return scheduledOf(row);
     });
   }
 
@@ -321,23 +323,20 @@ export class Schedule {
    */
   retry(id: string, sendId: string | null, nextAt: number, errorCode: string, error: string, now: number, counts = true): boolean {
     return this.c.write(() => {
-      const row = this.scheduled(id);
-      // The attempt named, still sending: a late answer from an attempt another one took over changes nothing.
-      if (row === null || row.state !== "sending" || row.sendId !== sendId) return false;
-      if (row.sendId !== null) this.c.run("DELETE FROM sends WHERE draft_id = ? AND state = 'draft'", row.sendId);
-      return (
-        this.c.run(
-          `UPDATE scheduled SET state = 'pending', next_attempt_at = ?, error_code = ?, error = ?, updated_at = ?, attempts = attempts + ?
-           WHERE id = ? AND state = 'sending' AND send_id IS ?`,
-          nextAt,
-          errorCode,
-          error,
-          now,
-          counts ? 1 : 0,
-          id,
-          sendId
-        ) === 1
+      const changed = this.c.run(
+        `UPDATE scheduled SET state = 'pending', next_attempt_at = ?, error_code = ?, error = ?, updated_at = ?, attempts = attempts + ?
+         WHERE id = ? AND state = 'sending' AND send_id IS ?`,
+        nextAt,
+        errorCode,
+        error,
+        now,
+        counts ? 1 : 0,
+        id,
+        sendId
       );
+      if (changed !== 1) return false;
+      if (sendId !== null) this.c.run("DELETE FROM sends WHERE draft_id = ? AND state = 'draft'", sendId);
+      return true;
     });
   }
 
@@ -354,24 +353,22 @@ export class Schedule {
     now: number
   ): boolean {
     return this.c.write(() => {
-      const row = this.scheduled(id);
-      if (row === null || row.state !== "sending" || row.sendId !== sendId) return false;
-      if (state === "failed" && row.sendId !== null) this.c.run("DELETE FROM sends WHERE draft_id = ? AND state = 'draft'", row.sendId);
-      return (
-        this.c.run(
-          `UPDATE scheduled SET state = ?, message_id = ?, error_code = ?, error = ?, next_attempt_at = NULL, attempts = attempts + 1,
-             payload = CASE WHEN ? = 'sent' THEN '{}' ELSE payload END, updated_at = ?
-           WHERE id = ? AND state = 'sending' AND send_id IS ?`,
-          state,
-          fields.messageId ?? null,
-          fields.errorCode ?? null,
-          fields.error ?? null,
-          state,
-          now,
-          id,
-          sendId
-        ) === 1
+      const changed = this.c.run(
+        `UPDATE scheduled SET state = ?, message_id = ?, error_code = ?, error = ?, next_attempt_at = NULL, attempts = attempts + 1,
+           payload = CASE WHEN ? = 'sent' THEN '{}' ELSE payload END, updated_at = ?
+         WHERE id = ? AND state = 'sending' AND send_id IS ?`,
+        state,
+        fields.messageId ?? null,
+        fields.errorCode ?? null,
+        fields.error ?? null,
+        state,
+        now,
+        id,
+        sendId
       );
+      if (changed !== 1) return false;
+      if (state === "failed" && sendId !== null) this.c.run("DELETE FROM sends WHERE draft_id = ? AND state = 'draft'", sendId);
+      return true;
     });
   }
 
@@ -484,8 +481,8 @@ export class Schedule {
       const held = this.c.get<{ n: number }>("SELECT count(*) AS n FROM reminders WHERE state = 'pending'")!.n;
       if (held >= max) throw new StorageError("SCHEDULE_FULL", `The account already holds ${max} pending reminders.`);
       const seq = this.c.get<{ seq: number }>(`SELECT ${STORED_SEQ_TOP} AS seq`)!.seq;
-      this.c.run(
-        `INSERT INTO reminders(${REMINDER_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+      const row = this.c.get<ReminderRow>(
+        `INSERT INTO reminders(${REMINDER_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?) RETURNING ${REMINDER_COLUMNS}`,
         input.id,
         input.owner,
         input.chatJid,
@@ -497,8 +494,8 @@ export class Schedule {
         input.now,
         input.now,
         input.now
-      );
-      return this.reminder(input.id)!;
+      )!;
+      return reminderOf(row);
     });
   }
 
@@ -529,20 +526,23 @@ export class Schedule {
    * that it folds into, so a lid chat merging with its number still counts.
    */
   repliedSince(reminder: Pick<ReminderRecord, "chatJid" | "sinceSeq" | "sinceTs">): boolean {
+    const minTs = reminder.sinceTs - REPLY_CLOCK_SKEW_MS;
+    const minId = minTs > 0 ? idLowerBound(minTs) : 0;
     return (
       this.c.get(
-        `WITH target(id) AS (SELECT id FROM chats WHERE jid = ?),
+        `WITH target(id) AS (SELECT id FROM chats WHERE jid = ?||''),
          family(id) AS (
            SELECT id FROM target
            UNION SELECT merged_into FROM chats WHERE id IN (SELECT id FROM target) AND merged_into IS NOT NULL
            UNION SELECT id FROM chats WHERE merged_into IN (SELECT id FROM target)
          )
-         SELECT 1 FROM messages INDEXED BY messages_stored
-         WHERE stored_seq > ? AND chat_id IN (SELECT id FROM family) AND from_me = 0 AND type <> 'system' AND ts >= ?
+         SELECT 1 FROM family f CROSS JOIN messages m INDEXED BY messages_chat ON m.chat_id = f.id
+         WHERE m.id >= ?+0 AND m.stored_seq > ?+0 AND m.from_me = 0 AND m.type <> 'system' AND m.ts >= ?+0
          LIMIT 1`,
         reminder.chatJid,
+        minId,
         reminder.sinceSeq,
-        reminder.sinceTs - REPLY_CLOCK_SKEW_MS
+        minTs
       ) !== undefined
     );
   }
@@ -553,13 +553,15 @@ export class Schedule {
    * messages that reply lives in. How many were.
    */
   settleReplied(now: number): number {
-    let skipped = 0;
-    for (const reminder of this.c
-      .all<ReminderRow>(`SELECT ${REMINDER_COLUMNS} FROM reminders WHERE state = 'pending' AND condition = 'no_reply'`)
-      .map(reminderOf)) {
-      if (this.repliedSince(reminder) && this.closeReminder(reminder.id, "skipped", "replied", now)) skipped++;
-    }
-    return skipped;
+    return this.c.write(() => {
+      let skipped = 0;
+      for (const reminder of this.c
+        .all<ReminderRow>(`SELECT ${REMINDER_COLUMNS} FROM reminders WHERE state = 'pending' AND condition = 'no_reply'`)
+        .map(reminderOf)) {
+        if (this.repliedSince(reminder) && this.closeReminder(reminder.id, "skipped", "replied", now)) skipped++;
+      }
+      return skipped;
+    });
   }
 
   /** pending → fired or skipped, with what became of it. */

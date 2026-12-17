@@ -21,7 +21,7 @@ import {
   type LegacySchedule,
 } from "./legacy-files.js";
 import { IMPORT_META, IMPORT_PHASES, type ImportPhase } from "./legacy-import/index.js";
-import { isoWithOffset } from "./messages.js";
+import { isoWithOffset } from "./format.js";
 
 /** Set in meta when an import's verification found differences it could not explain: `{ at, unexpected }`. */
 export const IMPORT_UNVERIFIED_META = "import_unverified";

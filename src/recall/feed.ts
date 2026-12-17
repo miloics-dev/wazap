@@ -57,6 +57,7 @@ export interface EmbedFeedOptions {
 interface Work {
   message: StoredMessage;
   words: string;
+  hash: string;
 }
 
 /** Every text of an attempt was refused: the server is failing, whatever status it chose. */
@@ -167,25 +168,34 @@ export class EmbedFeed {
 
   /** Embeds what has words and stores each vector; false when the feed stopped or paused on the way. */
   private async embedItems(db: AccountDb, items: readonly BacklogItem[]): Promise<boolean> {
+    const byId = new Map(db.messages.byIds(items.map((item) => item.id)).map((message) => [message.id, message]));
     const work: Work[] = [];
-    const nothing: number[] = [];
+    const nothing: Array<{ id: number; hash: string }> = [];
     let chars = 0;
     for (const item of items) {
-      const message = db.messages.get(item.sid);
+      const message = byId.get(item.id) ?? null;
       if (message === null) continue;
+      const same =
+        message.text === item.text &&
+        message.transcript === item.transcript &&
+        message.ocrText === item.ocrText &&
+        message.docText === item.docText;
+      const hash = same
+        ? item.contentHash
+        : contentHash(message.text, message.transcript, message.ocrText, message.docText);
       const words = this.options.words(message);
       if (words === null) {
-        nothing.push(item.id);
+        nothing.push({ id: item.id, hash });
         continue;
       }
       if (work.length > 0 && chars + words.length > BATCH_CHARS) {
         if (!(await this.embedBatch(db, work.splice(0)))) return false;
         chars = 0;
       }
-      work.push({ message, words });
+      work.push({ message, words, hash });
       chars += words.length;
     }
-    if (nothing.length > 0 && db.isOpen) db.vectors.dequeue(nothing);
+    if (nothing.length > 0 && db.isOpen) db.vectors.dequeueIfHashMatches(nothing);
     return work.length === 0 || this.embedBatch(db, work);
   }
 
@@ -207,7 +217,7 @@ export class EmbedFeed {
         if (refused.length > 0 && this.successes === start) throw new RefusedAll(this.lastRefusal);
         if (refused.length > 0) {
           logError("recall index", `skipping ${refused.length} message(s) the embedding server refuses as input`);
-          db.vectors.dequeue(refused.map((entry) => entry.message.id));
+          db.vectors.dequeueIfHashMatches(refused.map((entry) => ({ id: entry.message.id, hash: entry.hash })));
         }
         return true;
       } catch (err) {
@@ -246,15 +256,15 @@ export class EmbedFeed {
     try {
       const vectors = await this.options.embed(work.map((entry) => entry.words));
       if (!db.isOpen || this.stopped) return;
-      db.transaction(() => {
-        work.forEach((entry, i) => {
-          const vector = vectors[i];
-          if (vector === undefined) return;
-          const { message } = entry;
-          // Refused when the message was deleted, expired, edited, transcribed, OCR'd or document-indexed meanwhile.
-          db.vectors.put(message.sid, this.options.model, vector, contentHash(message.text, message.transcript, message.ocrText, message.docText));
-        });
-      });
+      const entries: Array<{ sid: string; vector: number[]; hash: string }> = [];
+      for (let i = 0; i < work.length; i++) {
+        const vector = vectors[i];
+        if (vector === undefined) continue;
+        const entry = work[i]!;
+        // Refused when the message was deleted, expired, edited, transcribed, OCR'd or document-indexed meanwhile.
+        entries.push({ sid: entry.message.sid, vector, hash: entry.hash });
+      }
+      db.vectors.putMany(this.options.model, entries);
       this.successes++;
       this.failures = 0;
       this.pauses = 0;

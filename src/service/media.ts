@@ -113,6 +113,7 @@ export class AccountMedia {
       const out: Preview[] = [];
       const started = Date.now();
       const sharp = (await loadSharp()) !== null;
+      let hasFfmpeg: boolean | undefined;
       for (const sid of messageIds) {
         if (out.length >= max) break;
         throwIfCancelled(signal);
@@ -120,8 +121,12 @@ export class AccountMedia {
         const raw = message === null ? null : this.views.rawOf(message);
         if (!raw) continue;
         const shipped = thumbnailOf(raw);
-        const cached = await this.readPreview(sid);
-        if (!this.host.hasMessage(sid)) continue;
+        const maybeCached = this.readPreview(sid);
+        let cached: Buffer | null = null;
+        if (maybeCached !== null) {
+          cached = await maybeCached;
+          if (!this.host.hasMessage(sid)) continue;
+        }
         if (cached) {
           out.push({ message_id: sid, mime: "image/jpeg", base64: cached.toString("base64") });
           continue;
@@ -137,8 +142,14 @@ export class AccountMedia {
           info !== undefined &&
           (sharp ? /^image\//i.test(info.mime) && !/^image\/svg/i.test(info.mime) : /^image\/jpe?g\b/i.test(info.mime)) &&
           (info.size ?? 0) <= (sharp ? PREVIEW_SOURCE_MAX_BYTES : PREVIEW_SOURCE_MAX_BYTES_JS);
-        const video = info !== undefined && /^video\//i.test(info.mime) && (info.size ?? 0) <= PREVIEW_VIDEO_MAX_BYTES && which("ffmpeg") !== null;
+        let video = false;
+        if (!photo && info !== undefined && /^video\//i.test(info.mime) && (info.size ?? 0) <= PREVIEW_VIDEO_MAX_BYTES) {
+          hasFfmpeg ??= which("ffmpeg") !== null;
+          video = hasFfmpeg;
+        }
+        let didAsync = false;
         if ((photo || video) && !this.knownUnpreviewable(sid) && Date.now() - started <= PREVIEW_BUDGET_MS) {
+          didAsync = true;
           try {
             // A kept copy answers with the link down; only without one is WhatsApp asked, and only while connected.
             const sock = this.host.sock();
@@ -163,7 +174,7 @@ export class AccountMedia {
           }
           throwIfCancelled(signal);
         }
-        if (chosen && this.host.hasMessage(sid)) out.push({ message_id: sid, ...chosen });
+        if (chosen && (!didAsync || this.host.hasMessage(sid))) out.push({ message_id: sid, ...chosen });
       }
       return out.filter((preview) => this.host.hasMessage(preview.message_id));
     });
@@ -189,15 +200,13 @@ export class AccountMedia {
     return join(this.paths.previewsDir, `${safeFilename(sid)}.jpg`);
   }
 
-  private async readPreview(sid: string): Promise<Buffer | null> {
+  private readPreview(sid: string): Promise<Buffer | null> | null {
     const path = this.storage.readyDb()?.messages.media(sid).find((media) => media.kind === "preview")?.path;
     if (path === undefined) return null;
-    try {
-      return await readFile(path);
-    } catch (err) {
+    return readFile(path).catch((err: unknown) => {
       if (!isMissing(err)) logError("preview read", err);
       return null;
-    }
+    });
   }
 
   /**

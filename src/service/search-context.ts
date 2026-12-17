@@ -19,7 +19,7 @@ import { contentTokens } from "../search-query.js";
 import type { SearchContext, SearchOptions } from "../wa-types.js";
 import type { MessageViews } from "./views.js";
 import type { AccountIdentity } from "./identity.js";
-import { isFirstName } from "../db/names.js";
+import { isFirstName, splitFoldedWords } from "../db/names.js";
 
 export const CONTEXT_CANDIDATES = 50;
 export const CONTEXT_SHOWN = 5;
@@ -37,6 +37,21 @@ const TEMPORAL_NAMES = new Set(
     " "
   )
 );
+const WORD_RE = /[\p{L}\p{N}]+/gu;
+const TITLE_CASE_RE = /^\p{Lu}\p{Ll}/u;
+const PROPER_NAME_RE = /^\p{Lu}\p{Ll}{2,}$/u;
+const INLINE_NL_RE = /\s*\r?\n\s*/g;
+const INLINE_SP_RE = /[ \t]{2,}/g;
+
+function hasSurrogate(s: string): boolean {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) >= 0xd800) return true;
+  return false;
+}
+
+function messageBodyText(m: StoredMessage): string {
+  if (m.transcript === null && m.ocrText === null && m.docText === null) return m.text ?? "";
+  return `${m.text ?? ""}\n${m.transcript ?? ""}\n${m.ocrText ?? ""}\n${m.docText ?? ""}`;
+}
 
 /** Only the named author's private words are authorized by a from filter. */
 export function allowedContext(
@@ -54,17 +69,20 @@ export function contextRows(
   message: StoredMessage,
   opts: SearchOptions,
   people: PrivatePeople | null,
-  author?: string
+  author?: string,
+  light = false,
+  precomputedAuthorIds?: readonly number[]
 ): StoredMessage[] {
-  const authorIds = author === undefined ? [] : db.identity.contactIdsOf(author);
+  const authorIds = precomputedAuthorIds ?? (author === undefined ? [] : db.identity.contactIdsOf(author));
   const rows = db.messages.around(message.sid, {
     ...(opts.sinceMs === undefined ? {} : { since: opts.sinceMs }),
     ...(opts.untilMs === undefined ? {} : { until: opts.untilMs }),
+    ...(light ? { light: true } : {}),
   });
   // A direct reply carries a real relation even when it is hours apart. The
   // source still has to be visible, in the same chat and inside explicit dates.
   if (message.quotedSid !== null) {
-    const quoted = db.messages.get(message.quotedSid);
+    const quoted = db.messages.get(message.quotedSid, light ? { light: true } : undefined);
     if (
       quoted !== null &&
       quoted.chatJid === message.chatJid &&
@@ -80,12 +98,27 @@ export function contextRows(
 /** A message's subject words, each cut to five letters: Romanian and English endings move, the start of a word seldom does. */
 function subjectStems(message: StoredMessage): Set<string> {
   const stems = new Set<string>();
-  for (const word of `${message.text ?? ""}\n${message.transcript ?? ""}\n${message.ocrText ?? ""}\n${message.docText ?? ""}`.match(/[\p{L}\p{N}]+/gu) ?? []) {
-    const folded = foldText(word);
-    if ([...folded].length < 4 || QUERY_STOPWORDS.has(folded) || CHAT_FILLER.has(folded)) continue;
-    stems.add([...folded].slice(0, 5).join(""));
+  const folded = foldText(messageBodyText(message));
+  for (const word of splitFoldedWords(folded)) {
+    if (word.length < 4 || QUERY_STOPWORDS.has(word) || CHAT_FILLER.has(word)) continue;
+    if (hasSurrogate(word)) {
+      const cps = [...word];
+      if (cps.length < 4) continue;
+      stems.add(cps.slice(0, 5).join(""));
+    } else {
+      stems.add(word.length <= 5 ? word : word.slice(0, 5));
+    }
   }
   return stems;
+}
+
+function sharesTwoStems(subject: ReadonlySet<string>, candidate: ReadonlySet<string>): boolean {
+  if (candidate.size < 2) return false;
+  let shared = 0;
+  for (const stem of candidate) {
+    if (subject.has(stem) && ++shared >= 2) return true;
+  }
+  return false;
 }
 
 /**
@@ -102,21 +135,29 @@ export function laterRows(
   people: PrivatePeople | null,
   author?: string,
   candidates?: readonly StoredMessage[],
-  stemsFor: (message: StoredMessage) => Set<string> = subjectStems
+  stemsFor: (message: StoredMessage) => Set<string> = subjectStems,
+  light = false
 ): StoredMessage[] {
   const subject = stemsFor(anchor);
   if (subject.size < 2) return [];
   const authorIds = author === undefined ? [] : db.identity.contactIdsOf(author);
   const shown = new Set(window.map((row) => row.id));
-  return (candidates ?? db.messages.later(anchor.sid, {
+  const pool =
+    candidates ??
+    db.messages.later(anchor.sid, {
       limit: LATER_SCAN,
       ...(opts.sinceMs === undefined ? {} : { since: opts.sinceMs }),
       ...(opts.untilMs === undefined ? {} : { until: opts.untilMs }),
-    }))
-    .filter((row) => !shown.has(row.id) && allowedContext(row, people, authorIds))
-    .filter((row) => [...stemsFor(row)].filter((stem) => subject.has(stem)).length >= 2)
-    .slice(0, LATER_SHOWN)
-    .reverse();
+      ...(light ? { light: true } : {}),
+    });
+  const picked: StoredMessage[] = [];
+  for (const row of pool) {
+    if (shown.has(row.id) || !allowedContext(row, people, authorIds)) continue;
+    if (!sharesTwoStems(subject, stemsFor(row))) continue;
+    picked.push(row);
+    if (picked.length === LATER_SHOWN) break;
+  }
+  return picked.reverse();
 }
 
 /** `laterRows` for the hits whose windows are shown. */
@@ -128,11 +169,26 @@ export function laterOf(
   people: PrivatePeople | null,
   author?: string
 ): Map<number, StoredMessage[]> {
-  const stems = new Map<number, { text: string | null; transcript: string | null; ocrText: string | null; docText: string | null; words: Set<string> }>();
+  const stems = new Map<
+    number,
+    { text: string | null; transcript: string | null; ocrText: string | null; docText: string | null; words: Set<string> }
+  >();
   const stemsFor = (message: StoredMessage): Set<string> => {
     let cached = stems.get(message.id);
-    if (cached === undefined || cached.text !== message.text || cached.transcript !== message.transcript || cached.ocrText !== message.ocrText || cached.docText !== message.docText) {
-      cached = { text: message.text, transcript: message.transcript, ocrText: message.ocrText, docText: message.docText, words: subjectStems(message) };
+    if (
+      cached === undefined ||
+      cached.text !== message.text ||
+      cached.transcript !== message.transcript ||
+      cached.ocrText !== message.ocrText ||
+      cached.docText !== message.docText
+    ) {
+      cached = {
+        text: message.text,
+        transcript: message.transcript,
+        ocrText: message.ocrText,
+        docText: message.docText,
+        words: subjectStems(message),
+      };
       stems.set(message.id, cached);
     }
     return cached.words;
@@ -146,11 +202,14 @@ export function laterOf(
     group.push(hit);
     groups.set(hit.chatJid, group);
   }
-  for (const hits of groups.values()) {
-    if (hits.length < 2) continue;
-    const group = hits.flatMap((hit) => {
-      const anchor = db.messages.get(hit.sid);
-      if (anchor === null) { candidates.set(hit.id, []); return []; }
+  for (const groupHits of groups.values()) {
+    if (groupHits.length < 2) continue;
+    const group = groupHits.flatMap((hit) => {
+      const anchor = db.messages.get(hit.sid, { light: true });
+      if (anchor === null) {
+        candidates.set(hit.id, []);
+        return [];
+      }
       return [{ hit, anchor }];
     });
     if (group.length < 2) continue;
@@ -159,6 +218,7 @@ export function laterOf(
     if (group.some(({ anchor }) => anchor.chatJid !== first.chatJid)) continue;
     const shared = db.messages.later(first.sid, {
       limit: LATER_SCAN,
+      light: true,
       ...(opts.sinceMs === undefined ? {} : { since: opts.sinceMs }),
       ...(opts.untilMs === undefined ? {} : { until: opts.untilMs }),
     });
@@ -168,7 +228,168 @@ export function laterOf(
       if (shared.length < LATER_SCAN || suffix.length === LATER_SCAN) candidates.set(hit.id, suffix);
     }
   }
-  return new Map(shown.map((hit) => [hit.id, laterRows(db, hit, rows.get(hit.id) ?? [hit], opts, people, author, candidates.get(hit.id), stemsFor)]));
+  const lightResult = new Map<number, StoredMessage[]>();
+  const hydrateIds: number[] = [];
+  const seenHydrate = new Set<number>();
+  for (const hit of shown) {
+    const picked = laterRows(db, hit, rows.get(hit.id) ?? [hit], opts, people, author, candidates.get(hit.id), stemsFor, true);
+    lightResult.set(hit.id, picked);
+    for (const row of picked) {
+      if (!seenHydrate.has(row.id)) {
+        seenHydrate.add(row.id);
+        hydrateIds.push(row.id);
+      }
+    }
+  }
+  if (hydrateIds.length === 0) return lightResult;
+  const fullById = new Map(db.messages.byIds(hydrateIds).map((row) => [row.id, row]));
+  for (const [hitId, picked] of lightResult) {
+    if (picked.length === 0) continue;
+    lightResult.set(
+      hitId,
+      picked.flatMap((row) => {
+        const full = fullById.get(row.id);
+        return full === undefined ? [] : [full];
+      })
+    );
+  }
+  return lightResult;
+}
+
+function addExpandedWords(target: Set<string>, foldedText: string): void {
+  const seen = new Set<string>();
+  for (const word of splitFoldedWords(foldedText)) {
+    if (seen.has(word)) continue;
+    seen.add(word);
+    for (const form of inflectionForms(word)) target.add(form);
+  }
+}
+
+function extractEvidenceNames(query: string, knownPersonNames?: ReadonlySet<string>): string[] {
+  const words = [...query.matchAll(WORD_RE)];
+  // Title Case is formatting (excluding ALL-CAPS acronyms), not evidence that every noun is a proper name.
+  if (words.filter((word) => TITLE_CASE_RE.test(word[0])).length > words.length / 2) return [];
+  const names: string[] = [];
+  for (let i = 1; i < words.length; i++) {
+    const raw = words[i]![0];
+    if (!PROPER_NAME_RE.test(raw)) continue;
+    const folded = foldText(raw);
+    if (TEMPORAL_NAMES.has(folded)) continue;
+    if (
+      inflectionForms(folded).some(isFirstName) ||
+      knownPersonNames?.has(folded) === true ||
+      NAME_PREPOSITIONS.has(foldText(words[i - 1]![0]))
+    ) {
+      names.push(folded);
+    }
+  }
+  return names;
+}
+
+/** True when `query` carries mid-sentence proper-name constraints that `namedEvidence` enforces. */
+export function hasNamedEvidence(query: string, knownPersonNames?: ReadonlySet<string>): boolean {
+  return extractEvidenceNames(query, knownPersonNames).length > 0;
+}
+
+/**
+ * Combined single-pass `namedEvidence` + `rankWithContext`: folds each context
+ * window once, caches `identity.displayName` across candidates, and only
+ * computes inflection expansions when needed.
+ */
+export function scoreAndFilterContexts(
+  hits: readonly HybridHit[],
+  query: string,
+  rows: ReadonlyMap<number, StoredMessage[]>,
+  identity: AccountIdentity,
+  knownPersonNames?: ReadonlySet<string>
+): HybridHit[] {
+  const tokens = contentTokens(query);
+  const evidenceNames = extractEvidenceNames(query, knownPersonNames);
+  if (tokens.length < 2 && evidenceNames.length === 0) return [...hits];
+
+  const evidenceForms = evidenceNames.map((name) => inflectionForms(name));
+  const tokenInfos = tokens.length >= 2 ? tokens.map((token) => ({ token, forms: inflectionForms(token) })) : null;
+  const displayCache = new Map<string, string>();
+  const displayOf = (jid: string): string => {
+    let name = displayCache.get(jid);
+    if (name === undefined) {
+      name = identity.displayName(jid);
+      displayCache.set(jid, name);
+    }
+    return name;
+  };
+
+  const kept: Array<{ hit: HybridHit; index: number; rank: number }> = [];
+  for (let index = 0; index < hits.length; index++) {
+    const hit = hits[index]!;
+    const context = rows.get(hit.message.id) ?? [hit.message];
+    const body = context.length === 1 ? messageBodyText(context[0]!) : context.map(messageBodyText).join("\n");
+    const foldedBody = foldText(body);
+
+    let realWords: Set<string> | null = null;
+    let allLabelWords: Set<string> | null = null;
+    const ensureWords = (includeNonRealLabels: boolean): Set<string> => {
+      if (realWords === null) {
+        realWords = new Set<string>();
+        addExpandedWords(realWords, foldedBody);
+        const jids = new Set<string>();
+        for (const m of context) {
+          jids.add(m.chatJid);
+          if (m.senderJid !== null) jids.add(m.senderJid);
+        }
+        const realLabels: string[] = [];
+        const otherLabels: string[] = [];
+        for (const jid of jids) {
+          const name = displayOf(jid);
+          if (isRealName(name)) realLabels.push(name);
+          else if (name !== "") otherLabels.push(name);
+        }
+        if (realLabels.length > 0) addExpandedWords(realWords, foldText(realLabels.join("\n")));
+        if (otherLabels.length > 0) {
+          allLabelWords = new Set<string>();
+          addExpandedWords(allLabelWords, foldText(otherLabels.join("\n")));
+        }
+      }
+      if (!includeNonRealLabels || allLabelWords === null) return realWords;
+      const merged = new Set<string>(realWords);
+      for (const w of allLabelWords) merged.add(w);
+      return merged;
+    };
+
+    if (evidenceForms.length > 0) {
+      const evidenceSet = ensureWords(true);
+      let ok = true;
+      for (const forms of evidenceForms) {
+        if (!forms.some((form) => evidenceSet.has(form))) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+    }
+
+    if (tokenInfos === null) {
+      kept.push({ hit, index, rank: hit.score });
+      continue;
+    }
+
+    let matched = 0;
+    for (const info of tokenInfos) {
+      if (foldedBody.includes(info.token)) {
+        matched++;
+      } else {
+        const wordSet = ensureWords(false);
+        if (info.forms.some((form) => wordSet.has(form))) matched++;
+      }
+    }
+    const rank = hit.score + 0.008 * (matched / tokenInfos.length);
+    kept.push({ hit, index, rank });
+  }
+
+  if (tokenInfos === null) return kept.map((entry) => entry.hit);
+  return kept
+    .sort((a, b) => b.rank - a.rank || a.index - b.index)
+    .map(({ hit, rank }) => ({ ...hit, contextScore: rank }));
 }
 
 /**
@@ -183,22 +404,43 @@ export function rankWithContext(
 ): HybridHit[] {
   const tokens = contentTokens(query);
   if (tokens.length < 2) return [...hits];
+  const tokenInfos = tokens.map((token) => ({ token, forms: inflectionForms(token) }));
+  const displayCache = new Map<string, string>();
   const score = (hit: HybridHit): number => {
     const context = rows.get(hit.message.id) ?? [hit.message];
-    const body = context.map((m) => `${m.text ?? ""}\n${m.transcript ?? ""}\n${m.ocrText ?? ""}\n${m.docText ?? ""}`).join("\n");
+    const body = context.length === 1 ? messageBodyText(context[0]!) : context.map(messageBodyText).join("\n");
     const text = foldText(body);
-    const labelText =
-      identity === undefined
-        ? ""
-        : [...new Set(context.flatMap((m) => [m.chatJid, ...(m.senderJid === null ? [] : [m.senderJid])]))]
-            .map((jid) => identity.displayName(jid))
-            .filter(isRealName)
-            .join("\n");
-    const words = new Set(nameWords(`${body}\n${labelText}`).flatMap(inflectionForms));
-    const coverage =
-      tokens.filter((token) => text.includes(token) || inflectionForms(token).some((form) => words.has(form))).length /
-      tokens.length;
-    return hit.score + 0.008 * coverage;
+    let words: Set<string> | null = null;
+    let matched = 0;
+    for (const info of tokenInfos) {
+      if (text.includes(info.token)) {
+        matched++;
+        continue;
+      }
+      if (words === null) {
+        words = new Set<string>();
+        addExpandedWords(words, text);
+        if (identity !== undefined) {
+          const jids = new Set<string>();
+          for (const m of context) {
+            jids.add(m.chatJid);
+            if (m.senderJid !== null) jids.add(m.senderJid);
+          }
+          const labels: string[] = [];
+          for (const jid of jids) {
+            let name = displayCache.get(jid);
+            if (name === undefined) {
+              name = identity.displayName(jid);
+              displayCache.set(jid, name);
+            }
+            if (isRealName(name)) labels.push(name);
+          }
+          if (labels.length > 0) addExpandedWords(words, foldText(labels.join("\n")));
+        }
+      }
+      if (info.forms.some((form) => words!.has(form))) matched++;
+    }
+    return hit.score + 0.008 * (matched / tokenInfos.length);
   };
   return hits
     .map((hit, index) => ({ hit, index, rank: score(hit) }))
@@ -207,6 +449,53 @@ export function rankWithContext(
 }
 
 const MAX_PERSON_BOOST_CHATS = 5;
+
+interface PersonBoostIndex {
+  identity: AccountIdentity;
+  namesVersion: number;
+  writeVersion: number;
+  wordIndex: Map<string, Array<{ id: number; jid: string }>>;
+}
+
+const personBoostCache = new WeakMap<AccountDb, PersonBoostIndex>();
+
+function getPersonBoostIndex(db: AccountDb, identity: AccountIdentity): PersonBoostIndex {
+  const canCache = !db.readOnly && !db.inTransaction;
+  const namesVersion = db.namesVersion;
+  const writeVersion = db.writeVersion;
+  if (canCache) {
+    const cached = personBoostCache.get(db);
+    if (
+      cached !== undefined &&
+      cached.identity === identity &&
+      cached.namesVersion === namesVersion &&
+      cached.writeVersion === writeVersion
+    ) {
+      return cached;
+    }
+  }
+  const wordIndex = new Map<string, Array<{ id: number; jid: string }>>();
+  for (const chat of db.identity.directChatNames()) {
+    const entry = { id: chat.id, jid: chat.jid };
+    const seenWords = new Set<string>();
+    for (const raw of [...chat.names, identity.displayName(chat.jid)]) {
+      if (!isRealName(raw)) continue;
+      for (const word of nameWords(raw)) {
+        if (seenWords.has(word)) continue;
+        seenWords.add(word);
+        let list = wordIndex.get(word);
+        if (list === undefined) {
+          list = [];
+          wordIndex.set(word, list);
+        }
+        list.push(entry);
+      }
+    }
+  }
+  const next: PersonBoostIndex = { identity, namesVersion, writeVersion, wordIndex };
+  if (canCache) personBoostCache.set(db, next);
+  return next;
+}
 
 /**
  * If a broad query names a person who has 1..MAX_PERSON_BOOST_CHATS direct
@@ -220,27 +509,20 @@ export function extractPersonBoost(
   query: string,
   noCatchup: NoCatchupChats | null
 ): { chats: string[]; strippedQuery: string; names: ReadonlySet<string> } | null {
-  const words = [...query.matchAll(/[\p{L}\p{N}]+/gu)];
+  const words = [...query.matchAll(WORD_RE)];
   if (words.length < 2) return null;
   // Title Case formatting (excluding ALL-CAPS acronyms like UK, DSV) is not a person signal.
-  if (words.filter((word) => /^\p{Lu}\p{Ll}/u.test(word[0])).length > words.length / 2) return null;
+  if (words.filter((word) => TITLE_CASE_RE.test(word[0])).length > words.length / 2) return null;
   const candidates = words
     .map((match, index) => ({ match, index, folded: foldText(match[0]) }))
     .filter(
       ({ match, folded }) =>
-        /^\p{Lu}\p{Ll}{2,}$/u.test(match[0]) && !TEMPORAL_NAMES.has(folded) && !QUERY_STOPWORDS.has(folded)
+        PROPER_NAME_RE.test(match[0]) && !TEMPORAL_NAMES.has(folded) && !QUERY_STOPWORDS.has(folded)
     );
   if (candidates.length === 0) return null;
 
-  const directChats = db.identity
-    .directChatNames()
-    .filter((chat) => noCatchup === null || !noCatchup.chatIds.has(chat.id));
-  if (directChats.length === 0) return null;
-
-  const chatWordSets = directChats.map((chat) => {
-    const labels = [...chat.names, identity.displayName(chat.jid)].filter(isRealName);
-    return { jid: chat.jid, words: new Set(labels.flatMap(nameWords)) };
-  });
+  const { wordIndex } = getPersonBoostIndex(db, identity);
+  if (wordIndex.size === 0) return null;
 
   const matchedChatJids = new Set<string>();
   const matchedIndices = new Set<number>();
@@ -250,9 +532,17 @@ export function extractPersonBoost(
     const forms = inflectionForms(cand.folded);
     const wanted = new Set<string>(forms);
     for (const form of forms) for (const related of diminutivesOf(form)) wanted.add(related);
-    const chatsForWord = chatWordSets.filter(({ words: chatWords }) => [...wanted].some((w) => chatWords.has(w)));
-    if (chatsForWord.length >= 1 && chatsForWord.length <= MAX_PERSON_BOOST_CHATS) {
-      for (const chat of chatsForWord) matchedChatJids.add(chat.jid);
+    const chatsForWord = new Set<string>();
+    for (const w of wanted) {
+      const list = wordIndex.get(w);
+      if (list === undefined) continue;
+      for (const entry of list) {
+        if (noCatchup !== null && noCatchup.chatIds.has(entry.id)) continue;
+        chatsForWord.add(entry.jid);
+      }
+    }
+    if (chatsForWord.size >= 1 && chatsForWord.size <= MAX_PERSON_BOOST_CHATS) {
+      for (const jid of chatsForWord) matchedChatJids.add(jid);
       matchedIndices.add(cand.index);
       matchedNames.add(cand.folded);
     }
@@ -286,27 +576,30 @@ export function namedEvidence(
   identity: AccountIdentity,
   knownPersonNames?: ReadonlySet<string>
 ): HybridHit[] {
-  const words = [...query.matchAll(/[\p{L}\p{N}]+/gu)];
-  // Title Case is formatting (excluding ALL-CAPS acronyms), not evidence that every noun is a proper name.
-  if (words.filter((word) => /^\p{Lu}\p{Ll}/u.test(word[0])).length > words.length / 2) return [...hits];
-  const names = words.filter(
-    (word, i) =>
-      i > 0 &&
-      /^\p{Lu}\p{Ll}{2,}$/u.test(word[0]) &&
-      !TEMPORAL_NAMES.has(foldText(word[0])) &&
-      (inflectionForms(foldText(word[0])).some(isFirstName) ||
-        knownPersonNames?.has(foldText(word[0])) === true ||
-        NAME_PREPOSITIONS.has(foldText(words[i - 1]![0])))
-  );
+  const names = extractEvidenceNames(query, knownPersonNames);
   if (names.length === 0) return [...hits];
+  const nameForms = names.map((name) => inflectionForms(name));
+  const displayCache = new Map<string, string>();
   return hits.filter((hit) => {
     const context = rows.get(hit.message.id) ?? [hit.message];
-    const text = context.map((m) => `${m.text ?? ""}\n${m.transcript ?? ""}\n${m.ocrText ?? ""}\n${m.docText ?? ""}`).join("\n");
-    const labels = new Set(context.flatMap((m) => [m.chatJid, ...(m.senderJid === null ? [] : [m.senderJid])]));
-    const tokens = new Set(
-      nameWords(text + "\n" + [...labels].map((jid) => identity.displayName(jid)).join("\n")).flatMap(inflectionForms)
-    );
-    return names.every((name) => inflectionForms(foldText(name[0])).some((form) => tokens.has(form)));
+    const body = context.length === 1 ? messageBodyText(context[0]!) : context.map(messageBodyText).join("\n");
+    const jids = new Set<string>();
+    for (const m of context) {
+      jids.add(m.chatJid);
+      if (m.senderJid !== null) jids.add(m.senderJid);
+    }
+    const labels: string[] = [];
+    for (const jid of jids) {
+      let name = displayCache.get(jid);
+      if (name === undefined) {
+        name = identity.displayName(jid);
+        displayCache.set(jid, name);
+      }
+      labels.push(name);
+    }
+    const tokens = new Set<string>();
+    addExpandedWords(tokens, foldText(`${body}\n${labels.join("\n")}`));
+    return nameForms.every((forms) => forms.some((form) => tokens.has(form)));
   });
 }
 
@@ -320,15 +613,24 @@ export function renderContexts(
   query = "",
   later: ReadonlyMap<number, StoredMessage[]> = new Map()
 ): SearchContext[] {
+  const queryTokens = query === "" ? [] : contentTokens(query);
   const render = (stored: readonly StoredMessage[]): SearchContext["messages"] =>
     views.viewsOfStored(stored).map((view) => {
       const safe = people === null ? view : withoutPrivateQuote(view, people, author);
       const base = safe.transcript ?? safe.text;
-      const ocrInline = safe.ocr_text === undefined || safe.ocr_text === "" ? "" : safe.ocr_text.replace(/\s*\r?\n\s*/g, " · ").replace(/[ \t]{2,}/g, " ").trim();
-      const docInline = safe.doc_text === undefined || safe.doc_text === "" ? "" : safe.doc_text.replace(/\s*\r?\n\s*/g, " · ").replace(/[ \t]{2,}/g, " ").trim();
-      const extras = [ocrInline !== "" ? `[ocr: ${ocrInline}]` : "", docInline !== "" ? `[doc: ${docInline}]` : ""].filter(Boolean);
-      const text = extras.length > 0 ? `${base} ${extras.join(" ")}` : base;
-      const excerpt = contextExcerpt(text, query);
+      const ocrInline =
+        safe.ocr_text === undefined || safe.ocr_text === ""
+          ? ""
+          : safe.ocr_text.replace(INLINE_NL_RE, " · ").replace(INLINE_SP_RE, " ").trim();
+      const docInline =
+        safe.doc_text === undefined || safe.doc_text === ""
+          ? ""
+          : safe.doc_text.replace(INLINE_NL_RE, " · ").replace(INLINE_SP_RE, " ").trim();
+      let text = base;
+      if (ocrInline !== "" && docInline !== "") text = `${base} [ocr: ${ocrInline}] [doc: ${docInline}]`;
+      else if (ocrInline !== "") text = `${base} [ocr: ${ocrInline}]`;
+      else if (docInline !== "") text = `${base} [doc: ${docInline}]`;
+      const excerpt = contextExcerpt(text, query, queryTokens);
       return {
         message_id: safe.message_id,
         chat_id: safe.chat_id,
@@ -353,26 +655,43 @@ export function renderContexts(
 /** A contiguous source excerpt near the query, keeping its original offset and truncation explicit. */
 export function contextExcerpt(
   text: string,
-  query: string
+  query: string,
+  precomputedTokens?: readonly string[]
 ): { text: string; text_offset?: number; text_truncated?: true } {
   if (text.length <= CONTEXT_TEXT_CHARS) return { text };
-  const tokens = contentTokens(query);
-  const positions: Array<{ at: number; token: string }> = [];
-  for (const word of text.matchAll(/[\p{L}\p{N}]+/gu)) {
+  const tokens = precomputedTokens ?? contentTokens(query);
+  if (tokens.length === 0) return { text: text.slice(0, CONTEXT_TEXT_CHARS), text_truncated: true };
+  const positions: Array<{ at: number; tokenIdx: number }> = [];
+  for (const word of text.matchAll(WORD_RE)) {
     const folded = foldText(word[0]);
-    for (const token of tokens) if (folded.includes(token)) positions.push({ at: word.index, token });
+    for (let t = 0; t < tokens.length; t++) {
+      if (folded.includes(tokens[t]!)) positions.push({ at: word.index, tokenIdx: t });
+    }
     if (positions.length >= 128) break;
   }
   let best = 0;
   let score = 0;
-  for (const position of positions) {
-    const start = Math.max(0, Math.min(text.length - CONTEXT_TEXT_CHARS, position.at - 150));
-    const coverage = new Set(
-      positions.filter((p) => p.at >= start && p.at < start + CONTEXT_TEXT_CHARS).map((p) => p.token)
-    ).size;
-    if (coverage > score) {
-      best = start;
-      score = coverage;
+  if (positions.length > 0) {
+    const counts = new Int32Array(tokens.length);
+    let distinct = 0;
+    let lo = 0;
+    let hi = 0;
+    const maxStart = text.length - CONTEXT_TEXT_CHARS;
+    for (let i = 0; i < positions.length; i++) {
+      const start = Math.max(0, Math.min(maxStart, positions[i]!.at - 150));
+      const end = start + CONTEXT_TEXT_CHARS;
+      while (hi < positions.length && positions[hi]!.at < end) {
+        if (counts[positions[hi]!.tokenIdx]++ === 0) distinct++;
+        hi++;
+      }
+      while (lo < hi && positions[lo]!.at < start) {
+        if (--counts[positions[lo]!.tokenIdx] === 0) distinct--;
+        lo++;
+      }
+      if (distinct > score) {
+        best = start;
+        score = distinct;
+      }
     }
   }
   return {

@@ -1,6 +1,6 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { readLinkedAccount } from "./auth-state.js";
+import { readLinkedAccount } from "./credentials.js";
 import { accountPaths, paths, type AccountPaths, type Config } from "./config.js";
 import { WazapError, asWazapError } from "./errors.js";
 import { normalizeSendRule } from "./send-guard.js";
@@ -326,6 +326,27 @@ function parseAccountsFile(value: unknown, file: string): AccountsFile {
   return { v: 2, default: value.default, accounts };
 }
 
+interface CachedAccountsFile {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  file: AccountsFile;
+}
+const accountsFileCache = new Map<string, CachedAccountsFile>();
+
+function cloneAccountsFile(file: AccountsFile): AccountsFile {
+  return {
+    v: file.v,
+    default: file.default,
+    accounts: file.accounts.map((a) => ({
+      ...a,
+      ...(a.webhook_chats === undefined ? {} : { webhook_chats: [...a.webhook_chats] }),
+      ...(a.send_allow === undefined ? {} : { send_allow: [...a.send_allow] }),
+      ...(a.send_deny === undefined ? {} : { send_deny: [...a.send_deny] }),
+    })),
+  };
+}
+
 export class AccountRegistry {
   private constructor(
     readonly dataDir: string,
@@ -340,10 +361,23 @@ export class AccountRegistry {
    */
   static load(dataDir: string): AccountRegistry {
     const file = paths(dataDir).accountsFile;
+    let st: { mtimeMs: number; size: number; ino: number };
+    try {
+      st = statSync(file);
+    } catch (err) {
+      accountsFileCache.delete(file);
+      if (isEnoent(err) && !existsSync(`${file}.required`)) return new AccountRegistry(dataDir, synthesizedDefault());
+      throw new WazapError("INVALID_ID", "Account policy is missing or unreadable; refusing unrestricted defaults.", FIX_MISSING_POLICY);
+    }
+    const cached = accountsFileCache.get(file);
+    if (cached !== undefined && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino) {
+      return new AccountRegistry(dataDir, cloneAccountsFile(cached.file));
+    }
     let text: string;
     try {
       text = readFileSync(file, "utf8");
     } catch (err) {
+      accountsFileCache.delete(file);
       if (isEnoent(err) && !existsSync(`${file}.required`)) return new AccountRegistry(dataDir, synthesizedDefault());
       throw new WazapError("INVALID_ID", "Account policy is missing or unreadable; refusing unrestricted defaults.", FIX_MISSING_POLICY);
     }
@@ -351,9 +385,13 @@ export class AccountRegistry {
     try {
       parsed = JSON.parse(text);
     } catch {
+      accountsFileCache.delete(file);
       throw new WazapError("INVALID_ID", `Could not read ${file}.`, FIX_POLICY);
     }
-    return new AccountRegistry(dataDir, parseAccountsFile(parsed, file));
+    const validated = parseAccountsFile(parsed, file);
+    if (accountsFileCache.size >= 64) accountsFileCache.clear();
+    accountsFileCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino, file: validated });
+    return new AccountRegistry(dataDir, cloneAccountsFile(validated));
   }
 
   save(): void {
@@ -572,6 +610,7 @@ export class AccountRegistry {
     const file = paths(this.dataDir).accountsFile;
     // Seal existence before publication; loss must not bootstrap open rules.
     this.markRequired(file);
+    accountsFileCache.delete(file);
     writeJsonFile(file, next);
     this.file = next;
   }

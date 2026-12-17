@@ -3,17 +3,26 @@
  * peak-scaled int8 Apple Vision embeddings per image message and scores queries
  * against an in-memory cache invalidated on any write or delete.
  */
-import type { Connection } from "./connection.js";
+import { sqlLimit, type Connection } from "./connection.js";
 import type { Messages } from "./messages.js";
 import { VISIBLE } from "./rows.js";
 import type { Search } from "./search.js";
 import type { MessageFilter, StoredMessage } from "./types.js";
 import {
-  hamming64,
+  hamming64Pair,
   int8Cosine,
   int8Norm,
-  parseHex64,
+  parseHex64Pair,
   scoreVisualCandidate,
+  VISUAL_AUTO_MIN_SIMILARITY,
+  VISUAL_EXACT_FULL_COS,
+  VISUAL_EXACT_MAX_HAMMING,
+  VISUAL_EXACT_MIN_FULL_COS,
+  VISUAL_EXACT_WIDE_HAMMING,
+  VISUAL_EXACT_WIDE_MIN_FULL_COS,
+  VISUAL_FULL_WEIGHT,
+  VISUAL_ANIMAL_WEIGHT,
+  VISUAL_SIMILAR_MIN_SIMILARITY,
   type VisualSearchMode,
 } from "../visual.js";
 
@@ -73,7 +82,9 @@ export interface VisualDbHit {
 
 interface CachedRow {
   messageId: number;
-  dhash: bigint | null;
+  hasDhash: boolean;
+  dhashHi: number;
+  dhashLo: number;
   fullVec: Int8Array;
   fullNorm: number;
   animalVec: Int8Array | null;
@@ -99,7 +110,7 @@ function round4(n: number): number {
 }
 
 export class VisualIndex {
-  private cache: { model: string; count: number; latest: number; ids: number; rows: CachedRow[] } | null = null;
+  private cache: { model: string; dataVersion: number; count: number; latest: number; rows: CachedRow[] } | null = null;
 
   constructor(
     private readonly c: Connection,
@@ -113,10 +124,10 @@ export class VisualIndex {
 
   /** Whether a message already has a valid (dims > 0) visual row for `model` at equal or better quality (`original`/`opened` beats `preview`). */
   has(sid: string, model: string, sourceKind: VisualSourceKind = "original"): boolean {
-    const msg = this.messages.get(sid);
+    const msg = this.messages.get(sid, { light: true });
     if (msg === null) return false;
     const row = this.c.get<{ source_kind: string; dims: number }>(
-      "SELECT source_kind, dims FROM media_visual WHERE message_id = ? AND model = ?",
+      "SELECT source_kind, dims FROM media_visual WHERE message_id = ?+0 AND model = ?||''",
       msg.id,
       model
     );
@@ -137,12 +148,12 @@ export class VisualIndex {
       const now = this.c.now();
       let count = 0;
       for (const entry of entries) {
-        const msg = this.messages.get(entry.sid);
+        const msg = this.messages.get(entry.sid, { light: true });
         if (msg === null || msg.type !== "image") continue;
         // Never downgrade an original/opened visual row to a preview thumbnail.
         if (entry.sourceKind === "preview") {
           const existing = this.c.get<{ source_kind: string }>(
-            "SELECT source_kind FROM media_visual WHERE message_id = ? AND model = ?",
+            "SELECT source_kind FROM media_visual WHERE message_id = ?+0 AND model = ?||''",
             msg.id,
             entry.model
           );
@@ -194,8 +205,8 @@ export class VisualIndex {
        CROSS JOIN messages m ON m.id = md.message_id
        CROSS JOIN chats c ON c.id = m.chat_id
        LEFT JOIN chats ck ON ck.id = c.merged_into
-       LEFT JOIN media_visual mv ON mv.message_id = m.id AND mv.model = ?
-       WHERE m.type = 'image' AND ${VISIBLE} AND m.id < ?
+       LEFT JOIN media_visual mv ON mv.message_id = m.id AND mv.model = ?||''
+       WHERE m.type = 'image' AND ${VISIBLE} AND md.message_id < ?+0
          AND (
            (md.kind = 'original' AND (mv.message_id IS NULL OR mv.source_kind = 'preview'))
            OR (
@@ -204,11 +215,10 @@ export class VisualIndex {
              AND NOT EXISTS (SELECT 1 FROM media mo WHERE mo.message_id = m.id AND mo.kind = 'original')
            )
          )
-       ORDER BY m.id DESC LIMIT ?`,
+       ORDER BY md.message_id DESC LIMIT ${sqlLimit(cap)}`,
       model,
       this.c.now(),
-      before ?? NO_UPPER_BOUND,
-      cap
+      before ?? NO_UPPER_BOUND
     );
   }
 
@@ -220,91 +230,93 @@ export class VisualIndex {
         this.c.get<{ model: string }>("SELECT model FROM media_visual WHERE dims > 0 ORDER BY updated_at DESC LIMIT 1")?.model ?? "";
     }
     const now = this.c.now();
-    const totalLocalImages = this.c.get<{ n: number }>(
-      `SELECT count(DISTINCT m.id) AS n
+    const visCounts = this.c.get<{ indexed: number; skipped: number }>(
+      `SELECT coalesce(sum(CASE WHEN mv.dims > 0 THEN 1 ELSE 0 END), 0) AS indexed,
+              coalesce(sum(CASE WHEN mv.dims = 0 THEN 1 ELSE 0 END), 0) AS skipped
+       FROM media_visual mv
+       CROSS JOIN messages m ON m.id = mv.message_id
+       CROSS JOIN chats c ON c.id = m.chat_id
+       WHERE (?||'' = '' OR mv.model = ?||'') AND ${VISIBLE}`,
+      resolvedModel,
+      resolvedModel,
+      now
+    )!;
+    const mediaCounts = this.c.get<{ total: number; pending: number }>(
+      `SELECT count(DISTINCT m.id) AS total,
+              count(DISTINCT CASE
+                WHEN mv.message_id IS NULL OR (md.kind = 'original' AND mv.source_kind = 'preview')
+                THEN m.id
+              END) AS pending
        FROM media md
        CROSS JOIN messages m ON m.id = md.message_id
        CROSS JOIN chats c ON c.id = m.chat_id
+       LEFT JOIN media_visual mv ON mv.message_id = m.id AND (?||'' = '' OR mv.model = ?||'')
        WHERE md.kind IN ('original', 'preview') AND m.type = 'image' AND ${VISIBLE}`,
-      now
-    )!.n;
-    const indexed = this.c.get<{ n: number }>(
-      `SELECT count(*) AS n
-       FROM media_visual mv
-       CROSS JOIN messages m ON m.id = mv.message_id
-       CROSS JOIN chats c ON c.id = m.chat_id
-       WHERE mv.dims > 0 AND (? = '' OR mv.model = ?) AND ${VISIBLE}`,
       resolvedModel,
       resolvedModel,
       now
-    )!.n;
-    const skipped = this.c.get<{ n: number }>(
-      `SELECT count(*) AS n
-       FROM media_visual mv
-       CROSS JOIN messages m ON m.id = mv.message_id
-       CROSS JOIN chats c ON c.id = m.chat_id
-       WHERE mv.dims = 0 AND (? = '' OR mv.model = ?) AND ${VISIBLE}`,
-      resolvedModel,
-      resolvedModel,
-      now
-    )!.n;
-    const pending = this.c.get<{ n: number }>(
-      `SELECT count(DISTINCT m.id) AS n
-       FROM media md
-       CROSS JOIN messages m ON m.id = md.message_id
-       CROSS JOIN chats c ON c.id = m.chat_id
-       LEFT JOIN media_visual mv ON mv.message_id = m.id AND (? = '' OR mv.model = ?)
-       WHERE md.kind IN ('original', 'preview') AND m.type = 'image' AND ${VISIBLE}
-         AND (
-           mv.message_id IS NULL
-           OR (md.kind = 'original' AND mv.source_kind = 'preview')
-         )`,
-      resolvedModel,
-      resolvedModel,
-      now
-    )!.n;
-    return { model: resolvedModel, indexed, skipped, pending, totalLocalImages };
+    )!;
+    return {
+      model: resolvedModel,
+      indexed: visCounts.indexed,
+      skipped: visCounts.skipped,
+      pending: mediaCounts.pending,
+      totalLocalImages: mediaCounts.total,
+    };
   }
 
   private loadCache(model: string): CachedRow[] {
-    // The sum of message ids changes when a chat fold moves a row to another message, which keeps count and times.
-    const sig = this.c.get<{ n: number; latest: number; ids: number }>(
-      "SELECT count(*) AS n, coalesce(max(updated_at), 0) AS latest, coalesce(sum(message_id), 0) AS ids FROM media_visual WHERE model = ? AND dims > 0",
-      model
-    )!;
-    if (
-      this.cache !== null &&
-      this.cache.model === model &&
-      this.cache.count === sig.n &&
-      this.cache.latest === sig.latest &&
-      this.cache.ids === sig.ids
-    ) {
-      return this.cache.rows;
-    }
-    const rawRows = this.c.all<{
-      message_id: number;
-      dhash: string;
-      full_vec: Uint8Array;
-      animal_vec: Uint8Array | null;
-      source_kind: string;
-    }>("SELECT message_id, dhash, full_vec, animal_vec, source_kind FROM media_visual WHERE model = ? AND dims > 0", model);
-    const rows: CachedRow[] = [];
-    for (const row of rawRows) {
-      if (row.full_vec.byteLength === 0) continue;
-      const fullVec = asInt8(row.full_vec);
-      const animalVec = row.animal_vec !== null && row.animal_vec.byteLength === fullVec.length ? asInt8(row.animal_vec) : null;
-      rows.push({
-        messageId: row.message_id,
-        dhash: parseHex64(row.dhash),
-        fullVec,
-        fullNorm: int8Norm(fullVec),
-        animalVec,
-        animalNorm: animalVec === null ? 0 : int8Norm(animalVec),
-        sourceKind: (row.source_kind === "preview" || row.source_kind === "opened" ? row.source_kind : "original"),
-      });
-    }
-    this.cache = { model, count: sig.n, latest: sig.latest, ids: sig.ids, rows };
-    return rows;
+    const readRows = (): CachedRow[] => {
+      const rawRows = this.c.all<{
+        message_id: number;
+        dhash: string;
+        full_vec: Uint8Array;
+        animal_vec: Uint8Array | null;
+        source_kind: string;
+      }>("SELECT message_id, dhash, full_vec, animal_vec, source_kind FROM media_visual WHERE model = ?||'' AND dims > 0", model);
+      const rows: CachedRow[] = [];
+      for (const row of rawRows) {
+        if (row.full_vec.byteLength === 0) continue;
+        const fullVec = asInt8(row.full_vec);
+        const animalVec = row.animal_vec !== null && row.animal_vec.byteLength === fullVec.length ? asInt8(row.animal_vec) : null;
+        const pair = parseHex64Pair(row.dhash);
+        rows.push({
+          messageId: row.message_id,
+          hasDhash: pair !== null,
+          dhashHi: pair === null ? 0 : pair[0],
+          dhashLo: pair === null ? 0 : pair[1],
+          fullVec,
+          fullNorm: int8Norm(fullVec),
+          animalVec,
+          animalNorm: animalVec === null ? 0 : int8Norm(animalVec),
+          sourceKind: row.source_kind === "preview" || row.source_kind === "opened" ? row.source_kind : "original",
+        });
+      }
+      return rows;
+    };
+    this.c.assertOpen();
+    if (this.c.db.isTransaction) return readRows();
+    // Read signature, data_version, and rows in one snapshot so separate connections
+    // never reuse stale cache across external commits or split-snapshot reads.
+    return this.c.read(() => {
+      const sig = this.c.get<{ n: number; latest: number }>(
+        "SELECT count(*) AS n, coalesce(max(updated_at), 0) AS latest FROM media_visual WHERE model = ?||''",
+        model
+      )!;
+      const dataVersion = this.c.get<{ data_version: number }>("PRAGMA data_version")!.data_version;
+      if (
+        this.cache !== null &&
+        this.cache.model === model &&
+        this.cache.dataVersion === dataVersion &&
+        this.cache.count === sig.n &&
+        this.cache.latest === sig.latest
+      ) {
+        return this.cache.rows;
+      }
+      const rows = readRows();
+      this.cache = { model, dataVersion, count: sig.n, latest: sig.latest, rows };
+      return rows;
+    });
   }
 
   /** Searches indexed images matching `input` under standard visibility and scope filters. */
@@ -318,29 +330,32 @@ export class VisualIndex {
 
     // Resolve visible & filter-matching message IDs in one indexed query so tombstones,
     // expired messages, clear barriers, chat/from/tag filters, and folded chats are respected.
-    const visibleIds = new Set<number>(
-      this.c
-        .all<{ id: number }>(
-          `SELECT mv.message_id AS id
-           FROM media_visual mv
-           CROSS JOIN messages m ON m.id = mv.message_id
-           CROSS JOIN chats c ON c.id = m.chat_id
-           WHERE mv.model = ? AND mv.dims > 0 AND ${filter.where}`,
-          input.model,
-          ...filter.params
-        )
-        .map((r) => r.id)
-    );
+    const visibleIds = new Set<number>();
+    for (const r of this.c
+      .arrayStmt(
+        `SELECT mv.message_id
+         FROM media_visual mv
+         CROSS JOIN messages m ON m.id = mv.message_id
+         CROSS JOIN chats c ON c.id = m.chat_id
+         WHERE mv.model = ?||'' AND mv.dims > 0 AND m.id >= ?+0 AND m.id < ?+0 AND ${filter.where}`
+      )
+      .iterate(input.model, filter.lower, filter.upper, ...filter.params) as Iterable<unknown[]>) {
+      visibleIds.add(r[0] as number);
+    }
     if (visibleIds.size === 0) return [];
 
-    const qHashes: bigint[] = [];
-    const seenHash = new Set<bigint>();
+    const qHi: number[] = [];
+    const qLo: number[] = [];
+    const seenHash = new Set<string>();
     const addHash = (hex: string | undefined): void => {
       if (hex === undefined) return;
-      const parsed = parseHex64(hex);
-      if (parsed !== null && !seenHash.has(parsed)) {
-        seenHash.add(parsed);
-        qHashes.push(parsed);
+      const parsed = parseHex64Pair(hex);
+      if (parsed === null) return;
+      const key = `${parsed[0]}:${parsed[1]}`;
+      if (!seenHash.has(key)) {
+        seenHash.add(key);
+        qHi.push(parsed[0]);
+        qLo.push(parsed[1]);
       }
     };
     addHash(input.dhash);
@@ -351,6 +366,9 @@ export class VisualIndex {
     const qFullNorm = int8Norm(input.fullVec);
     const hasQAnimal = input.animalVec !== undefined && input.animalVec.length === input.fullVec.length;
     const qAnimalNorm = hasQAnimal ? int8Norm(input.animalVec!) : 0;
+    const mode = input.mode;
+    const simFloor = mode === "similar" ? VISUAL_SIMILAR_MIN_SIMILARITY : VISUAL_AUTO_MIN_SIMILARITY;
+    const minFullForAnimal = (simFloor - VISUAL_ANIMAL_WEIGHT) / VISUAL_FULL_WEIGHT;
 
     const scored: Array<{
       messageId: number;
@@ -363,21 +381,31 @@ export class VisualIndex {
       rankScore: number;
     }> = [];
 
+    const qHashLen = qHi.length;
     for (const row of rows) {
       if (!visibleIds.has(row.messageId) || row.fullVec.length !== input.fullVec.length) continue;
       let minHam = 64;
-      if (row.dhash !== null && qHashes.length > 0) {
-        for (const qh of qHashes) {
-          const d = hamming64(row.dhash, qh);
-          if (d < minHam) minHam = d;
+      if (row.hasDhash && qHashLen > 0) {
+        for (let h = 0; h < qHashLen; h++) {
+          const d = hamming64Pair(row.dhashHi, row.dhashLo, qHi[h]!, qLo[h]!);
+          if (d < minHam) {
+            minHam = d;
+            if (minHam === 0) break;
+          }
         }
       }
       const fullSim = int8Cosine(input.fullVec, qFullNorm, row.fullVec, row.fullNorm);
+      const isExact =
+        (minHam <= VISUAL_EXACT_MAX_HAMMING && fullSim >= VISUAL_EXACT_MIN_FULL_COS) ||
+        fullSim >= VISUAL_EXACT_FULL_COS ||
+        (minHam <= VISUAL_EXACT_WIDE_HAMMING && fullSim >= VISUAL_EXACT_WIDE_MIN_FULL_COS);
+      // Skip animal vector dot product when the candidate cannot qualify even with animalSim = 1.0.
+      if (!isExact && (mode === "exact" || fullSim < minFullForAnimal - 1e-9)) continue;
       const animalSim =
         hasQAnimal && row.animalVec !== null && row.animalNorm > 0
           ? int8Cosine(input.animalVec!, qAnimalNorm, row.animalVec, row.animalNorm)
           : undefined;
-      const res = scoreVisualCandidate(input.mode, minHam, fullSim, animalSim, hasQAnimal);
+      const res = scoreVisualCandidate(mode, minHam, fullSim, animalSim, hasQAnimal);
       if (res === null) continue;
       scored.push({
         messageId: row.messageId,

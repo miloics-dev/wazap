@@ -773,6 +773,29 @@ export class WebhookSink {
   private readonly post: WebhookFetch;
   private readonly retryDelays: readonly number[];
   private readonly account?: WebhookAccount;
+  private cachedSettings: {
+    envFlag: string | undefined;
+    envUrl: string | undefined;
+    envSecret: string | undefined;
+    envEvents: string | undefined;
+    envAuth: string | undefined;
+    envChatsHas: boolean;
+    envChats: string | undefined;
+    envTag: string | undefined;
+    envCoalesceHas: boolean;
+    envCoalesce: string | undefined;
+    envRetry401: string | undefined;
+    accUrl: string | undefined;
+    accSecret: string | undefined;
+    accEvents: string | undefined;
+    accAuth: string | undefined;
+    accChats: readonly string[] | undefined;
+    accChatsLen: number;
+    accTag: string | undefined;
+    accCoalesce: number | undefined;
+    accRetry401: boolean | undefined;
+    value: WebhookSettings;
+  } | null = null;
 
   constructor(
     private readonly env: NodeJS.ProcessEnv = process.env,
@@ -784,20 +807,91 @@ export class WebhookSink {
   }
 
   settings(): WebhookSettings {
+    const env = this.env;
     const account = this.account;
+    const envFlag = env.WAZAP_WEBHOOK;
+    const envUrl = env.WAZAP_WEBHOOK_URL;
+    const envSecret = env.WAZAP_WEBHOOK_SECRET;
+    const envEvents = env.WAZAP_WEBHOOK_EVENTS;
+    const envAuth = env.WAZAP_WEBHOOK_AUTH;
+    const envChatsHas = Object.prototype.hasOwnProperty.call(env, "WAZAP_WEBHOOK_CHATS");
+    const envChats = env.WAZAP_WEBHOOK_CHATS;
+    const envTag = env.WAZAP_WEBHOOK_TAG;
+    const envCoalesceHas = Object.prototype.hasOwnProperty.call(env, "WAZAP_WEBHOOK_COALESCE");
+    const envCoalesce = env.WAZAP_WEBHOOK_COALESCE;
+    const envRetry401 = env.WAZAP_WEBHOOK_RETRY_401;
+    const accUrl = account?.webhook_url;
+    const accSecret = account?.webhook_secret;
+    const accEvents = account?.webhook_events;
+    const accAuth = account?.webhook_auth;
+    const accChats = account?.webhook_chats;
+    const accChatsLen = accChats?.length ?? -1;
+    const accTag = account?.webhook_tag;
+    const accCoalesce = account?.webhook_coalesce;
+    const accRetry401 = account?.webhook_retry_401;
+    const c = this.cachedSettings;
+    if (
+      c !== null &&
+      c.envFlag === envFlag &&
+      c.envUrl === envUrl &&
+      c.envSecret === envSecret &&
+      c.envEvents === envEvents &&
+      c.envAuth === envAuth &&
+      c.envChatsHas === envChatsHas &&
+      c.envChats === envChats &&
+      c.envTag === envTag &&
+      c.envCoalesceHas === envCoalesceHas &&
+      c.envCoalesce === envCoalesce &&
+      c.envRetry401 === envRetry401 &&
+      c.accUrl === accUrl &&
+      c.accSecret === accSecret &&
+      c.accEvents === accEvents &&
+      c.accAuth === accAuth &&
+      c.accChats === accChats &&
+      c.accChatsLen === accChatsLen &&
+      c.accTag === accTag &&
+      c.accCoalesce === accCoalesce &&
+      c.accRetry401 === accRetry401
+    ) {
+      return c.value;
+    }
     const override: WebhookOverride = {
-      url: account?.webhook_url,
-      secret: account?.webhook_secret,
-      events: account?.webhook_events,
-      auth: account?.webhook_auth,
+      url: accUrl,
+      secret: accSecret,
+      events: accEvents,
+      auth: accAuth,
     };
     // Chats and tag are one filter: setting either replaces the global list and tag together.
-    if (account?.webhook_chats !== undefined || account?.webhook_tag !== undefined) {
-      override.filter = { chats: account.webhook_chats ?? [], tag: account.webhook_tag ?? null };
+    if (accChats !== undefined || accTag !== undefined) {
+      override.filter = { chats: accChats ? [...accChats] : [], tag: accTag ?? null };
     }
-    if (account?.webhook_coalesce !== undefined) override.coalesce = account.webhook_coalesce;
-    if (account?.webhook_retry_401 !== undefined) override.retryUnauthorized = account.webhook_retry_401;
-    return readWebhookSettings(this.env, override);
+    if (accCoalesce !== undefined) override.coalesce = accCoalesce;
+    if (accRetry401 !== undefined) override.retryUnauthorized = accRetry401;
+    const value = readWebhookSettings(env, override);
+    this.cachedSettings = {
+      envFlag,
+      envUrl,
+      envSecret,
+      envEvents,
+      envAuth,
+      envChatsHas,
+      envChats,
+      envTag,
+      envCoalesceHas,
+      envCoalesce,
+      envRetry401,
+      accUrl,
+      accSecret,
+      accEvents,
+      accAuth,
+      accChats,
+      accChatsLen,
+      accTag,
+      accCoalesce,
+      accRetry401,
+      value,
+    };
+    return value;
   }
 
   /** The status block; `delivery` is what the account database says about the outbox. */

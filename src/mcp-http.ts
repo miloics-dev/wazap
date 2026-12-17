@@ -180,6 +180,10 @@ async function streamPlain(reader: Reader, res: ServerResponse, gone: () => bool
   if (!gone()) res.end();
 }
 
+function viewOf(bytes: Uint8Array): Buffer {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
 async function streamCompressed(reader: Reader, res: ServerResponse, gone: () => boolean): Promise<void> {
   const held: Buffer[] = [];
   let size = 0;
@@ -193,36 +197,57 @@ async function streamCompressed(reader: Reader, res: ServerResponse, gone: () =>
       ended = true;
       break;
     }
-    held.push(Buffer.from(next.value));
+    held.push(viewOf(next.value));
     size += next.value.byteLength;
     read = reader.read();
-    if (size >= COMPRESS_MIN_BYTES) break;
+    if (size >= COMPRESS_MIN_BYTES) {
+      // Single-event MCP responses already have EOF queued on the next read:
+      // peek briefly so they use gzipWhole + Content-Length instead of a streaming Gzip + SYNC_FLUSH.
+      const tail = await within(read, Math.max(1, Math.min(2, deadline - Date.now())));
+      if (tail !== undefined) {
+        if (tail.done) {
+          ended = true;
+        } else {
+          held.push(viewOf(tail.value));
+          size += tail.value.byteLength;
+          read = reader.read();
+        }
+      }
+      break;
+    }
   }
   if (gone()) return;
   if (ended) {
-    await endWith(res, Buffer.concat(held), true);
+    await endWith(res, held.length === 1 ? held[0]! : Buffer.concat(held, size), true);
     return;
   }
   res.setHeader("Content-Encoding", "gzip");
   res.flushHeaders();
-  const gzip = gzipStream();
-  gzip.on("error", () => res.destroy());
-  // A client that stopped reading and then left would otherwise strand the
-  // encoder, and the answer inside it, for good: the pipe only unpipes from a
-  // closed response, and the encoder never drains. After a finished answer
-  // this destroys an encoder that has nothing left to give.
-  res.once("close", () => gzip.destroy());
-  gzip.pipe(res);
-  const over = (): boolean => gone() || gzip.destroyed;
+  let gzip: ReturnType<typeof gzipStream> | null = null;
+  const ensureGzip = (): ReturnType<typeof gzipStream> => {
+    if (gzip !== null) return gzip;
+    const stream = gzipStream();
+    stream.on("error", () => res.destroy());
+    // A client that stopped reading and then left would otherwise strand the
+    // encoder, and the answer inside it, for good: the pipe only unpipes from a
+    // closed response, and the encoder never drains. After a finished answer
+    // this destroys an encoder that has nothing left to give.
+    res.once("close", () => stream.destroy());
+    stream.pipe(res);
+    gzip = stream;
+    return stream;
+  };
+  const over = (): boolean => gone() || (gzip !== null && gzip.destroyed);
   // Each event leaves compressed at once: a sync flush after every chunk the
   // transport writes, keep-alive comments included.
   const send = async (chunk: Buffer): Promise<void> => {
-    if (!gzip.write(chunk)) await drained(gzip);
-    if (gzip.destroyed) return;
+    const stream = ensureGzip();
+    if (!stream.write(chunk)) await drained(stream);
+    if (stream.destroyed) return;
     await new Promise<void>((resolve) => {
-      gzip.once("close", resolve);
-      gzip.flush(SYNC_FLUSH, () => {
-        gzip.off("close", resolve);
+      stream.once("close", resolve);
+      stream.flush(SYNC_FLUSH, () => {
+        stream.off("close", resolve);
         resolve();
       });
     });
@@ -234,11 +259,16 @@ async function streamCompressed(reader: Reader, res: ServerResponse, gone: () =>
   while (!over()) {
     const next = await read;
     if (next.done || over()) break;
-    await send(Buffer.from(next.value));
+    await send(viewOf(next.value));
     read = reader.read();
   }
-  if (over()) gzip.destroy();
-  else gzip.end();
+  const activeGzip = gzip as ReturnType<typeof gzipStream> | null;
+  if (activeGzip !== null) {
+    if (over()) activeGzip.destroy();
+    else activeGzip.end();
+  } else if (!gone()) {
+    res.end(await gzipWhole(Buffer.alloc(0)));
+  }
 }
 
 /** The read, or undefined once `ms` passes first. */

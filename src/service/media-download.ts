@@ -85,7 +85,7 @@ export async function downloadToMemory(
     stream?.destroy(cancelled);
   };
   const total = setTimeout(() => stop("total"), totalMs);
-  let idle = setTimeout(() => stop("idle"), idleMs);
+  const idle = setTimeout(() => stop("idle"), idleMs);
   if (signal?.aborted) cancel();
   else signal?.addEventListener("abort", cancel, { once: true });
   try {
@@ -98,8 +98,7 @@ export async function downloadToMemory(
     const chunks: Buffer[] = [];
     let bytes = 0;
     for await (const chunk of stream) {
-      clearTimeout(idle);
-      idle = setTimeout(() => stop("idle"), idleMs);
+      idle.refresh();
       source.stillThere();
       const piece = chunk as Buffer;
       if (bytes + piece.length > cap) {

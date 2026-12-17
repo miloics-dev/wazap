@@ -14,7 +14,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { WazapError } from "./errors.js";
-import { clockLabel } from "./messages.js";
+import { clockLabel } from "./format.js";
 import type { ContentBlock } from "./tool-runtime.js";
 import type { MediaRendition, OpenedMedia, PageRange } from "./wa-types.js";
 

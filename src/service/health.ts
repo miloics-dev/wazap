@@ -14,7 +14,7 @@
  */
 
 import { WazapError } from "../errors.js";
-import { isoWithOffset } from "../messages.js";
+import { isoWithOffset } from "../format.js";
 import type { HealthInfo, HealthState, NewChatCapStatus } from "../wa-types.js";
 
 /** How a close is handled. */

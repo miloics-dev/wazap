@@ -90,7 +90,7 @@ export { foldText, DEFAULT_SCAN_CAP, DEFAULT_TRIGRAM_CAP } from "./search.js";
 export { contentHash, hybridTokens, hybridWords, int8Similarity, quantizeVector, unitVector, RRF_K } from "./vectors.js";
 export { isSqliteExperimentalWarning } from "./sqlite.js";
 export type { ContentHasher, FlagDetector, MessageRefRow, RecentExchangeItem, ScrubQuote } from "./messages.js";
-export { messageStyle, styleOf, type MessageStyle, type StyleStats } from "./style.js";
+export { messageStyle, styleOf, detectMessageLanguage, type MessageStyle, type StyleStats } from "./style.js";
 export { FLAGS_BACKFILL_META, FLAGS_BACKFILL_WINDOW_MS } from "./messages.js";
 export { MESSAGE_FLAGS } from "./types.js";
 export type { CatchupAdvance, CatchupMark, CatchupMarks } from "./catchup.js";
@@ -210,7 +210,7 @@ export class AccountDb {
     this.catchup = new CatchupMarks(connection);
     this.digest = new Digest(connection);
     this.contacts = new Contacts(connection, options.leftGroup ?? null);
-    this.merger = new Merger(connection, this.identity, this.messages);
+    this.merger = new Merger(connection, this.identity, this.messages, () => this.visual.invalidateCache());
   }
 
   /** Opens (creating and migrating when writable) the database at `path`. */
@@ -242,9 +242,18 @@ export class AccountDb {
     return this.connection.isOpen;
   }
 
+  get inTransaction(): boolean {
+    return this.connection.isOpen && this.connection.db.isTransaction;
+  }
+
   /** Moves whenever a write may have changed what a jid is named, noted or tagged as (see Connection.namesVersion). */
   get namesVersion(): number {
     return this.connection.namesVersion;
+  }
+
+  /** Moves whenever this connection commits a write (see Connection.writeVersion). */
+  get writeVersion(): number {
+    return this.connection.writeVersion;
   }
 
   settings(): ConnectionSettings {
@@ -312,6 +321,7 @@ export class AccountDb {
         // The command itself counts as one change; anything more means it wrote pages.
         return this.connection.get<{ n: number }>("SELECT total_changes() AS n")!.n - before > 1;
       });
+      this.connection.assertOpen();
       this.connection.db.exec("PRAGMA optimize");
       return { steps };
     });
@@ -398,23 +408,24 @@ export class AccountDb {
   }
 
   /**
-   * Whole-account counts for status, off indexes: rows a stored clear barrier
-   * already hides are not messages any more, even before their purge ran.
+   * Whole-account counts for status, off indexes and denormalized chat
+   * visible counts: O(chats) instead of scanning every message row.
    */
   counts(): Counts {
-    const row = this.connection.get<Counts & { total: number; hidden: number }>(
-      `SELECT (SELECT count(*) FROM messages) AS total,
+    const row = this.connection.get<Counts>(
+      `SELECT c.messages,
               (SELECT count(*) FROM messages INDEXED BY messages_tombstones WHERE deleted_at IS NOT NULL) AS tombstones,
-              (SELECT count(*) FROM chats c CROSS JOIN messages m ON m.chat_id = c.id
-                 AND m.id < ((c.cleared_through_ts / 1000) + 1) * 1048576 AND m.ts <= c.cleared_through_ts
-                 AND m.deleted_at IS NULL
-               WHERE c.cleared_through_ts IS NOT NULL) AS hidden,
-              (SELECT count(*) FROM chats WHERE merged_into IS NULL) AS chats,
+              c.chats,
               (SELECT count(*) FROM contacts WHERE merged_into IS NULL) AS contacts,
-              (SELECT count(*) FROM embeddings) AS embeddings`
+              (SELECT count(*) FROM embeddings INDEXED BY embeddings_model) AS embeddings
+       FROM (
+         SELECT coalesce(sum(visible), 0) AS messages,
+                coalesce(sum(CASE WHEN merged_into IS NULL THEN 1 ELSE 0 END), 0) AS chats
+         FROM chats
+       ) c`
     )!;
     return {
-      messages: row.total - row.tombstones - row.hidden,
+      messages: row.messages,
       tombstones: row.tombstones,
       chats: row.chats,
       contacts: row.contacts,

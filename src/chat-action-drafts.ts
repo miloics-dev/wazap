@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { describeTarget, DRAFT_TTL_MS } from "./drafts.js";
 import { WazapError } from "./errors.js";
 import type { ToolArgs, ToolCtx } from "./tool-runtime.js";
-import type { ChatAction, ChatActionOptions, ChatActionResult, OutgoingTarget, WhatsAppApi } from "./wa-types.js";
+import { statusSummaryOf, type ChatAction, type ChatActionOptions, type ChatActionResult, type OutgoingTarget, type WhatsAppApi } from "./wa-types.js";
 
 interface ActionDraft {
   id: string;
@@ -43,10 +43,13 @@ export function requireChatAction(id: string, owner: string, accountId?: string)
 }
 
 function checkSource(draft: ActionDraft, ctx: ToolCtx): void {
-  if (ctx.accountId !== draft.accountId || ctx.wa !== draft.service || ctx.hub.binding(draft.accountId)?.wa !== draft.service ||
-      ctx.wa.getStatus().account?.id !== draft.linkedOwner) throw staleChatAction();
+  if (ctx.accountId !== draft.accountId || ctx.wa !== draft.service || ctx.hub.binding(draft.accountId)?.wa !== draft.service) {
+    throw staleChatAction();
+  }
+  const status = statusSummaryOf(ctx.wa);
+  if (status.account?.id !== draft.linkedOwner) throw staleChatAction();
   const policy = ctx.hub.recordOnDisk(draft.accountId);
-  if (!ctx.allowWrite || !policy?.enabled || policy.writes === false || ctx.hub.record(draft.accountId)?.writes === false || ctx.wa.getStatus().read_only) {
+  if (!ctx.allowWrite || !policy?.enabled || policy.writes === false || ctx.hub.record(draft.accountId)?.writes === false || status.read_only) {
     throw new WazapError("READ_ONLY", "This account no longer allows this chat action.", "Restore write access deliberately, then preview the action again.");
   }
 }
@@ -75,7 +78,7 @@ export async function previewChatAction(args: ToolArgs, ctx: ToolCtx): Promise<R
   const action = args.action as ChatAction;
   const options = optionsOf(args);
   checkOptions(action, options);
-  const linkedOwner = ctx.wa.getStatus().account?.id;
+  const linkedOwner = statusSummaryOf(ctx.wa).account?.id;
   if (!linkedOwner) throw new WazapError("NOT_CONNECTED", "No linked account can own this preview.", "Call get_status.");
   const contact = await ctx.wa.getContact(args.chat_id as string);
   const target = { chat_id: contact.contact_id, name: contact.name, ...(contact.number ? { number: contact.number } : {}) };

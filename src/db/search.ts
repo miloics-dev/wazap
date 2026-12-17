@@ -5,10 +5,10 @@
  * Both stop after a bounded number of candidates and say so, because "no
  * hit within the cap" is not "no such message".
  */
-import type { Connection } from "./connection.js";
+import { sqlLimit, type Connection } from "./connection.js";
 import { idLowerBound, idUpperBound } from "./ids.js";
 import type { Identity } from "./identity.js";
-import { foldedMatcher, foldSearchText } from "./fold.js";
+import { foldedMatcher, foldSearchText, rarestSourcesOf } from "./fold.js";
 import { chatCondition, type Messages } from "./messages.js";
 import type { SQLInputValue } from "./sqlite.js";
 import type { ChatKind, MessageFilter, SearchCoverage, TextSearchInput, TextSearchResult } from "./types.js";
@@ -61,7 +61,7 @@ export class Search {
   ) {}
 
   resolveFilter(filter: MessageFilter): ResolvedFilter | null {
-    const conditions = ["m.deleted_at IS NULL", "(m.expires_at IS NULL OR m.expires_at > ?)", "m.ts > coalesce(c.cleared_through_ts, 0)"];
+    const conditions = ["m.deleted_at IS NULL", "(m.expires_at IS NULL OR m.expires_at > ?+0)", "m.ts > coalesce(c.cleared_through_ts, 0)"];
     const params: SQLInputValue[] = [this.c.now()];
     let narrowsRows = false;
     let chatSize: number | undefined;
@@ -69,7 +69,7 @@ export class Search {
       const requested = filter.chats !== undefined && filter.chats.length > 0 ? filter.chats : [filter.chat!];
       const idSet = new Set<number>();
       for (const jid of requested) {
-        const chat = this.identity.chat(jid);
+        const chat = this.identity.chatMeta(jid);
         if (chat === null) continue;
         for (const id of this.identity.chatIdsOf(chat)) idSet.add(id);
       }
@@ -77,10 +77,13 @@ export class Search {
       const chatIds = [...idSet];
       const inChat = chatCondition(chatIds);
       if (filter.from === undefined) {
-        chatSize = this.c.get<{ n: number }>(
-          "SELECT coalesce(sum(visible), 0) AS n FROM chats WHERE id IN (SELECT value FROM json_each(?))",
-          JSON.stringify(chatIds)
-        )!.n;
+        chatSize =
+          chatIds.length === 1
+            ? (this.c.get<{ n: number }>("SELECT visible AS n FROM chats WHERE id = ?+0", chatIds[0]!)?.n ?? 0)
+            : this.c.get<{ n: number }>(
+                "SELECT coalesce(sum(visible), 0) AS n FROM chats WHERE id IN (SELECT value FROM json_each(?))",
+                JSON.stringify(chatIds)
+              )!.n;
       }
       conditions.push(inChat.sql);
       params.push(...inChat.params);
@@ -93,7 +96,7 @@ export class Search {
         const contactIds = this.identity.contactIdsOf(filter.from);
         if (contactIds.length === 0) return null;
         if (contactIds.length === 1) {
-          conditions.push("m.sender_id = ?");
+          conditions.push("m.sender_id = ?+0");
           params.push(contactIds[0]!);
         } else {
           conditions.push("m.sender_id IN (SELECT value FROM json_each(?))");
@@ -111,11 +114,11 @@ export class Search {
       narrowsRows = true;
     }
     if (filter.since !== undefined) {
-      conditions.push("m.ts >= ?");
+      conditions.push("m.ts >= ?+0");
       params.push(filter.since);
     }
     if (filter.until !== undefined) {
-      conditions.push("m.ts <= ?");
+      conditions.push("m.ts <= ?+0");
       params.push(filter.until);
     }
     const lower = filter.since === undefined ? 0 : idLowerBound(filter.since);
@@ -250,59 +253,83 @@ export class Search {
     matchExpression = ftsPhrase(match),
     exclude?: ExcludeChats
   ): { ids: number[]; cappedAt: number | null } {
-    if (filter.chatSize !== undefined && filter.chatSize <= SCOPED_SCAN_MAX && matchExpression === ftsPhrase(match)
-      && [...foldSearchText(match)].length >= MIN_TRIGRAM_CHARS) {
+    if (
+      filter.chatSize !== undefined &&
+      filter.chatSize <= SCOPED_SCAN_MAX &&
+      matchExpression === ftsPhrase(match) &&
+      [...foldSearchText(match)].length >= MIN_TRIGRAM_CHARS
+    ) {
       return this.scanIds(match, filter, upper, want, cap, exclude);
     }
     const ids: number[] = [];
-    let cursor = upper;
     let examined = 0;
     const omit = exclude !== undefined && exclude.chatIds.size > 0 ? exclude : undefined;
-    for (;;) {
-      const batch = this.c
-        .all<{ id: number }>(
-          `SELECT rowid AS id FROM messages_fts WHERE messages_fts MATCH ? AND rowid < ? AND rowid >= ?
-           ORDER BY rowid DESC LIMIT ?`,
-          matchExpression,
-          cursor,
-          filter.lower,
-          FTS_BATCH
-        )
-        .map((row) => row.id);
-      if (batch.length === 0) return { ids, cappedAt: null };
-      examined += batch.length;
+    // Keep one FTS5 cursor open across batches so SQLite does not restart the trigram merge every 256 rows.
+    const iter = this.c
+      .arrayStmt(
+        `SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND rowid < ?+0 AND rowid >= ?+0
+         ORDER BY rowid DESC LIMIT ${sqlLimit(cap + 1)}`
+      )
+      .iterate(matchExpression, upper, filter.lower) as IterableIterator<[number]>;
+    const batch: number[] = [];
+    const flush = (): boolean => {
+      if (batch.length === 0) return false;
       if (omit === undefined) {
-        const passing = this.c.all<{ id: number }>(
-          `SELECT m.id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-           WHERE m.id IN (SELECT value FROM json_each(?)) AND ${filter.where}
-           ORDER BY m.id DESC LIMIT ?`,
-          JSON.stringify(batch),
-          ...filter.params,
-          want - ids.length
-        );
-        for (const row of passing) ids.push(row.id);
+        const need = want - ids.length;
+        const passing = this.c
+          .arrayStmt(
+            `SELECT m.id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+             WHERE m.id IN (SELECT value FROM json_each(?)) AND ${filter.where}
+             ORDER BY m.id DESC LIMIT ${sqlLimit(need)}`
+          )
+          .all(JSON.stringify(batch), ...filter.params) as unknown as [number][];
+        for (let i = 0; i < passing.length; i++) ids.push(passing[i]![0]);
       } else {
-        const passing = this.c.all<{ id: number; chat_id: number }>(
-          `SELECT m.id, m.chat_id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-           WHERE m.id IN (SELECT value FROM json_each(?)) AND ${filter.where}
-           ORDER BY m.id DESC`,
-          JSON.stringify(batch),
-          ...filter.params
-        );
-        for (const row of passing) {
-          if (omit.chatIds.has(row.chat_id)) {
-            omit.excludedIds?.add(row.id);
-            omit.excludedChatIds?.add(row.chat_id);
+        const passing = this.c
+          .arrayStmt(
+            `SELECT m.id, m.chat_id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+             WHERE m.id IN (SELECT value FROM json_each(?)) AND ${filter.where}
+             ORDER BY m.id DESC`
+          )
+          .all(JSON.stringify(batch), ...filter.params) as unknown as [number, number][];
+        for (let i = 0; i < passing.length; i++) {
+          const [id, chatId] = passing[i]!;
+          if (omit.chatIds.has(chatId)) {
+            omit.excludedIds?.add(id);
+            omit.excludedChatIds?.add(chatId);
             continue;
           }
-          ids.push(row.id);
-          if (ids.length >= want) return { ids, cappedAt: null };
+          ids.push(id);
+          if (ids.length >= want) return true;
         }
       }
-      if (ids.length >= want) return { ids, cappedAt: null };
-      cursor = batch[batch.length - 1]!;
-      if (batch.length < FTS_BATCH) return { ids, cappedAt: null };
-      if (examined >= cap) return { ids, cappedAt: cursor };
+      return ids.length >= want;
+    };
+
+    let lastId = 0;
+    try {
+      for (;;) {
+        const next = iter.next();
+        if (next.done) {
+          flush();
+          return { ids, cappedAt: null };
+        }
+        const rowId = next.value[0];
+        if (examined === cap) {
+          // One extra row exists past `cap`: flush any remaining batch and report `cappedAt`.
+          if (flush()) return { ids, cappedAt: null };
+          return { ids, cappedAt: lastId };
+        }
+        batch.push(rowId);
+        lastId = rowId;
+        examined++;
+        if (batch.length === FTS_BATCH) {
+          if (flush()) return { ids, cappedAt: null };
+          batch.length = 0;
+        }
+      }
+    } finally {
+      iter.return?.();
     }
   }
 
@@ -320,40 +347,130 @@ export class Search {
       .filter((folded) => folded.length > 0);
     if (terms.length === 0) return { ids: [], cappedAt: null };
     const matchers = terms.map((folded) => foldedMatcher(folded));
-    const matches = (value: string): boolean => matchers.some((match) => match(value));
+    const matches =
+      matchers.length === 1
+        ? matchers[0]!
+        : (value: string): boolean => {
+            for (let i = 0; i < matchers.length; i++) if (matchers[i]!(value)) return true;
+            return false;
+          };
     const ids: number[] = [];
-    let examined = 0;
     const omit = exclude !== undefined && exclude.chatIds.size > 0 ? exclude : undefined;
-    const rows = this.c
-      .stmt(
-        `SELECT m.id, m.chat_id, m.text, m.transcript, m.ocr_text, m.doc_text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-         WHERE m.id < ? AND m.id >= ? AND ${filter.where} ORDER BY m.id DESC`
-      )
-      .iterate(upper, filter.lower, ...filter.params) as Iterable<{
-      id: number;
-      chat_id: number;
-      text: string | null;
-      transcript: string | null;
-      ocr_text: string | null;
-      doc_text: string | null;
-    }>;
-    for (const row of rows) {
-      examined++;
-      if (
-        (row.text !== null && matches(row.text)) ||
-        (row.transcript !== null && matches(row.transcript)) ||
-        (row.ocr_text !== null && row.ocr_text !== "" && matches(row.ocr_text)) ||
-        (row.doc_text !== null && row.doc_text !== "" && matches(row.doc_text))
-      ) {
-        if (omit?.chatIds.has(row.chat_id)) {
-          omit.excludedIds?.add(row.id);
-          omit.excludedChatIds?.add(row.chat_id);
-        } else {
-          ids.push(row.id);
-          if (ids.length >= want) return { ids, cappedAt: null };
+
+    // Sound SQL `instr()` prefilter when all query terms have a small set of source chars for their rarest code point.
+    let sqlHints: string[] | null = [];
+    const seenHints = new Set<string>();
+    for (const term of terms) {
+      const sources = rarestSourcesOf(term, 4);
+      if (sources === null) {
+        sqlHints = null;
+        break;
+      }
+      for (const s of sources) {
+        if (!seenHints.has(s)) {
+          seenHints.add(s);
+          sqlHints.push(s);
         }
       }
-      if (examined >= cap) return { ids, cappedAt: row.id };
+      if (sqlHints.length > 4) {
+        sqlHints = null;
+        break;
+      }
+    }
+
+    if (sqlHints !== null && sqlHints.length > 0) {
+      const hintParts: string[] = [];
+      const hintParams: string[] = [];
+      for (const h of sqlHints) {
+        hintParts.push("instr(m.text, ?||'') > 0 OR instr(m.transcript, ?||'') > 0 OR instr(m.ocr_text, ?||'') > 0 OR instr(m.doc_text, ?||'') > 0");
+        hintParams.push(h, h, h, h);
+      }
+      const prefilterSql = hintParts.join(" OR ");
+      let cursor = upper;
+      let examined = 0;
+      let chunkSize = Math.min(cap, 1024);
+      while (examined < cap) {
+        const take = Math.min(chunkSize, cap - examined);
+        const bound = this.c.get<{ id: number }>(
+          `SELECT m.id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+           WHERE m.id < ?+0 AND m.id >= ?+0 AND ${filter.where}
+           ORDER BY m.id DESC LIMIT 1 OFFSET ${sqlLimit(take - 1)}`,
+          cursor,
+          filter.lower,
+          ...filter.params
+        );
+        const chunkLower = bound !== undefined ? bound.id : filter.lower;
+        const rows = this.c
+          .arrayStmt(
+            `SELECT m.id, m.chat_id, m.text, m.transcript, m.ocr_text, m.doc_text
+             FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+             WHERE m.id < ?+0 AND m.id >= ?+0 AND ${filter.where} AND (${prefilterSql})
+             ORDER BY m.id DESC`
+          )
+          .iterate(cursor, chunkLower, ...filter.params, ...hintParams) as IterableIterator<
+          [number, number, string | null, string | null, string | null, string | null]
+        >;
+        try {
+          for (const row of rows) {
+            const [id, chatId, text, transcript, ocrText, docText] = row;
+            if (
+              (text !== null && matches(text)) ||
+              (transcript !== null && matches(transcript)) ||
+              (ocrText !== null && ocrText !== "" && matches(ocrText)) ||
+              (docText !== null && docText !== "" && matches(docText))
+            ) {
+              if (omit?.chatIds.has(chatId)) {
+                omit.excludedIds?.add(id);
+                omit.excludedChatIds?.add(chatId);
+              } else {
+                ids.push(id);
+                if (ids.length >= want) return { ids, cappedAt: null };
+              }
+            }
+          }
+        } finally {
+          rows.return?.();
+        }
+        if (bound === undefined) return { ids, cappedAt: null };
+        examined += take;
+        if (examined >= cap) return { ids, cappedAt: bound.id };
+        cursor = bound.id;
+        chunkSize = cap - examined;
+      }
+      return { ids, cappedAt: null };
+    }
+
+    let examined = 0;
+    const rows = this.c
+      .arrayStmt(
+        `SELECT m.id, m.chat_id, m.text, m.transcript, m.ocr_text, m.doc_text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+         WHERE m.id < ?+0 AND m.id >= ?+0 AND ${filter.where} ORDER BY m.id DESC`
+      )
+      .iterate(upper, filter.lower, ...filter.params) as IterableIterator<
+      [number, number, string | null, string | null, string | null, string | null]
+    >;
+    try {
+      for (const row of rows) {
+        const [id, chatId, text, transcript, ocrText, docText] = row;
+        examined++;
+        if (
+          (text !== null && matches(text)) ||
+          (transcript !== null && matches(transcript)) ||
+          (ocrText !== null && ocrText !== "" && matches(ocrText)) ||
+          (docText !== null && docText !== "" && matches(docText))
+        ) {
+          if (omit?.chatIds.has(chatId)) {
+            omit.excludedIds?.add(id);
+            omit.excludedChatIds?.add(chatId);
+          } else {
+            ids.push(id);
+            if (ids.length >= want) return { ids, cappedAt: null };
+          }
+        }
+        if (examined >= cap) return { ids, cappedAt: id };
+      }
+    } finally {
+      rows.return?.();
     }
     return { ids, cappedAt: null };
   }

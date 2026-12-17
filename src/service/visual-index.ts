@@ -94,7 +94,7 @@ export class AccountVisualIndex {
   private backlogAfterRetry = false;
   /** Wakes the worker when the pause ends, so deferred work does not wait for the next photo. */
   private retryTimer: NodeJS.Timeout | null = null;
-  private cachedStats: { at: number; status: VisualStatus } | null = null;
+  private cachedStats: { db: AccountDb; at: number; writeVersion: number; status: VisualStatus } | null = null;
   /** Delay between batches so visual indexing stays polite on CPU; tests set 0. */
   paceMs = DEFAULT_PACE_MS;
   /** How long a helper that failed to start is left alone; tests shorten it. */
@@ -227,12 +227,25 @@ export class AccountVisualIndex {
     this.openedTasks.set(sid, { abort, done });
   }
 
+  clearStatusCache(): void {
+    this.cachedStats = null;
+  }
+
   status(): VisualStatus {
     const now = Date.now();
-    if (this.cachedStats !== null && now - this.cachedStats.at < STATUS_CACHE_TTL_MS) {
+    const db = this.host.readyDb();
+    const canCache = db !== null && db.isOpen && !db.readOnly && !db.inTransaction;
+    const writeVer = canCache ? db.writeVersion : -1;
+    if (
+      canCache &&
+      this.cachedStats !== null &&
+      this.cachedStats.db === db &&
+      this.cachedStats.writeVersion === writeVer &&
+      (this.activeModel === null || this.cachedStats.status.model === this.activeModel) &&
+      now - this.cachedStats.at < STATUS_CACHE_TTL_MS
+    ) {
       return this.cachedStats.status;
     }
-    const db = this.host.readyDb();
     const counts = db !== null && db.isOpen ? db.visual.stats(this.activeModel ?? undefined) : null;
     const ready = this.host.customRunner() || visualAvailable(this.config.dataDir);
     const enabled = visualIndexOn(this.config);
@@ -251,7 +264,7 @@ export class AccountVisualIndex {
       pending: counts?.pending ?? 0,
       total_local_images: counts?.totalLocalImages ?? 0,
     };
-    this.cachedStats = { at: now, status };
+    if (canCache) this.cachedStats = { db, at: now, writeVersion: writeVer, status };
     return status;
   }
 
@@ -345,7 +358,50 @@ export class AccountVisualIndex {
       const noCatchup = broad ? this.identity.noCatchupScope(opts.noCatchup, "") : null;
 
       const db = this.host.db();
-      const stats = db.visual.stats(extracted.model);
+      const now = Date.now();
+      const canCache = db.isOpen && !db.readOnly && !db.inTransaction;
+      const writeVer = canCache ? db.writeVersion : -1;
+      let statsIndexed: number;
+      let statsPending: number;
+      let statsTotal: number;
+      if (
+        canCache &&
+        this.cachedStats !== null &&
+        this.cachedStats.db === db &&
+        this.cachedStats.writeVersion === writeVer &&
+        this.cachedStats.status.model === extracted.model &&
+        now - this.cachedStats.at < STATUS_CACHE_TTL_MS
+      ) {
+        statsIndexed = this.cachedStats.status.indexed;
+        statsPending = this.cachedStats.status.pending;
+        statsTotal = this.cachedStats.status.total_local_images;
+      } else {
+        const fresh = db.visual.stats(extracted.model);
+        statsIndexed = fresh.indexed;
+        statsPending = fresh.pending;
+        statsTotal = fresh.totalLocalImages;
+        const freshState: VisualStatus["state"] =
+          !visualIndexOn(this.config)
+            ? "off"
+            : statsPending > 0
+              ? "indexing"
+              : "ready";
+        if (canCache) {
+          this.cachedStats = {
+            db,
+            at: now,
+            writeVersion: writeVer,
+            status: {
+              enabled: visualIndexOn(this.config),
+              state: freshState,
+              model: extracted.model,
+              indexed: statsIndexed,
+              pending: statsPending,
+              total_local_images: statsTotal,
+            },
+          };
+        }
+      }
       // Refused hits are counted here and take no place in the limit (db.visual.search keeps reading down the ranking).
       let privateOmitted = 0;
       let noCatchupOmitted = 0;
@@ -410,7 +466,7 @@ export class AccountVisualIndex {
       const indexState: VisualStatus["state"] =
         !visualIndexOn(this.config)
           ? "off"
-          : stats.pending > 0
+          : statsPending > 0
             ? "indexing"
             : "ready";
 
@@ -423,9 +479,9 @@ export class AccountVisualIndex {
           enabled: visualIndexOn(this.config),
           state: indexState,
           model: extracted.model,
-          indexed: stats.indexed,
-          pending: stats.pending,
-          total_local_images: stats.totalLocalImages,
+          indexed: statsIndexed,
+          pending: statsPending,
+          total_local_images: statsTotal,
         },
         ...(privateOmitted === 0 ? {} : { privateOmitted }),
         ...(noCatchupOmitted === 0 ? {} : { noCatchupOmitted }),

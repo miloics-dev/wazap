@@ -28,7 +28,7 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { writeJsonFile } from "../accounts.js";
-import { isoWithOffset } from "../messages.js";
+import { isoWithOffset } from "../format.js";
 import { log, logError } from "../logger.js";
 import type { ConnectionStatus, LinkInfo } from "../wa-types.js";
 

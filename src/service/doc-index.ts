@@ -16,6 +16,7 @@ import type { AccountDb, StoredMessage } from "../db/index.js";
 import { documentFormat, documentText } from "../documents.js";
 import { logError } from "../logger.js";
 import { mediaInfo } from "../messages.js";
+import { cleanExtractedText } from "../ocr.js";
 import type { EmbedFeed } from "../recall/index.js";
 import type { MessageViews } from "./views.js";
 
@@ -26,7 +27,6 @@ const DOC_PAGE = 50;
 const DOC_MAX_TRIES = 2;
 const STOP_WAIT_MS = 3_000;
 const DEFAULT_PACE_MS = 50;
-const MIN_ALNUM_CHARS = 5;
 
 export type DocExtractor = (buffer: Buffer, mime: string, filename?: string, signal?: AbortSignal) => Promise<string>;
 
@@ -47,15 +47,7 @@ function isAborted(err: unknown): boolean {
 
 /** Cleans extracted document text: strips control chars, collapses spacing, caps length. */
 export function cleanDocText(raw: string): string {
-  const lines = raw
-    .replace(/(?![\r\n\t])\p{Cc}/gu, " ")
-    .split(/\r?\n/)
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
-    .filter((line) => line.length >= 2 && /[\p{L}\p{N}]/u.test(line));
-  const cleaned = lines.join("\n").trim();
-  const alnum = (cleaned.match(/[\p{L}\p{N}]/gu) ?? []).length;
-  if (alnum < MIN_ALNUM_CHARS) return "";
-  return cleaned.length <= DOC_TEXT_MAX ? cleaned : cleaned.slice(0, DOC_TEXT_MAX);
+  return cleanExtractedText(raw, DOC_TEXT_MAX);
 }
 
 /** Extracts text from a document buffer via the worker thread, returning "" for unsupported or textless files. */
@@ -67,7 +59,7 @@ export async function extractDocumentForIndex(
 ): Promise<string> {
   const format = documentFormat(mime, filename, buffer);
   if (format === null) return "";
-  const result = await documentText(format, buffer, { from: 1, to: null }, DOC_TEXT_MAX, signal);
+  const result = await documentText(format, buffer, { from: 1, to: null }, DOC_TEXT_MAX, signal, { maxCharsOnly: true });
   if (result.unreadable === true || result.scanned === true) return "";
   return cleanDocText(result.text);
 }
@@ -132,7 +124,7 @@ export class AccountDocIndex {
     if (!this.available()) return;
     const db = this.host.readyDb();
     if (db === null) return;
-    const msg = db.messages.get(sid);
+    const msg = db.messages.get(sid, { light: true });
     if (msg === null || msg.type !== "document" || msg.docText !== null) return;
     void (async () => {
       const abort = new AbortController();

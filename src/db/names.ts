@@ -8,18 +8,62 @@
  */
 import { foldText } from "./fold.js";
 
+const NON_WORD = /[^\p{L}\p{N}]+/u;
+const NOT_A_NAME = /^[+\d\s()\-.·•∙…*]+$/u;
+const DIGITS_ONLY = /^\d+$/;
+const GENITIVE_END = /(?:ei|ii|ului)$/;
+const EMPTY_SET: ReadonlySet<string> = Object.freeze(new Set<string>());
+
+function isAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+/** Splits an already-folded string into alphanumeric words without re-folding or regex on ASCII text. */
+export function splitFoldedWords(folded: string): string[] {
+  if (folded === "") return [];
+  if (isAscii(folded)) {
+    const out: string[] = [];
+    const len = folded.length;
+    let i = 0;
+    while (i < len) {
+      let c = folded.charCodeAt(i);
+      while (i < len && !((c >= 97 && c <= 122) || (c >= 48 && c <= 57))) {
+        i++;
+        if (i < len) c = folded.charCodeAt(i);
+      }
+      if (i >= len) break;
+      const start = i;
+      while (i < len) {
+        c = folded.charCodeAt(i);
+        if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57))) break;
+        i++;
+      }
+      out.push(folded.slice(start, i));
+    }
+    return out;
+  }
+  const parts = folded.split(NON_WORD);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const word = parts[i]!;
+    if (word !== "") out.push(word);
+  }
+  return out;
+}
+
 /** Folded words: case and diacritics gone, anything that is not a letter or a digit a separator. */
 export function nameWords(text: string | null | undefined): string[] {
   if (typeof text !== "string" || text === "") return [];
-  return foldText(text)
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((word) => word !== "");
+  return splitFoldedWords(foldText(text));
 }
 
 /** A name a human wrote: not empty, not a number or punctuation standing in for one. */
 export function isRealName(value: string | null | undefined): boolean {
   const name = value?.trim() ?? "";
-  return name !== "" && !/^[+\d\s()\-.·•∙…*]+$/u.test(name);
+  return name !== "" && !NOT_A_NAME.test(name);
 }
 
 // ---------------------------------------------------------------- case endings
@@ -243,7 +287,7 @@ const RELATED_NAMES: ReadonlyMap<string, ReadonlySet<string>> = (() => {
 
 /** The names a folded word is a short form of, or the short forms of the name it is; never itself. */
 export function diminutivesOf(word: string): ReadonlySet<string> {
-  return RELATED_NAMES.get(word) ?? new Set();
+  return RELATED_NAMES.get(word) ?? EMPTY_SET;
 }
 
 // ---------------------------------------------------------------- relationships
@@ -363,7 +407,7 @@ export function relationWordsMatch(relation: string, words: readonly string[]): 
   const others = words.filter((word, index) => index !== at && !NAME_PARTICLES.has(word) && relationOf(word) !== relation);
   if (others.length === 0) return "exact";
   if (words.includes("lui")) return null;
-  if (others.every((word) => RELATION_QUALIFIERS.has(word) || /^\d+$/.test(word))) return "exact";
+  if (others.every((word) => RELATION_QUALIFIERS.has(word) || DIGITS_ONLY.test(word))) return "exact";
   if (at === words.length - 1 && isFirstName(words[0]!)) return "word";
   return null;
 }
@@ -377,7 +421,7 @@ export function relationDetailMatch(relation: string, words: readonly string[]):
   const at = words.findIndex((word) => relationOf(word) === relation);
   if (at === -1 || words.includes("lui")) return null;
   const next = words[at + 1];
-  return next !== undefined && /(?:ei|ii|ului)$/.test(next) && !RELATION_QUALIFIERS.has(next) ? null : "exact";
+  return next !== undefined && GENITIVE_END.test(next) && !RELATION_QUALIFIERS.has(next) ? null : "exact";
 }
 
 /**
@@ -396,29 +440,50 @@ export function possessorIndexes(words: readonly string[]): Set<number> {
 
 // ---------------------------------------------------------------- closeness
 
+let editBufA = new Uint16Array(64);
+let editBufB = new Uint16Array(64);
+let editBufC = new Uint16Array(64);
+
 /** Edits between two folded words (insert, delete, substitute, swap two neighbours), capped at `max` + 1. */
 export function editDistance(a: string, b: string, max: number): number {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   if (a === b) return 0;
   const width = b.length + 1;
-  let before = new Uint16Array(width);
-  let previous = new Uint16Array(width);
-  let current = new Uint16Array(width);
+  if (width > editBufA.length) {
+    const cap = Math.max(width, editBufA.length * 2);
+    editBufA = new Uint16Array(cap);
+    editBufB = new Uint16Array(cap);
+    editBufC = new Uint16Array(cap);
+  }
+  let before = editBufA;
+  let previous = editBufB;
+  let current = editBufC;
   for (let j = 0; j < width; j++) previous[j] = j;
   for (let i = 1; i <= a.length; i++) {
     current[0] = i;
     let rowMin = i;
+    const ai = a.charCodeAt(i - 1);
+    const aiPrev = i > 1 ? a.charCodeAt(i - 2) : -1;
     for (let j = 1; j < width; j++) {
-      const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
-      let value = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + cost);
-      if (i > 1 && j > 1 && a.charCodeAt(i - 1) === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === b.charCodeAt(j - 1)) {
-        value = Math.min(value, before[j - 2]! + 1);
+      const bj = b.charCodeAt(j - 1);
+      const cost = ai === bj ? 0 : 1;
+      let value = previous[j]! + 1;
+      const ins = current[j - 1]! + 1;
+      if (ins < value) value = ins;
+      const sub = previous[j - 1]! + cost;
+      if (sub < value) value = sub;
+      if (i > 1 && j > 1 && ai === b.charCodeAt(j - 2) && aiPrev === bj) {
+        const swap = before[j - 2]! + 1;
+        if (swap < value) value = swap;
       }
       current[j] = value;
       if (value < rowMin) rowMin = value;
     }
     if (rowMin > max) return max + 1;
-    [before, previous, current] = [previous, current, before];
+    const tmp = before;
+    before = previous;
+    previous = current;
+    current = tmp;
   }
   return Math.min(previous[b.length]!, max + 1);
 }

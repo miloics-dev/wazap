@@ -411,9 +411,14 @@ export class WebhookOutbox {
     const closed = head.attempts > 0 || head.state === "sending";
     const lane = coalesce === null && !closed ? [head] : db.events.openInLane(head.lane);
     const batch = batchOf(lane, head, coalesce !== null || closed);
+    const msgIds: number[] = [];
+    for (const event of batch) {
+      if (event.messageId !== null) msgIds.push(event.messageId);
+    }
+    const byId = msgIds.length === 0 ? null : new Map(db.messages.byIds(msgIds).map((m) => [m.id, m]));
     const chosen: { event: EventRecord; message: StoredMessage }[] = [];
     for (const event of batch) {
-      const message = event.messageId === null ? null : (db.messages.byIds([event.messageId])[0] ?? null);
+      const message = event.messageId === null ? null : (byId?.get(event.messageId) ?? null);
       if (message === null) {
         return { kind: "cancel", seq: event.seq, reason: "the message was deleted, expired or cleared before it was posted" };
       }

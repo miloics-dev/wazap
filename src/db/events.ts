@@ -201,12 +201,24 @@ export class Events {
   claimMany(seqs: number[], at: number, takeOverBefore: number | null = null): boolean {
     if (seqs.length === 0) return false;
     const claimedAt = instant(at, "at");
+    if (seqs.length === 1) {
+      return this.c.write(
+        () =>
+          this.c.run(
+            `UPDATE events SET state = 'sending', attempts = attempts + 1, next_attempt_at = NULL, updated_at = ?
+             WHERE seq = ?+0 AND (state = 'pending' OR (state = 'sending' AND updated_at <= ?+0))`,
+            claimedAt,
+            seqs[0]!,
+            takeOverBefore ?? -1
+          ) === 1
+      );
+    }
     try {
       return this.c.write(() => {
         const changed = this.c.run(
           `UPDATE events SET state = 'sending', attempts = attempts + 1, next_attempt_at = NULL, updated_at = ?
            WHERE seq IN (SELECT value FROM json_each(?))
-             AND (state = 'pending' OR (state = 'sending' AND updated_at <= ?))`,
+             AND (state = 'pending' OR (state = 'sending' AND updated_at <= ?+0))`,
           claimedAt,
           JSON.stringify(seqs),
           takeOverBefore ?? -1
@@ -322,7 +334,7 @@ export class Events {
 
   /** Read in one transaction, so a server writing meanwhile cannot make the counts disagree with each other. */
   stats(): EventStats {
-    return this.snapshot(() => this.readStats());
+    return this.c.read(() => this.readStats());
   }
 
   private readStats(): EventStats {
@@ -367,18 +379,6 @@ export class Events {
       // The in-flight attempt has not failed yet.
       oldestPendingFailures: head === null ? 0 : head.state === "sending" ? head.attempts - 1 : head.attempts,
     };
-  }
-
-  /** `read` inside one read transaction, or inside the caller's transaction when there is one. */
-  private snapshot<T>(read: () => T): T {
-    const db = this.c.db;
-    if (db.isTransaction) return read();
-    db.exec("BEGIN");
-    try {
-      return read();
-    } finally {
-      if (db.isTransaction) db.exec("COMMIT");
-    }
   }
 
   private close(

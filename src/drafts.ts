@@ -3,7 +3,7 @@ import { contactLabel } from "./contact-display.js";
 import type { SendRecord, Sends } from "./db/index.js";
 import { styleCheckLines, type StyleCheck } from "./draft-style.js";
 import { WazapError } from "./errors.js";
-import { isoWithOffset } from "./messages.js";
+import { isoWithOffset } from "./format.js";
 import { captionTravels, mimeOfSource, nativeKind } from "./outgoing-media.js";
 import type { PinnedMedia } from "./pinned-media.js";
 import { describeInstant } from "./schedule-time.js";

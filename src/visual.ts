@@ -448,20 +448,38 @@ export async function extractVisualBatch(
 
 // ---- Scoring helpers (identical calibrated contract to mezzenger) -----------
 
+const HEX64_RE = /^[0-9a-f]+$/i;
+
 export function parseHex64(hex: string): bigint | null {
   const trimmed = hex.trim();
-  if (trimmed.length === 0 || trimmed.length > 16 || !/^[0-9a-f]+$/i.test(trimmed)) return null;
+  if (trimmed.length === 0 || trimmed.length > 16 || !HEX64_RE.test(trimmed)) return null;
   return BigInt(`0x${trimmed}`);
 }
 
+/** Splits a 64-bit hex hash into [hi32, lo32] unsigned 32-bit integers for zero-allocation SWAR Hamming distance. */
+export function parseHex64Pair(hex: string): [number, number] | null {
+  const trimmed = hex.trim();
+  if (trimmed.length === 0 || trimmed.length > 16 || !HEX64_RE.test(trimmed)) return null;
+  if (trimmed.length <= 8) return [0, parseInt(trimmed, 16) >>> 0];
+  const split = trimmed.length - 8;
+  return [parseInt(trimmed.slice(0, split), 16) >>> 0, parseInt(trimmed.slice(split), 16) >>> 0];
+}
+
+function popcnt32(v: number): number {
+  let x = v >>> 0;
+  x -= (x >>> 1) & 0x55555555;
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+
+export function hamming64Pair(hi1: number, lo1: number, hi2: number, lo2: number): number {
+  return popcnt32(hi1 ^ hi2) + popcnt32(lo1 ^ lo2);
+}
+
 export function hamming64(a: bigint, b: bigint): number {
-  let x = a ^ b;
-  let count = 0;
-  while (x !== 0n) {
-    x &= x - 1n;
-    count++;
-  }
-  return count;
+  const lo = Number((a ^ b) & 0xffffffffn);
+  const hi = Number(((a ^ b) >> 32n) & 0xffffffffn);
+  return popcnt32(hi) + popcnt32(lo);
 }
 
 export function int8Norm(vec: Int8Array): number {

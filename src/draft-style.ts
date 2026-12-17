@@ -12,9 +12,9 @@
  * never blocks a draft: it names mismatches, and only for a direct chat with
  * enough of the user's own history there to go on.
  */
-import { chatKindOf, messageStyle, type AccountDb, type MessageStyle, type StyleStats } from "./db/index.js";
-import { isoWithOffset } from "./messages.js";
-import { privatePeople } from "./private-contacts.js";
+import { chatKindOf, detectMessageLanguage, messageStyle, type AccountDb, type MessageStyle, type StyleStats } from "./db/index.js";
+import { isoWithOffset } from "./format.js";
+import { privatePeople, type PrivatePeople } from "./private-contacts.js";
 
 /** The recent exchange a draft context carries, and how much of each message. */
 export const CONTEXT_RECENT = 8;
@@ -138,7 +138,7 @@ export function draftContextFor(
     });
   if (recent.length > 0) context.recent = recent;
   if (context.style !== undefined && !group) {
-    const theirs = theirLanguageIn(db, chatJid, options.others);
+    const theirs = theirLanguageIn(db, chatJid, options.others, people);
     if (theirs !== null) context.style = { ...context.style, their_language: theirs.language };
   }
   return context.style === undefined && context.recent === undefined ? null : context;
@@ -156,12 +156,19 @@ export function draftContextFor(
  * (`others`): their words stay theirs, even to say which language they are in.
  * Groups have no one recipient, so they have no answer either.
  */
-export function theirLanguageIn(db: AccountDb, chatJid: string, others?: readonly string[]): { language: "ro" | "en"; messages: number } | null {
-  if (chatKindOf(chatJid) !== "direct" || privatePeople(db, others).names(chatJid)) return null;
+export function theirLanguageIn(
+  db: AccountDb,
+  chatJid: string,
+  others?: readonly string[],
+  knownPrivate?: PrivatePeople
+): { language: "ro" | "en"; messages: number } | null {
+  if (chatKindOf(chatJid) !== "direct") return null;
+  const people = knownPrivate ?? privatePeople(db, others);
+  if (people.names(chatJid)) return null;
   let ro = 0;
   let en = 0;
   for (const text of db.messages.theirTexts(chatJid, { days: THEIRS_DAYS, limit: THEIRS_SAMPLE })) {
-    const { language } = messageStyle(text);
+    const language = detectMessageLanguage(text);
     if (language === "ro") ro++;
     else if (language === "en") en++;
   }
@@ -189,12 +196,13 @@ export function theirLanguageIn(db: AccountDb, chatJid: string, others?: readonl
  */
 export function styleCheckFor(db: AccountDb, chatJid: string, text: string, options: { others?: readonly string[] } = {}): StyleCheck | null {
   if (chatKindOf(chatJid) !== "direct") return null;
-  const style = db.messages.styleFor(chatJid, { excludeViaWazap: true });
+  const style = db.messages.styleFor(chatJid, { excludeViaWazap: true, fallbackToAccount: false });
   const draft = messageStyle(text, { oneToOne: true });
   const known = (language: string): boolean => language === "ro" || language === "en";
   if (style === null || style.basis.scope !== "chat" || style.basis.own_messages < STYLE_CHECK_MIN_OWN) {
+    if (!known(draft.language)) return null;
     const theirs = theirLanguageIn(db, chatJid, options.others);
-    if (theirs === null || !known(draft.language) || theirs.language === draft.language) return null;
+    if (theirs === null || theirs.language === draft.language) return null;
     return { warnings: ["language_mismatch"], basis: { from: "recipient", messages: theirs.messages, days: THEIRS_DAYS, language: theirs.language }, draft };
   }
   const warnings: StyleWarning[] = [];

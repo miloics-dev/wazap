@@ -2,7 +2,7 @@
 
 import { isAbsolute, relative, sep } from "node:path";
 import { proto } from "baileys";
-import { protoNumber } from "../messages.js";
+import { protoNumber } from "../format.js";
 
 /** How long a profile photo lookup may take before the answer goes without it. */
 export const PROFILE_LOOKUP_MS = 8_000;

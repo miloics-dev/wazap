@@ -28,7 +28,7 @@ import { chatFromRow, type ChatRow } from "./rows.js";
 import type { ChatRecord } from "./types.js";
 
 /** `m` a reader may see and someone else sent, not a notice; needs `m` and its chat `c`, binds now. */
-const INBOUND = `m.from_me = 0 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)
+const INBOUND = `m.from_me = 0 AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0)
   AND m.ts > coalesce(c.cleared_through_ts, 0) AND m.type <> 'system'`;
 
 /**
@@ -47,7 +47,7 @@ export interface DigestSpan {
 
 /** A span over `m`, as SQL and its parameters. */
 function spanOf(span: DigestSpan): { sql: string; params: Array<number | string> } {
-  const bounds = "m.id > ? AND m.id <= ? AND coalesce(m.stored_seq, 0) > ? AND coalesce(m.stored_seq, 0) <= ?";
+  const bounds = "m.id > ?+0 AND m.id <= ?+0 AND coalesce(m.stored_seq, 0) > ?+0 AND coalesce(m.stored_seq, 0) <= ?+0";
   const params: Array<number | string> = [span.afterId, span.untilId, span.afterSeq, span.untilSeq];
   if (span.excludeSenders === undefined || span.excludeSenders.size === 0) return { sql: bounds, params };
   return {
@@ -68,7 +68,7 @@ export interface ChatFloor {
  * the floor is the same for every chat of the batch.
  */
 function batchOf(chats: readonly ChatFloor[], span: Omit<DigestSpan, "afterId">): { from: string; sql: string; params: Array<number | string> } {
-  const bounds = "m.id <= ? AND coalesce(m.stored_seq, 0) > ? AND coalesce(m.stored_seq, 0) <= ?";
+  const bounds = "m.id <= ?+0 AND coalesce(m.stored_seq, 0) > ?+0 AND coalesce(m.stored_seq, 0) <= ?+0";
   const params: Array<number | string> = [JSON.stringify(chats.map((chat) => [chat.chatId, chat.afterId])), span.untilId, span.afterSeq, span.untilSeq];
   const from = `json_each(?) j CROSS JOIN messages m ON m.chat_id = j.value ->> 0 AND m.id > j.value ->> 1 CROSS JOIN chats c ON c.id = m.chat_id`;
   if (span.excludeSenders === undefined || span.excludeSenders.size === 0) return { from, sql: bounds, params };
@@ -171,7 +171,7 @@ export interface DigestContact {
 
 function familyCondition(family: readonly number[]): { sql: string; params: Array<number | string> } {
   return family.length === 1
-    ? { sql: "m.chat_id = ?", params: [family[0]!] }
+    ? { sql: "m.chat_id = ?+0", params: [family[0]!] }
     : { sql: "m.chat_id IN (SELECT value FROM json_each(?))", params: [JSON.stringify(family)] };
 }
 
@@ -199,7 +199,7 @@ export class Digest {
       this.c
         .all<{ chat_id: number; low: number }>(
           `SELECT m.chat_id, min(m.id) AS low FROM messages m INDEXED BY messages_stored
-           WHERE m.stored_seq > ? AND m.stored_seq <= ? AND m.id > ? AND m.id <= ? GROUP BY m.chat_id`,
+           WHERE m.stored_seq > ?+0 AND m.stored_seq <= ?+0 AND m.id > ?+0 AND m.id <= ?+0 GROUP BY m.chat_id`,
           Math.max(0, span.afterSeq),
           span.untilSeq,
           span.afterId,
@@ -214,12 +214,14 @@ export class Digest {
    * the ids asked for under it: newest first, as chatsActiveSince lists them.
    */
   chatsByIds(ids: Iterable<number>): Array<{ chat: ChatRecord; asked: number[] }> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
     const out = new Map<number, { chat: ChatRecord; asked: number[] }>();
     for (const row of this.c.all<ChatRow & { asked: number }>(
       `SELECT j.value AS asked, h.* FROM json_each(?) j CROSS JOIN chats c ON c.id = j.value
          CROSS JOIN chats h ON h.id = coalesce(c.merged_into, c.id)
        WHERE h.merged_into IS NULL ORDER BY h.last_ts DESC, h.id DESC`,
-      JSON.stringify([...new Set(ids)])
+      JSON.stringify(unique)
     )) {
       const entry = out.get(row.id) ?? { chat: chatFromRow(row), asked: [] };
       entry.asked.push(row.asked);
@@ -232,7 +234,7 @@ export class Digest {
   chatsActiveSince(ts: number): ChatRecord[] {
     return this.c
       .all<ChatRow>(
-        `SELECT * FROM chats INDEXED BY chats_recent WHERE last_ts >= ? AND merged_into IS NULL ORDER BY last_ts DESC, id DESC`,
+        `SELECT * FROM chats INDEXED BY chats_recent WHERE last_ts >= ?+0 AND merged_into IS NULL ORDER BY last_ts DESC, id DESC`,
         ts
       )
       .map(chatFromRow);
@@ -241,6 +243,7 @@ export class Digest {
   /** Each chat with others still folding into it, and those others: whose messages read as its own. */
   families(): Map<number, number[]> {
     const families = new Map<number, number[]>();
+    if (!this.c.hasMergingChats()) return families;
     for (const row of this.c.all<{ id: number; merged_into: number }>(
       "SELECT id, merged_into FROM chats INDEXED BY chats_merging WHERE merged_into IS NOT NULL ORDER BY id"
     )) {
@@ -257,7 +260,7 @@ export class Digest {
     return (
       this.c.get<{ id: number | null }>(
         `SELECT max(m.id) AS id FROM messages m INDEXED BY messages_own
-         WHERE ${inChat.sql} AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id <= ?`,
+         WHERE ${inChat.sql} AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id <= ?+0`,
         ...inChat.params,
         untilId
       )?.id ?? null
@@ -270,7 +273,7 @@ export class Digest {
     return (
       this.c.get(
         `SELECT 1 FROM messages m INDEXED BY messages_own
-         WHERE ${inChat.sql} AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id > ? AND m.id <= ? AND m.type NOT IN ('call', 'system')
+         WHERE ${inChat.sql} AND m.from_me = 1 AND m.deleted_at IS NULL AND m.id > ?+0 AND m.id <= ?+0 AND m.type NOT IN ('call', 'system')
          LIMIT 1`,
         ...inChat.params,
         afterId,
@@ -344,18 +347,21 @@ export class Digest {
     const out: Array<number | null> = chats.map(() => null);
     if (chats.length === 0) return out;
     const batch = batchOf(chats, span);
+    const hasExclude = options.excludeSenders !== undefined && options.excludeSenders.size > 0;
+    const excludeClause = hasExclude
+      ? " AND (m.sender_id IS NULL OR m.sender_id NOT IN (SELECT value FROM json_each(?)))"
+      : "";
+    const params: Array<number | string> = [...batch.params, now];
+    if (hasExclude) params.push(JSON.stringify([...options.excludeSenders!]));
+    params.push(options.min ?? 2);
     for (const row of this.c.all<{ k: number; id: number }>(
       `SELECT k, id FROM (
          SELECT j.key AS k, m.id, row_number() OVER (PARTITION BY j.key ORDER BY count(*) DESC, m.id DESC) AS place
          FROM ${batch.from} CROSS JOIN reactions r ON r.message_id = m.id
-         WHERE ${batch.sql} AND ${INBOUND} AND r.emoji <> ''
-           AND (m.sender_id IS NULL OR m.sender_id NOT IN (SELECT value FROM json_each(?)))
-         GROUP BY j.key, m.id HAVING count(*) >= ?)
+         WHERE ${batch.sql} AND ${INBOUND} AND r.emoji <> ''${excludeClause}
+         GROUP BY j.key, m.id HAVING count(*) >= ?+0)
        WHERE place = 1`,
-      ...batch.params,
-      now,
-      JSON.stringify([...(options.excludeSenders ?? [])]),
-      options.min ?? 2
+      ...params
     )) {
       out[row.k] = row.id;
     }
@@ -421,39 +427,135 @@ export class Digest {
       }));
   }
 
-  inboundTails(inputs: readonly { chatId: number; family: readonly number[]; span: DigestSpan }[], now: number, limit: number): Map<number, TailMessage[]> {
+  inboundTails(
+    inputs: readonly { chatId: number; family: readonly number[]; span: DigestSpan }[],
+    now: number,
+    limit: number,
+    maxChars = 2000
+  ): Map<number, TailMessage[]> {
     const result = new Map<number, TailMessage[]>();
     if (inputs.length === 0) return result;
-    const requests = inputs.map(({ chatId, family, span }) => ({ chatId, family, ...span, excludeSenders: [...(span.excludeSenders ?? [])] }));
-    const rows = this.c.all<{
-      chat_id: number; id: number; stored_seq: number; key_id: string; ts: number; type: string; flags: number;
-      quoted_from_me: number | null; sender_id: number | null; text: string | null; transcript: string | null;
-    }>(
-      `SELECT j.value ->> '$.chatId' AS chat_id, m.id, coalesce(m.stored_seq, 0) AS stored_seq,
-         m.key_id, m.ts, m.type, m.flags, m.quoted_from_me, m.sender_id,
-         substr(m.text, 1, 2000) AS text, substr(m.transcript, 1, 2000) AS transcript
-       FROM json_each(?) j CROSS JOIN json_each((
-         SELECT json_group_array(id) FROM (
-           SELECT m.id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-           WHERE m.chat_id IN (SELECT value FROM json_each(j.value -> '$.family'))
-             AND m.id > j.value ->> '$.afterId' AND m.id <= j.value ->> '$.untilId'
-             AND coalesce(m.stored_seq, 0) > j.value ->> '$.afterSeq'
-             AND coalesce(m.stored_seq, 0) <= j.value ->> '$.untilSeq'
-             AND (m.sender_id IS NULL OR m.sender_id NOT IN (SELECT value FROM json_each(j.value -> '$.excludeSenders')))
-             AND ${INBOUND} AND m.type <> 'call'
-           ORDER BY m.id DESC LIMIT ${sqlLimit(limit)}
-         )
-       )) ids CROSS JOIN messages m ON m.id = ids.value
-       ORDER BY chat_id, m.id DESC`,
-      JSON.stringify(requests), now
+    const lim = sqlLimit(limit);
+    const maxLen = sqlLimit(maxChars);
+    if (limit === 0) return result;
+    const singleStmt = this.c.stmt(
+      `SELECT m.id, coalesce(m.stored_seq, 0) AS stored_seq, m.key_id, m.ts, m.type, m.flags, m.quoted_from_me, m.sender_id,
+         substr(m.text, 1, ${maxLen}) AS text, substr(m.transcript, 1, ${maxLen}) AS transcript
+       FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+       WHERE m.chat_id = ?+0 AND m.id > ?+0 AND m.id <= ?+0
+         AND coalesce(m.stored_seq, 0) > ?+0 AND coalesce(m.stored_seq, 0) <= ?+0
+         AND ${INBOUND} AND m.type <> 'call'
+       ORDER BY m.id DESC LIMIT ${lim}`
     );
-    for (const row of rows) {
-      const tail = result.get(row.chat_id) ?? [];
-      tail.push({ id: row.id, storedSeq: row.stored_seq, keyId: row.key_id, ts: row.ts, type: row.type,
-        flags: row.flags, quotedFromMe: row.quoted_from_me === 1, senderId: row.sender_id, text: row.text ?? "", transcript: row.transcript });
-      result.set(row.chat_id, tail);
-    }
+    this.c.read(() => {
+      for (const { chatId, family, span } of inputs) {
+        if (family.length === 1 && (span.excludeSenders === undefined || span.excludeSenders.size === 0)) {
+          const rows = singleStmt.all(
+            family[0]!,
+            span.afterId,
+            span.untilId,
+            span.afterSeq,
+            span.untilSeq,
+            now
+          ) as Array<{
+            id: number;
+            stored_seq: number;
+            key_id: string;
+            ts: number;
+            type: string;
+            flags: number;
+            quoted_from_me: number | null;
+            sender_id: number | null;
+            text: string | null;
+            transcript: string | null;
+          }>;
+          if (rows.length > 0) {
+            result.set(
+              chatId,
+              rows.map((row) => ({
+                id: row.id,
+                storedSeq: row.stored_seq,
+                keyId: row.key_id,
+                ts: row.ts,
+                type: row.type,
+                flags: row.flags,
+                quotedFromMe: row.quoted_from_me === 1,
+                senderId: row.sender_id,
+                text: row.text ?? "",
+                transcript: row.transcript,
+              }))
+            );
+          }
+        } else {
+          const tail = this.inboundTail(family, span, now, limit, maxChars);
+          if (tail.length > 0) result.set(chatId, tail);
+        }
+      }
+    });
     return result;
+  }
+
+  /** Lightweight TailMessage lookup by primary keys (used for batched addressed-group messages). */
+  tailsByIds(ids: readonly number[]): Map<number, TailMessage> {
+    const out = new Map<number, TailMessage>();
+    if (ids.length === 0) return out;
+    for (const row of this.c.all<{
+      id: number;
+      stored_seq: number;
+      key_id: string;
+      ts: number;
+      type: string;
+      flags: number;
+      quoted_from_me: number | null;
+      sender_id: number | null;
+      text: string | null;
+      transcript: string | null;
+    }>(
+      `SELECT m.id, coalesce(m.stored_seq, 0) AS stored_seq, m.key_id, m.ts, m.type, m.flags, m.quoted_from_me, m.sender_id,
+         substr(m.text, 1, 2000) AS text, substr(m.transcript, 1, 2000) AS transcript
+       FROM messages m WHERE m.id IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(ids)
+    )) {
+      out.set(row.id, {
+        id: row.id,
+        storedSeq: row.stored_seq,
+        keyId: row.key_id,
+        ts: row.ts,
+        type: row.type,
+        flags: row.flags,
+        quotedFromMe: row.quoted_from_me === 1,
+        senderId: row.sender_id,
+        text: row.text ?? "",
+        transcript: row.transcript,
+      });
+    }
+    return out;
+  }
+
+  /** Raw protobuf bytes for one message by PK (used to check forwarded flag without 6-table hydration). */
+  rawById(id: number): Uint8Array | null {
+    return this.c.get<{ raw: Uint8Array | null }>("SELECT raw FROM messages WHERE id = ?+0", id)?.raw ?? null;
+  }
+
+  /** True when `contactId` left a live reaction on any of `messageIds` (PK-indexed, skips votes/receipts). */
+  hasReactionBy(messageIds: readonly number[], contactId: number): boolean {
+    if (messageIds.length === 0) return false;
+    if (messageIds.length === 1) {
+      return (
+        this.c.get(
+          "SELECT 1 FROM reactions WHERE message_id = ?+0 AND contact_id = ?+0 AND emoji <> '' LIMIT 1",
+          messageIds[0]!,
+          contactId
+        ) !== undefined
+      );
+    }
+    return (
+      this.c.get(
+        "SELECT 1 FROM reactions WHERE message_id IN (SELECT value FROM json_each(?)) AND contact_id = ?+0 AND emoji <> '' LIMIT 1",
+        JSON.stringify(messageIds),
+        contactId
+      ) !== undefined
+    );
   }
 
   /** Who wrote most in the chat in the span, at most `limit`, the most recent first among equals. */
@@ -481,17 +583,19 @@ export class Digest {
   ): number | null {
     const inChat = familyCondition(family);
     const inSpan = spanOf(span);
+    const hasExclude = options.excludeSenders !== undefined && options.excludeSenders.size > 0;
+    const excludeClause = hasExclude
+      ? " AND (m.sender_id IS NULL OR m.sender_id NOT IN (SELECT value FROM json_each(?)))"
+      : "";
+    const params: Array<number | string> = [...inChat.params, ...inSpan.params, now];
+    if (hasExclude) params.push(JSON.stringify([...options.excludeSenders!]));
+    params.push(options.min ?? 2);
     return (
       this.c.get<{ id: number }>(
         `SELECT m.id FROM messages m CROSS JOIN chats c ON c.id = m.chat_id CROSS JOIN reactions r ON r.message_id = m.id
-         WHERE ${inChat.sql} AND ${inSpan.sql} AND ${INBOUND} AND r.emoji <> ''
-           AND (m.sender_id IS NULL OR m.sender_id NOT IN (SELECT value FROM json_each(?)))
-         GROUP BY m.id HAVING count(*) >= ? ORDER BY count(*) DESC, m.id DESC LIMIT 1`,
-        ...inChat.params,
-        ...inSpan.params,
-        now,
-        JSON.stringify([...(options.excludeSenders ?? [])]),
-        options.min ?? 2
+         WHERE ${inChat.sql} AND ${inSpan.sql} AND ${INBOUND} AND r.emoji <> ''${excludeClause}
+         GROUP BY m.id HAVING count(*) >= ?+0 ORDER BY count(*) DESC, m.id DESC LIMIT 1`,
+        ...params
       )?.id ?? null
     );
   }
@@ -550,7 +654,7 @@ export class Digest {
   openPolls(span: DigestSpan, now: number, voterId: number | null): WindowMessage[] {
     return this.windowRows(
       "messages_polls",
-      "m.type IN ('poll', 'event') AND m.from_me = 0 AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.message_id = m.id AND v.contact_id = ?)",
+      "m.type IN ('poll', 'event') AND m.from_me = 0 AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.message_id = m.id AND v.contact_id = ?+0)",
       span,
       now,
       [voterId ?? -1]
@@ -575,7 +679,7 @@ export class Digest {
         `SELECT m.id, coalesce(m.stored_seq, 0) AS stored_seq, m.key_id, coalesce(ck.id, c.id) AS chat_id, coalesce(ck.jid, c.jid) AS chat_jid,
            m.from_me, m.sender_id, m.ts, m.type, substr(m.text, 1, 300) AS text
          FROM messages m INDEXED BY ${index} CROSS JOIN chats c ON c.id = m.chat_id LEFT JOIN chats ck ON ck.id = c.merged_into
-         WHERE ${inSpan.sql} AND ${where} AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?)
+         WHERE ${inSpan.sql} AND ${where} AND m.deleted_at IS NULL AND (m.expires_at IS NULL OR m.expires_at > ?+0)
            AND m.ts > coalesce(c.cleared_through_ts, 0)
          ORDER BY m.id`,
         ...inSpan.params,
@@ -601,7 +705,7 @@ export class Digest {
     const inSpan = spanOf(span);
     const rows = this.c.all<{ sender_id: number | null; n: number }>(
       `SELECT m.sender_id, count(*) AS n FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
-       WHERE m.chat_id = ? AND ${inSpan.sql} AND ${INBOUND}
+       WHERE m.chat_id = ?+0 AND ${inSpan.sql} AND ${INBOUND}
        GROUP BY m.sender_id ORDER BY max(m.id) DESC`,
       statusChatId,
       ...inSpan.params,

@@ -8,13 +8,20 @@
  */
 import { FOLD_RUNS } from "./fold-table.js";
 
-const REMOVED_DIACRITICS = new Set([
-  0x0300, 0x0301, 0x0302, 0x0303, 0x0304, 0x0306, 0x0307, 0x0308, 0x0309, 0x030a, 0x030b, 0x030c,
-  0x030f, 0x0311, 0x031b, 0x0323, 0x0324, 0x0325, 0x0326, 0x0327, 0x0328, 0x032d, 0x032e, 0x0330, 0x0331,
-]);
+// Bitmasks for SQLite's removable combining marks in U+0300..U+0331.
+// Low 32 bits cover 0x0300..0x031f; high 18 bits cover 0x0320..0x0331.
+const DIAC_LO =
+  (1 << 0x00) | (1 << 0x01) | (1 << 0x02) | (1 << 0x03) | (1 << 0x04) | (1 << 0x06) | (1 << 0x07) |
+  (1 << 0x08) | (1 << 0x09) | (1 << 0x0a) | (1 << 0x0b) | (1 << 0x0c) | (1 << 0x0f) | (1 << 0x11) |
+  (1 << 0x1b);
+const DIAC_HI =
+  (1 << 0x03) | (1 << 0x04) | (1 << 0x05) | (1 << 0x06) | (1 << 0x07) | (1 << 0x08) | (1 << 0x0d) |
+  (1 << 0x0e) | (1 << 0x10) | (1 << 0x11);
 
 function removedDiacritic(cp: number): boolean {
-  return cp >= 0x0300 && cp <= 0x0331 && REMOVED_DIACRITICS.has(cp);
+  if (cp < 0x0300 || cp > 0x0331) return false;
+  const off = cp - 0x0300;
+  return off < 32 ? ((DIAC_LO >>> off) & 1) !== 0 : ((DIAC_HI >>> (off - 32)) & 1) !== 0;
 }
 
 const BMP = new Uint16Array(0x10000);
@@ -28,15 +35,66 @@ for (const [first, count, delta, step] of FOLD_RUNS) {
   }
 }
 
+/** Lazy reverse map from folded code point to extra source code points that fold into it. */
+let reverseFold: Map<number, number[]> | null = null;
+function reverseMap(): Map<number, number[]> {
+  if (reverseFold !== null) return reverseFold;
+  const map = new Map<number, number[]>();
+  for (const [first, count, delta, step] of FOLD_RUNS) {
+    if (delta === 0) continue;
+    for (let k = 0; k < count; k++) {
+      const cp = first + k * step;
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const target = cp + delta;
+      let list = map.get(target);
+      if (list === undefined) map.set(target, (list = []));
+      list.push(cp);
+    }
+  }
+  reverseFold = map;
+  return map;
+}
+
 /** Every code point that folds to `target`, itself included when it folds to itself. */
 function sourcesOf(target: number): number[] {
   const out: number[] = [];
-  for (let cp = 0; cp < BMP.length; cp++) {
-    if (BMP[cp] === target && !(cp >= 0xd800 && cp <= 0xdfff)) out.push(cp);
+  if (target < 0x10000) {
+    if (BMP[target] === target && !(target >= 0xd800 && target <= 0xdfff)) out.push(target);
+  } else if (!ASTRAL.has(target)) {
+    out.push(target);
   }
-  for (const [cp, folded] of ASTRAL) if (folded === target) out.push(cp);
-  if (target >= 0x10000 && !ASTRAL.has(target)) out.push(target);
+  const extra = reverseMap().get(target);
+  if (extra !== undefined) {
+    for (let i = 0; i < extra.length; i++) out.push(extra[i]!);
+  }
   return out;
+}
+
+/**
+ * Source characters of the rarest code point in `foldedNeedle` when at most
+ * `maxSources` code points fold to it; null otherwise. Used as a sound SQL
+ * `instr()` prefilter for short-query scans.
+ */
+export function rarestSourcesOf(foldedNeedle: string, maxSources = 8): string[] | null {
+  let best: number[] | null = null;
+  for (let i = 0; i < foldedNeedle.length; i++) {
+    let cp = foldedNeedle.charCodeAt(i);
+    if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < foldedNeedle.length) {
+      const low = foldedNeedle.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low < 0xe000) {
+        cp = (cp - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (removedDiacritic(cp)) continue;
+    const sources = sourcesOf(cp);
+    if (best === null || sources.length < best.length) {
+      best = sources;
+      if (best.length <= 1) break;
+    }
+  }
+  if (best === null || best.length === 0 || best.length > maxSources) return null;
+  return best.map((source) => String.fromCodePoint(source));
 }
 
 export function foldCodePoint(cp: number): number {
@@ -44,22 +102,46 @@ export function foldCodePoint(cp: number): number {
 }
 
 function fold(text: string, stripMarks: boolean): string {
-  let plain = true;
-  for (let i = 0; i < text.length; i++) {
+  const len = text.length;
+  let hasUpper = false;
+  let nonAscii = false;
+  for (let i = 0; i < len; i++) {
     const unit = text.charCodeAt(i);
-    if (unit >= 0x80 || (unit >= 0x41 && unit <= 0x5a)) {
-      plain = false;
+    if (unit >= 0x80) {
+      nonAscii = true;
       break;
     }
+    if (unit >= 0x41 && unit <= 0x5a) hasUpper = true;
   }
-  if (plain) return text;
+  if (!nonAscii) return hasUpper ? text.toLowerCase() : text;
   let out = "";
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (stripMarks && removedDiacritic(cp)) continue;
-    const folded = foldCodePoint(cp);
-    out += folded === cp ? ch : String.fromCodePoint(folded);
+  let spanStart = 0;
+  for (let i = 0; i < len; i++) {
+    let cp = text.charCodeAt(i);
+    let step = 1;
+    if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < len) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low < 0xe000) {
+        cp = (cp - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+        step = 2;
+      }
+    }
+    if (stripMarks && removedDiacritic(cp)) {
+      if (i > spanStart) out += text.slice(spanStart, i);
+      spanStart = i + step;
+      if (step === 2) i++;
+      continue;
+    }
+    const folded = cp < 0x10000 ? BMP[cp]! : (ASTRAL.get(cp) ?? cp);
+    if (folded !== cp) {
+      if (i > spanStart) out += text.slice(spanStart, i);
+      out += String.fromCodePoint(folded);
+      spanStart = i + step;
+    }
+    if (step === 2) i++;
   }
+  if (spanStart === 0) return text;
+  if (spanStart < len) out += text.slice(spanStart);
   return out;
 }
 
@@ -72,27 +154,124 @@ export function foldSearchText(text: string): string {
   return fold(text, true);
 }
 
+function hasAnyHint(text: string, hints: readonly string[]): boolean {
+  for (let i = 0; i < hints.length; i++) {
+    if (text.includes(hints[i]!)) return true;
+  }
+  return false;
+}
+
 /**
  * A test for whether a text, folded, contains `foldedNeedle`, without
  * building the folded text: code points are folded as they are read and
  * matched against the needle's. What the short-query scan runs on every row.
  */
 export function foldedMatcher(foldedNeedle: string): (text: string) => boolean {
-  const needle = Array.from(foldedNeedle, (ch) => ch.codePointAt(0)!).filter((cp) => !removedDiacritic(cp));
+  const needle: number[] = [];
+  for (let i = 0; i < foldedNeedle.length; i++) {
+    let cp = foldedNeedle.charCodeAt(i);
+    if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < foldedNeedle.length) {
+      const low = foldedNeedle.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low < 0xe000) {
+        cp = (cp - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (!removedDiacritic(cp)) needle.push(cp);
+  }
   const m = needle.length;
   if (m === 0) return () => true;
-  const last = needle[m - 1]!;
-  const window = new Array<number>(m).fill(-1);
   // A text can only match if it holds one of the characters that fold to the
   // needle's rarest one; a native indexOf rules most texts out without a fold.
-  let hints: string[] | null = null;
-  for (const cp of new Set(needle)) {
+  let bestSources: number[] | null = null;
+  const seen = new Set<number>();
+  for (let i = 0; i < m; i++) {
+    const cp = needle[i]!;
+    if (seen.has(cp)) continue;
+    seen.add(cp);
     const sources = sourcesOf(cp);
-    if (hints === null || sources.length < hints.length) hints = sources.map((source) => String.fromCodePoint(source));
+    if (bestSources === null || sources.length < bestSources.length) {
+      bestSources = sources;
+      if (bestSources.length <= 1) break;
+    }
   }
-  const prefilter = hints !== null && hints.length <= 8 ? hints : null;
+  const hints = bestSources !== null && bestSources.length <= 8 ? bestSources.map((s) => String.fromCodePoint(s)) : null;
+
+  if (m === 1) {
+    const target = needle[0]!;
+    if (hints !== null) {
+      if (hints.length === 1) {
+        const h0 = hints[0]!;
+        return (text: string): boolean => text.includes(h0);
+      }
+      if (hints.length === 2) {
+        const h0 = hints[0]!;
+        const h1 = hints[1]!;
+        return (text: string): boolean => text.includes(h0) || text.includes(h1);
+      }
+      return (text: string): boolean => hasAnyHint(text, hints);
+    }
+    return (text: string): boolean => {
+      for (let i = 0; i < text.length; i++) {
+        let cp = text.charCodeAt(i);
+        if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < text.length) {
+          const low = text.charCodeAt(i + 1);
+          if (low >= 0xdc00 && low < 0xe000) {
+            cp = (cp - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+            i++;
+          }
+        }
+        if (removedDiacritic(cp)) continue;
+        if ((cp < 0x10000 ? BMP[cp]! : (ASTRAL.get(cp) ?? cp)) === target) return true;
+      }
+      return false;
+    };
+  }
+
+  const prefilterPass =
+    hints === null
+      ? null
+      : hints.length === 1
+        ? (() => {
+            const h0 = hints[0]!;
+            return (text: string): boolean => text.includes(h0);
+          })()
+        : hints.length === 2
+          ? (() => {
+              const h0 = hints[0]!;
+              const h1 = hints[1]!;
+              return (text: string): boolean => text.includes(h0) || text.includes(h1);
+            })()
+          : (text: string): boolean => hasAnyHint(text, hints);
+
+  if (m === 2) {
+    const n0 = needle[0]!;
+    const n1 = needle[1]!;
+    return (text: string): boolean => {
+      if (prefilterPass !== null && !prefilterPass(text)) return false;
+      let prev = -1;
+      for (let i = 0; i < text.length; i++) {
+        let cp = text.charCodeAt(i);
+        if (cp >= 0xd800 && cp < 0xdc00 && i + 1 < text.length) {
+          const low = text.charCodeAt(i + 1);
+          if (low >= 0xdc00 && low < 0xe000) {
+            cp = (cp - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+            i++;
+          }
+        }
+        if (removedDiacritic(cp)) continue;
+        const folded = cp < 0x10000 ? BMP[cp]! : (ASTRAL.get(cp) ?? cp);
+        if (prev === n0 && folded === n1) return true;
+        prev = folded;
+      }
+      return false;
+    };
+  }
+
+  const last = needle[m - 1]!;
+  const window = new Int32Array(m);
   return (text: string): boolean => {
-    if (prefilter !== null && !prefilter.some((hint) => text.includes(hint))) return false;
+    if (prefilterPass !== null && !prefilterPass(text)) return false;
     let filled = 0;
     let pos = 0;
     for (let i = 0; i < text.length; i++) {
@@ -105,7 +284,7 @@ export function foldedMatcher(foldedNeedle: string): (text: string) => boolean {
         }
       }
       if (removedDiacritic(cp)) continue;
-      const folded = foldCodePoint(cp);
+      const folded = cp < 0x10000 ? BMP[cp]! : (ASTRAL.get(cp) ?? cp);
       window[pos] = folded;
       pos = pos + 1 === m ? 0 : pos + 1;
       if (filled < m) filled++;

@@ -112,8 +112,12 @@ export function privatePeople(db: AccountDb, others: readonly string[] = []): Pr
       if (sender(message.senderId)) return true;
       let theirs = chats.get(message.chatId);
       if (theirs === undefined) {
-        const row = db.identity.chatById(message.chatId);
-        theirs = jids.has(message.chatJid) || (row !== null && chat(row));
+        if (jids.has(message.chatJid)) {
+          theirs = true;
+        } else {
+          const row = db.identity.chatById(message.chatId);
+          theirs = row !== null && chat(row);
+        }
         chats.set(message.chatId, theirs);
       }
       return theirs;
@@ -196,7 +200,7 @@ export function noCatchupChats(db: AccountDb, others: readonly string[] = [], qu
   const seenChats = new Set<number>();
   for (const jid of jids) {
     if (chatKindOf(jid) !== "direct") continue;
-    const chat = db.identity.chat(jid);
+    const chat = db.identity.chatMeta(jid);
     if (chat === null || chat.kind !== "direct" || seenChats.has(chat.id)) continue;
     seenChats.add(chat.id);
     const contact = chat.contactId === null ? null : db.identity.contactById(chat.contactId);

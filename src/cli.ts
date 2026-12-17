@@ -1,15 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { accountRows, describeAccount, describeStatusAccount, type StatusAccountRow } from "./account-cli.js";
-import { AccountHub } from "./account-hub.js";
+import type { AccountHub } from "./account-hub.js";
 import { AccountRegistry, resolveAccount } from "./accounts.js";
-import { CREDENTIALS_READ_FIX, CredentialsReadError, readLinkedAccount, type LinkedAccount } from "./auth-state.js";
+import { CREDENTIALS_READ_FIX, CredentialsReadError, readLinkedAccount, type LinkedAccount } from "./credentials.js";
 import { LINK_FILE } from "./service/link.js";
 import { banner } from "./banner.js";
+import { ask, askSecret, leftoverFix, warnIfServerRunning } from "./cli-prompt.js";
 import { BAILEYS_VERSION, WAZAP_VERSION, paths, type AccountPaths, type Config, type Paths } from "./config.js";
 import { connectNext, whereInstalled, type Install } from "./connect.js";
 import { CONTROL_ROUTES, LOGOUT_WAIT_MS, askRunningServer, isLogoutOutcome, startControlEndpoint } from "./control.js";
@@ -18,37 +17,17 @@ import { DEPS, ensureDeps } from "./deps.js";
 import { checkLine, checkLines, recallEnabled, runChecks, type Check } from "./doctor.js";
 import { withCode } from "./error-code.js";
 import { WazapError, asWazapError } from "./errors.js";
+import { clockLabel, formatAge } from "./format.js";
 import { normalizePhone } from "./ids.js";
 import { lockHolder, releaseLock, writeLock } from "./lock.js";
 import { log, logError, say } from "./logger.js";
 import { logoutAccount, logoutLines, type LogoutOutcome } from "./logout.js";
-import { clockLabel, formatAge } from "./messages.js";
-import { oauthProblem } from "./oauth.js";
-import {
-  downloadEmbed,
-  embedModelSpec,
-  readRecallSettings,
-  type RecallSettings,
-} from "./recall/index.js";
-import { PAIRING_TIMEOUT_MS, linkSession, prettyCode, settledAccount, startPairing } from "./pairing.js";
-import { ACCOUNTS_STOP_MS, drainHttpEndpoints, drainWithin, HTTP_DRAIN_MS, runHttp, runStdio, startLoopbackEndpoint } from "./server.js";
+import type { RecallSettings } from "./recall/types.js";
 import { SUPERVISORS, fetchHealth, readService, reinstallCommand, serviceHolding, serviceStopMs, tunnelsTo, type Supervisor } from "./service.js";
 import { applyWrites } from "./settings.js";
 import { watchInstalledVersion } from "./version-watch.js";
 import { storageReport, type StorageReport } from "./storage-status.js";
-import {
-  MODELS,
-  downloadModel,
-  maskKey,
-  modelSpec,
-  readTranscribeSettings,
-  stripPasted,
-  transcribeFile,
-  transcribeReady,
-  type ModelSpec,
-  type ProviderName,
-  type TranscribeSettings,
-} from "./transcribe/index.js";
+import type { ModelSpec, ProviderName, TranscribeSettings } from "./transcribe/index.js";
 import {
   bold,
   box,
@@ -74,7 +53,9 @@ import {
 } from "./ui.js";
 import { loginWizardSteps, maybeWizard, qrScreenBody, wizFail, wizInfo, wizOk, wizWarn, type Wizard } from "./wizard.js";
 import type { ConnectionStatus } from "./wa-types.js";
-import { WhatsAppService } from "./whatsapp.js";
+import type { WhatsAppService } from "./whatsapp.js";
+
+export { ask, askSecret, leftoverFix, warnIfServerRunning };
 
 /** How long a probe waits for the socket to settle; tests shorten it through the environment. */
 const LIVE_TIMEOUT_MS = Number.parseInt(process.env.WAZAP_LIVE_TIMEOUT_MS ?? "", 10) || 15_000;
@@ -123,7 +104,8 @@ interface StatusReport {
   live?: LiveReport;
 }
 
-function openService(config: Config): WhatsAppService {
+async function openService(config: Config): Promise<WhatsAppService> {
+  const { WhatsAppService } = await import("./whatsapp.js");
   const { account, paths: accountStorage } = resolveAccount(config.dataDir, config.accountId);
   return new WhatsAppService(config, account, accountStorage);
 }
@@ -317,7 +299,7 @@ export async function runLiveProbe(config: Config): Promise<LiveReport> {
     );
   }
 
-  const wa = openService(config);
+  const wa = await openService(config);
   const deadline = Date.now() + LIVE_TIMEOUT_MS;
   try {
     await wa.start();
@@ -371,7 +353,7 @@ export async function runContacts(config: Config): Promise<void> {
     process.exit(1);
   }
 
-  const wa = openService(config);
+  const wa = await openService(config);
   const spin = spinner("Asking WhatsApp for your address book…");
   try {
     await wa.start();
@@ -408,6 +390,7 @@ function mib(bytes: number): number {
 
 /** `wazap transcribe download` and `wazap transcribe test <audio file>`. */
 export async function runTranscribe(config: Config): Promise<void> {
+  const { modelSpec, readTranscribeSettings } = await import("./transcribe/index.js");
   const [verb, file] = config.args;
   const settings = readTranscribeSettings(process.env, config.dataDir);
   if (verb === "download" && file === undefined) {
@@ -431,6 +414,7 @@ export async function runTranscribe(config: Config): Promise<void> {
  * trusted, which is why the line starts as a check and only then becomes a fetch.
  */
 export async function downloadTranscribeModel(settings: TranscribeSettings, spec: ModelSpec): Promise<void> {
+  const { downloadModel } = await import("./transcribe/index.js");
   const spin = spinner(`Checking ${spec.file}…`);
   try {
     const result = await downloadModel(settings.modelsDir, spec, (progress) => {
@@ -455,12 +439,14 @@ export async function runEmbed(config: Config): Promise<void> {
     );
   }
   await ensureDeps([DEPS.llama], config);
+  const { readRecallSettings } = await import("./recall/index.js");
   const settings = readRecallSettings(process.env, config.dataDir);
   await downloadEmbedModel(settings, config.modelName);
 }
 
 /** The same check-then-fetch dance downloadTranscribeModel does, for the embed table. */
 export async function downloadEmbedModel(settings: RecallSettings, modelName?: string): Promise<void> {
+  const { downloadEmbed, embedModelSpec } = await import("./recall/index.js");
   const spec = embedModelSpec(modelName ?? settings.model);
   const spin = spinner(`Checking ${spec.file}…`);
   try {
@@ -475,27 +461,27 @@ export async function downloadEmbedModel(settings: RecallSettings, modelName?: s
   }
 }
 
-/** What identifies each provider on screen. Keyed like PROVIDERS, never branched on. */
-const PROVIDER_ROWS: Record<ProviderName, (settings: TranscribeSettings) => [string, string][]> = {
-  local: (settings) => [
-    ["provider", "local (whisper.cpp)"],
-    ["model", MODELS[settings.model].file],
-  ],
-  openai: (settings) => [
-    ["provider", `openai (${new URL(settings.baseUrl).host})`],
-    ["model", settings.apiModel],
-    settings.auth === null ? ["key", maskKey(settings.apiKey)] : ["auth", "set"],
-  ],
-};
-
 async function testTranscribe(settings: TranscribeSettings, file: string): Promise<void> {
+  const { MODELS, maskKey, transcribeFile, transcribeReady } = await import("./transcribe/index.js");
   const readiness = await transcribeReady(settings);
   const provider = settings.provider;
   if (provider === null || !readiness.ok) {
     throw new WazapError("TRANSCRIBE_UNAVAILABLE", readiness.detail, readiness.fix);
   }
 
-  for (const [label, value] of PROVIDER_ROWS[provider](settings)) say(row(label, value));
+  const providerRows: Record<ProviderName, (s: TranscribeSettings) => [string, string][]> = {
+    local: (s) => [
+      ["provider", "local (whisper.cpp)"],
+      ["model", MODELS[s.model].file],
+    ],
+    openai: (s) => [
+      ["provider", `openai (${new URL(s.baseUrl).host})`],
+      ["model", s.apiModel],
+      s.auth === null ? ["key", maskKey(s.apiKey)] : ["auth", "set"],
+    ],
+  };
+
+  for (const [label, value] of providerRows[provider](settings)) say(row(label, value));
   say(row("language", settings.language));
   say("");
 
@@ -510,21 +496,6 @@ async function testTranscribe(settings: TranscribeSettings, file: string): Promi
   ];
   say(ok(facts.filter((fact) => fact !== undefined).join(" · ")));
   say(`"${transcript.text}"`);
-}
-
-/**
- * The one line that names the leftover pid, so greet, login and logout cannot
- * drift. `kill` on a service-held pid just gets it restarted by the supervisor,
- * so that case names the service verb instead.
- */
-export function leftoverFix(pid: number, heldByService = false): string {
-  return heldByService ? "stop it first: `wazap service stop`" : `stop it first: kill ${pid}`;
-}
-
-/** A setting the running server reads only at start asks for a restart, on the spot. */
-export function warnIfServerRunning(config: Config): void {
-  const running = lockHolder(paths(config.dataDir).lockFile);
-  if (running !== null) say(warn(`A server is running (pid ${running}); restart it for this to apply.`));
 }
 
 /**
@@ -638,6 +609,7 @@ export async function runServe(config: Config): Promise<void> {
       process.exit(1);
     }
     if (config.transport === "http") {
+      const { oauthProblem } = await import("./oauth.js");
       const problem = oauthProblem(config);
       if (problem) {
         say(fail(problem));
@@ -667,6 +639,12 @@ export async function runServe(config: Config): Promise<void> {
     removeDaemon(p.controlFile);
     releaseLock(p.lockFile);
   });
+
+  // Heavy server & WhatsApp modules stay out of bridged clients and lightweight CLI commands.
+  const [
+    { AccountHub },
+    { ACCOUNTS_STOP_MS, drainHttpEndpoints, drainWithin, HTTP_DRAIN_MS, runHttp, runStdio, startLoopbackEndpoint },
+  ] = await Promise.all([import("./account-hub.js"), import("./server.js")]);
 
   let hub: AccountHub;
   try {
@@ -885,6 +863,7 @@ export async function linkAndSync(
       else say(ok(maskNumber(phone)));
     }
 
+    const { PAIRING_TIMEOUT_MS } = await import("./pairing.js");
     const waiting = new Countdown(Date.now() + PAIRING_TIMEOUT_MS);
     if (!w) announce("Link your phone");
 
@@ -941,6 +920,7 @@ async function linkByCode(
   waiting: Countdown,
   w: Wizard | null
 ): Promise<LinkedAccount> {
+  const { PAIRING_TIMEOUT_MS, prettyCode, startPairing } = await import("./pairing.js");
   const pairing = await startPairing(authDir, phone, PAIRING_TIMEOUT_MS);
   const pretty = prettyCode(pairing.code);
   if (!humanLayout()) say(`pairing code: ${pretty}`);
@@ -961,11 +941,9 @@ async function linkByCode(
 }
 
 async function linkByQr(p: AccountPaths, waiting: Countdown, w: Wizard | null): Promise<LinkedAccount> {
-  // The QR drawers are only needed by this one login path, not by serve.
-  const [{ default: qrcode }, { default: qrcodeTerminal }] = await Promise.all([
-    import("qrcode"),
-    import("qrcode-terminal"),
-  ]);
+  // The QR drawers and pairing stack are only needed by this one login path, not by serve.
+  const [{ default: qrcode }, { default: qrcodeTerminal }, { PAIRING_TIMEOUT_MS, linkSession, settledAccount }] =
+    await Promise.all([import("qrcode"), import("qrcode-terminal"), import("./pairing.js")]);
   if (w) {
     await w.next("Scan this with WhatsApp");
     waiting.start("Waiting for a QR from WhatsApp…");
@@ -1058,7 +1036,7 @@ const HISTORY_QUIET_MS = 3_000;
  * over here and stays up until the history has landed and gone quiet.
  */
 async function syncAfterLink(config: Config, w: Wizard | null = null): Promise<void> {
-  const wa = openService(config);
+  const wa = await openService(config);
   const spin = spinner("Syncing your chats…");
   try {
     await wa.start();
@@ -1209,36 +1187,6 @@ export async function offerWrites(config: Config, w: Wizard | null = null): Prom
   const question = "Allow the agent to send messages, react and manage chats? [y/N] ";
   const answer = w ? await w.prompt(question) : await ask(`${brand("?")} ${question}`);
   applyWrites(config, /^y(es)?$/i.test(answer.trim()));
-}
-
-export async function ask(question: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    return await rl.question(question);
-  } finally {
-    rl.close();
-  }
-}
-
-/**
- * A secret typed at the prompt, echoed nowhere: not as characters, not as stars.
- * readline is given no output stream at all, which is the only mute that holds
- * on current Node — overriding `_writeToOutput` no longer reaches the interface's
- * own writer. `terminal` still follows the real stdin, so a TTY goes into raw
- * mode (the kernel stops echoing too) and a pipe reads one line for a script.
- */
-export async function askSecret(question: string): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: undefined, terminal: process.stdin.isTTY === true });
-  process.stderr.write(question);
-  try {
-    // End of input answers nothing rather than hanging the command, and the
-    // caller refuses an empty secret.
-    const answered = rl.question("").catch(() => "");
-    return stripPasted(await Promise.race([answered, once(rl, "close").then(() => "")]));
-  } finally {
-    rl.close();
-    process.stderr.write("\n");
-  }
 }
 
 const PHONE_ATTEMPTS = 3;

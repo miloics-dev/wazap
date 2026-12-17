@@ -7,8 +7,7 @@
  */
 
 import { formatAge } from "./messages.js";
-import type { StatusInfo, SyncState } from "./wa-types.js";
-import type { WhatsAppApi } from "./wa-types.js";
+import { statusSummaryOf, type AccountStatusSummary, type StatusInfo, type SyncState, type WhatsAppApi } from "./wa-types.js";
 
 /** Same horizon as STALE_INBOUND_MS in whatsapp.ts: 24 h quiet while connected reads as a phone offline. */
 export const STALE_AFTER_MS = 24 * 3_600_000;
@@ -32,7 +31,7 @@ export interface HistoryFreshness {
   chat?: ChatFreshness;
 }
 
-export function historyFreshness(status: StatusInfo, now = Date.now()): HistoryFreshness {
+export function historyFreshness(status: Pick<StatusInfo, "status" | "sync" | "last_message_received_at">, now = Date.now()): HistoryFreshness {
   const at = status.last_message_received_at === null ? null : Date.parse(status.last_message_received_at);
   const ageMs = at === null || Number.isNaN(at) ? null : Math.max(0, now - at);
   return {
@@ -61,10 +60,10 @@ export async function chatFreshness(wa: WhatsAppApi, chatId: string, now = Date.
  * the query named a chat.
  */
 export async function readFreshness(wa: WhatsAppApi, chatId: string | undefined): Promise<HistoryFreshness | null> {
-  if (typeof wa.getStatus !== "function") return null;
-  let status: StatusInfo;
+  if (typeof wa.getStatus !== "function" && typeof wa.statusSummary !== "function") return null;
+  let status: AccountStatusSummary;
   try {
-    status = wa.getStatus();
+    status = statusSummaryOf(wa);
   } catch {
     return null;
   }

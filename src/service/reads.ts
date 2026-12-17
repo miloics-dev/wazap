@@ -27,7 +27,7 @@ import {
 import { idLowerBound, idUpperBound, secondOfId, type AccountDb, type ActivityKey, type ActivityRow, type ChatKind, type MessageRefRow, type Page, type StoredMessage } from "../db/index.js";
 import { draftContextFor, styleCheckFor, type DraftContext, type StyleCheck } from "../draft-style.js";
 import { isGroupId, isNoiseJid, STATUS_JID } from "../ids.js";
-import { decodeChatBytes } from "../store.js";
+import { decodeChatBytes } from "../wa-proto.js";
 import { formatAge, fullMessageDetails, isoWithOffset, mediaViewOnce, mentionedJids, quotedSenderJid, viewText } from "../messages.js";
 import { normalizeTag, withoutPrivateQuote, withoutWords } from "../private-contacts.js";
 import { frozenReceiptText } from "../drafts.js";
@@ -65,7 +65,7 @@ import type { AccountStorage } from "./storage.js";
 import type { MessageViews } from "./views.js";
 import type { AccountVoice } from "./voice.js";
 import { CONTEXT_SHOWN, contextRows, laterOf, renderContexts } from "./search-context.js";
-import { literalMatches } from "../search-query.js";
+import { literalMatcher } from "../search-query.js";
 
 /** Unknown sends a read of one chat lists at most. */
 const UNCONFIRMED_SENDS_SHOWN = 20;
@@ -127,6 +127,8 @@ function exactLocation(raw: WAMessage): { location?: { latitude: number; longitu
 }
 
 export class AccountReads {
+  private lidJidsCache: { db: AccountDb; writeVersion: number; jids: string[] } | null = null;
+
   constructor(
     private readonly host: ReadsHost,
     private readonly identity: AccountIdentity,
@@ -143,10 +145,19 @@ export class AccountReads {
       await this.host.waitForSync();
       // The lookup can teach a pairing, and a pairing folds a lid chat into its
       // number's: it comes first, and the fold is let land before the list is read.
-      const lidChats = this.storage.db.identity.lidChats().filter((chat) => this.views.listed(chat));
-      await this.identity.learnLidPhones(lidChats.map((chat) => chat.jid));
-      await this.host.foldsSettled();
       const db = this.storage.db;
+      const canCacheLids = !db.readOnly && !db.inTransaction;
+      let lidJids: string[];
+      if (canCacheLids && this.lidJidsCache !== null && this.lidJidsCache.db === db && this.lidJidsCache.writeVersion === db.writeVersion) {
+        lidJids = this.lidJidsCache.jids;
+      } else {
+        lidJids = db.identity.listedLidJids().filter((jid) => !isNoiseJid(jid));
+        if (canCacheLids) this.lidJidsCache = { db, writeVersion: db.writeVersion, jids: lidJids };
+      }
+      if (lidJids.length > 0) {
+        await this.identity.learnLidPhones(lidJids);
+      }
+      await this.host.foldsSettled();
       const tag = opts.tag === undefined ? undefined : normalizeTag(opts.tag);
       const tagged = tag === undefined ? null : new Set(db.identity.chatIdsTagged(tag));
       // A cursor holds on to the list it came from: the filter, and the tag when there is one.
@@ -188,8 +199,11 @@ export class AccountReads {
       }
       const people = this.identity.privateScope(opts.private);
       const lastIds = selected.flatMap(({ chat }) => chat.lastMessageId === null ? [] : [chat.lastMessageId]);
-      const lastMessages = new Map(db.messages.byIds(lastIds).map((message) => [message.id, message]));
-      const chats = selected.map(({ chat }) => this.views.chatSummary(chat, chat.proto === null ? null : decodeChatBytes(chat.proto), people, lastMessages));
+      const lastMessages = new Map(db.messages.byIds(lastIds, { light: true }).map((message) => [message.id, message]));
+      const now = Date.now();
+      const chats = selected.map(({ chat }) =>
+        this.views.chatSummary(chat, isGroupId(chat.jid) && chat.proto !== null ? decodeChatBytes(chat.proto) : null, people, lastMessages, now)
+      );
       const nextCursor = more && selected.length > 0 ? Buffer.from(JSON.stringify([listing, ...selected.at(-1)!.key])).toString("base64url") : null;
       return { ...this.host.synced(chats), nextCursor };
     });
@@ -201,13 +215,18 @@ export class AccountReads {
       const jid = this.identity.resolveId(chatId);
       await this.host.waitForSync();
       await this.groups.learnParticipants(jid);
-      await this.identity.learnLidPhones([jid]);
+      if (jid.endsWith("@lid")) await this.identity.learnLidPhones([jid]);
       const windowed = window.sinceMs !== undefined || window.untilMs !== undefined || window.afterId !== undefined || window.oldestFirst === true;
       let afterAnchorId: number | undefined;
       let effectiveWindow = window;
+      let chatJidCanonical: string | undefined;
+      const resolveChatCanonical = (): string | undefined => {
+        if (chatJidCanonical === undefined) chatJidCanonical = this.storage.db.identity.chatMeta(jid)?.jid ?? "";
+        return chatJidCanonical || undefined;
+      };
       if (window.afterId !== undefined) {
         const afterMsg = this.views.storedOrThrow(window.afterId);
-        if (this.storage.db.identity.chat(jid)?.jid === afterMsg.chatJid) afterAnchorId = afterMsg.id;
+        if (resolveChatCanonical() === afterMsg.chatJid) afterAnchorId = afterMsg.id;
         else effectiveWindow = { ...window, sinceMs: Math.max(window.sinceMs ?? 0, afterMsg.ts + 1000) };
       }
 
@@ -216,14 +235,14 @@ export class AccountReads {
         let inChat = true;
         if (before !== undefined) {
           const anchor = this.views.storedOrThrow(before);
-          inChat = this.storage.db.identity.chat(jid)?.jid === anchor.chatJid;
+          inChat = resolveChatCanonical() === anchor.chatJid;
           beforeId = anchor.id;
         }
-        const { page, stoppedAt } = inChat ? this.walkForward(jid, limit, afterAnchorId, beforeId, types, effectiveWindow) : { page: [] };
-        const facts = this.windowFactsForward(jid, page, limit, beforeId, afterAnchorId, types, effectiveWindow, stoppedAt);
+        const walked = inChat ? this.walkForward(jid, limit, afterAnchorId, beforeId, types, effectiveWindow, true) : { page: [], hasMore: false };
+        const facts = this.windowFactsForward(jid, walked.page, limit, beforeId, afterAnchorId, types, effectiveWindow, walked.stoppedAt, walked.hasMore);
         const read: ChatRead = {
-          ...this.host.synced(this.views.viewsOfStored(page)),
-          ...scanStop(stoppedAt),
+          ...this.host.synced(this.views.viewsOfStored(walked.page)),
+          ...scanStop(walked.stoppedAt),
           ...facts,
         };
         const unconfirmed =
@@ -234,11 +253,11 @@ export class AccountReads {
       }
 
       if (before === undefined) {
-        const { page, stoppedAt } = this.walk(jid, limit, undefined, types, effectiveWindow, afterAnchorId);
+        const walked = this.walk(jid, limit, undefined, types, effectiveWindow, afterAnchorId, windowed);
         const read: ChatRead = {
-          ...this.host.synced(this.views.viewsOfStored(page)),
-          ...scanStop(stoppedAt),
-          ...(windowed ? this.windowFacts(jid, page, limit, types, effectiveWindow, stoppedAt, undefined, afterAnchorId) : {}),
+          ...this.host.synced(this.views.viewsOfStored(walked.page)),
+          ...scanStop(walked.stoppedAt),
+          ...(windowed ? this.windowFacts(jid, walked.page, limit, types, effectiveWindow, walked.stoppedAt, undefined, afterAnchorId, walked.hasMore) : {}),
         };
         // The newest page is where a send handed to WhatsApp would show: until its echo comes, say it may be on its way.
         const unconfirmed = types === undefined && effectiveWindow.untilMs === undefined ? this.unconfirmedSends(jid) : [];
@@ -246,14 +265,14 @@ export class AccountReads {
       }
 
       const anchor = this.views.storedOrThrow(before);
-      const inChat = this.storage.db.identity.chat(jid)?.jid === anchor.chatJid;
-      const stored = inChat ? this.walk(jid, limit, anchor.id, types, effectiveWindow, afterAnchorId) : { page: [] };
+      const inChat = resolveChatCanonical() === anchor.chatJid;
+      const stored = inChat ? this.walk(jid, limit, anchor.id, types, effectiveWindow, afterAnchorId, windowed) : { page: [], hasMore: false };
       // A walk the scan bound stopped has not reached what is stored before it: the phone is not asked, the page says where to go on.
       if (stored.page.length > 0 || stored.stoppedAt !== undefined) {
         return {
           ...this.host.synced(this.views.viewsOfStored(stored.page)),
           ...scanStop(stored.stoppedAt),
-          ...(windowed ? this.windowFacts(jid, stored.page, limit, types, effectiveWindow, stored.stoppedAt, undefined, afterAnchorId) : {}),
+          ...(windowed ? this.windowFacts(jid, stored.page, limit, types, effectiveWindow, stored.stoppedAt, undefined, afterAnchorId, stored.hasMore) : {}),
         };
       }
       let asked = anchor;
@@ -269,20 +288,20 @@ export class AccountReads {
         if (oldest !== null) asked = oldest;
       }
       await this.host.fetchOlder(sock, asked, limit);
-      const fetched = inChat ? this.walk(jid, limit, anchor.id, types, effectiveWindow, afterAnchorId) : { page: [] };
+      const fetched = inChat ? this.walk(jid, limit, anchor.id, types, effectiveWindow, afterAnchorId, windowed) : { page: [], hasMore: false };
       // The phone may hold more than it sent in time: an empty answer says it was asked, never that the chat starts here.
       return {
         ...this.host.synced(this.views.viewsOfStored(fetched.page)),
         older: { askedPhone: true, received: fetched.page.length },
         ...scanStop(fetched.stoppedAt),
-        ...(windowed ? this.windowFacts(jid, fetched.page, limit, types, effectiveWindow, fetched.stoppedAt, asked.id, afterAnchorId) : {}),
+        ...(windowed ? this.windowFacts(jid, fetched.page, limit, types, effectiveWindow, fetched.stoppedAt, asked.id, afterAnchorId, fetched.hasMore) : {}),
       };
     });
   }
 
   /** Whether the chat stores any message older than the id `before`. */
   private storedBefore(jid: string, before: number): boolean {
-    return this.storage.db.messages.chatPage(jid, { limit: 1, before }).items.length > 0;
+    return this.storage.db.messages.chatRefs(jid, { limit: 1, before }).items.length > 0;
   }
 
   /**
@@ -303,14 +322,15 @@ export class AccountReads {
     window: ReadWindow,
     stoppedAt: StoredMessage | undefined,
     askedFrom?: number,
-    afterId?: number
+    afterId?: number,
+    knownMore?: boolean
   ): Pick<ChatRead, "window"> {
     const oldest = page[0];
     const probe = () => {
       const next = this.walk(jid, 1, oldest!.id, types, window, afterId);
       return next.page.length > 0 || next.stoppedAt !== undefined;
     };
-    const more = stoppedAt !== undefined || (page.length >= limit && oldest !== undefined && probe());
+    const more = stoppedAt !== undefined || (knownMore !== undefined ? knownMore : page.length >= limit && oldest !== undefined && probe());
     if (more || afterId !== undefined || (window.sinceMs !== undefined && this.storedBefore(jid, idLowerBound(window.sinceMs)))) {
       return { window: { more, storedFrom: null } };
     }
@@ -328,14 +348,15 @@ export class AccountReads {
     afterId: number | undefined,
     types: MessageType[] | undefined,
     window: ReadWindow,
-    stoppedAt: StoredMessage | undefined
+    stoppedAt: StoredMessage | undefined,
+    knownMore?: boolean
   ): Pick<ChatRead, "window"> {
     const newest = page.at(-1);
     const probe = () => {
       const next = this.walkForward(jid, 1, newest!.id, beforeId, types, window);
       return next.page.length > 0 || next.stoppedAt !== undefined;
     };
-    const more = stoppedAt !== undefined || (page.length >= limit && newest !== undefined && probe());
+    const more = stoppedAt !== undefined || (knownMore !== undefined ? knownMore : page.length >= limit && newest !== undefined && probe());
     const nextAfter = more && stoppedAt === undefined && newest !== undefined ? { nextAfter: newest.sid } : {};
     const startsInside =
       afterId === undefined &&
@@ -353,8 +374,9 @@ export class AccountReads {
    */
   unconfirmedSends(jid: string): UnconfirmedSend[] {
     const db = this.storage.readyDb();
-    if (db === null) return [];
-    const chats = [...new Set([jid, db.identity.chat(jid)?.jid].filter((id): id is string => typeof id === "string"))];
+    if (db === null || !db.sends.hasAnyUnknown()) return [];
+    const canonical = db.identity.chatMeta(jid)?.jid;
+    const chats = canonical !== undefined && canonical !== jid ? [jid, canonical] : [jid];
     return db.sends.unknownIn(chats, UNCONFIRMED_SENDS_SHOWN).map((row) => ({
       draft_id: row.draftId,
       text: frozenReceiptText(row),
@@ -376,18 +398,61 @@ export class AccountReads {
     before: number | undefined,
     types?: MessageType[],
     window: ReadWindow = {},
-    afterId?: number
-  ): { page: StoredMessage[]; stoppedAt?: StoredMessage } {
+    afterId?: number,
+    checkMore = false
+  ): { page: StoredMessage[]; stoppedAt?: StoredMessage; hasMore?: boolean } {
     const db = this.storage.db;
     const wanted = types === undefined || types.length === 0 ? null : new Set<string>(types);
-    const out: StoredMessage[] = [];
     // A window's end bounds the ids from above (a second at a time) and its exact millisecond below; its start is the store's own `since`.
     const top = window.untilMs === undefined ? undefined : idUpperBound(window.untilMs);
     let cursor = before === undefined ? top : top === undefined ? before : Math.min(before, top);
     let walked = 0;
+
+    if (wanted !== null) {
+      const matchedIds: number[] = [];
+      let stoppedAtId: number | undefined;
+      for (;;) {
+        const page = db.messages.chatRefs(jid, {
+          limit: Math.max(limit, 200),
+          ...(cursor === undefined ? {} : { before: cursor }),
+          ...(window.sinceMs === undefined ? {} : { since: window.sinceMs }),
+        });
+        let hitFloor = false;
+        for (const message of page.items) {
+          if (afterId !== undefined && message.id <= afterId) {
+            hitFloor = true;
+            break;
+          }
+          walked++;
+          if (window.untilMs !== undefined && message.ts > window.untilMs) continue;
+          if (!wanted.has(message.type)) continue;
+          matchedIds.push(message.id);
+          if (matchedIds.length >= limit) break;
+        }
+        if (matchedIds.length >= limit || hitFloor || page.nextBefore === null) break;
+        if (walked >= TYPE_FILTER_SCAN) {
+          stoppedAtId = page.items.at(-1)!.id;
+          break;
+        }
+        cursor = page.nextBefore;
+      }
+      if (matchedIds.length === 0 && stoppedAtId === undefined) return { page: [], ...(checkMore ? { hasMore: false } : {}) };
+      const toFetch = stoppedAtId === undefined ? matchedIds : [...matchedIds, stoppedAtId];
+      const byId = new Map(db.messages.byIds(toFetch).map((m) => [m.id, m]));
+      const out: StoredMessage[] = [];
+      for (let i = matchedIds.length - 1; i >= 0; i--) {
+        const msg = byId.get(matchedIds[i]!);
+        if (msg !== undefined) out.push(msg);
+      }
+      const stoppedAt = stoppedAtId === undefined ? undefined : byId.get(stoppedAtId);
+      return stoppedAt === undefined ? { page: out } : { page: out, stoppedAt };
+    }
+
+    const want = checkMore ? limit + 1 : limit;
+    const out: StoredMessage[] = [];
     for (;;) {
       const page = db.messages.chatPage(jid, {
-        limit: wanted === null ? limit : Math.max(limit, 200),
+        limit: want,
         ...(cursor === undefined ? {} : { before: cursor }),
         ...(window.sinceMs === undefined ? {} : { since: window.sinceMs }),
       });
@@ -399,13 +464,20 @@ export class AccountReads {
         }
         walked++;
         if (window.untilMs !== undefined && message.ts > window.untilMs) continue;
-        if (wanted !== null && !wanted.has(message.type)) continue;
         out.push(message);
-        if (out.length >= limit) break;
+        if (out.length >= want) break;
       }
-      if (out.length >= limit || hitFloor || page.nextBefore === null) break;
-      if (walked >= TYPE_FILTER_SCAN) return { page: out.reverse(), stoppedAt: page.items.at(-1)! };
+      if (out.length >= want || hitFloor || page.nextBefore === null) break;
+      if (walked >= TYPE_FILTER_SCAN) {
+        const kept = out.length > limit ? out.slice(0, limit) : out;
+        return { page: kept.reverse(), stoppedAt: page.items.at(-1)!, ...(checkMore ? { hasMore: true } : {}) };
+      }
       cursor = page.nextBefore;
+    }
+    if (checkMore) {
+      const hasMore = out.length > limit;
+      const kept = hasMore ? out.slice(0, limit) : out;
+      return { page: kept.reverse(), hasMore };
     }
     return { page: out.reverse() };
   }
@@ -417,16 +489,56 @@ export class AccountReads {
     afterId: number | undefined,
     beforeId: number | undefined,
     types?: MessageType[],
-    window: ReadWindow = {}
-  ): { page: StoredMessage[]; stoppedAt?: StoredMessage } {
+    window: ReadWindow = {},
+    checkMore = false
+  ): { page: StoredMessage[]; stoppedAt?: StoredMessage; hasMore?: boolean } {
     const db = this.storage.db;
     const wanted = types === undefined || types.length === 0 ? null : new Set<string>(types);
-    const out: StoredMessage[] = [];
     let cursor = afterId;
     let walked = 0;
+
+    if (wanted !== null) {
+      const matchedIds: number[] = [];
+      let stoppedAtId: number | undefined;
+      for (;;) {
+        const page = db.messages.chatPageForward(jid, {
+          limit: Math.max(limit, 200),
+          ...(cursor === undefined ? {} : { after: cursor }),
+          ...(beforeId === undefined ? {} : { before: beforeId }),
+          ...(window.sinceMs === undefined ? {} : { since: window.sinceMs }),
+          ...(window.untilMs === undefined ? {} : { until: window.untilMs }),
+          light: true,
+        });
+        for (const message of page.items) {
+          walked++;
+          if (!wanted.has(message.type)) continue;
+          matchedIds.push(message.id);
+          if (matchedIds.length >= limit) break;
+        }
+        if (matchedIds.length >= limit || page.nextAfter === null) break;
+        if (walked >= TYPE_FILTER_SCAN) {
+          stoppedAtId = page.items.at(-1)!.id;
+          break;
+        }
+        cursor = page.nextAfter;
+      }
+      if (matchedIds.length === 0 && stoppedAtId === undefined) return { page: [], ...(checkMore ? { hasMore: false } : {}) };
+      const toFetch = stoppedAtId === undefined ? matchedIds : [...matchedIds, stoppedAtId];
+      const byId = new Map(db.messages.byIds(toFetch).map((m) => [m.id, m]));
+      const out: StoredMessage[] = [];
+      for (const id of matchedIds) {
+        const msg = byId.get(id);
+        if (msg !== undefined) out.push(msg);
+      }
+      const stoppedAt = stoppedAtId === undefined ? undefined : byId.get(stoppedAtId);
+      return stoppedAt === undefined ? { page: out } : { page: out, stoppedAt };
+    }
+
+    const want = checkMore ? limit + 1 : limit;
+    const out: StoredMessage[] = [];
     for (;;) {
       const page = db.messages.chatPageForward(jid, {
-        limit: wanted === null ? limit : Math.max(limit, 200),
+        limit: want,
         ...(cursor === undefined ? {} : { after: cursor }),
         ...(beforeId === undefined ? {} : { before: beforeId }),
         ...(window.sinceMs === undefined ? {} : { since: window.sinceMs }),
@@ -434,13 +546,19 @@ export class AccountReads {
       });
       for (const message of page.items) {
         walked++;
-        if (wanted !== null && !wanted.has(message.type)) continue;
         out.push(message);
-        if (out.length >= limit) break;
+        if (out.length >= want) break;
       }
-      if (out.length >= limit || page.nextAfter === null) break;
-      if (walked >= TYPE_FILTER_SCAN) return { page: out, stoppedAt: page.items.at(-1)! };
+      if (out.length >= want || page.nextAfter === null) break;
+      if (walked >= TYPE_FILTER_SCAN) {
+        const kept = out.length > limit ? out.slice(0, limit) : out;
+        return { page: kept, stoppedAt: page.items.at(-1)!, ...(checkMore ? { hasMore: true } : {}) };
+      }
       cursor = page.nextAfter;
+    }
+    if (checkMore) {
+      const hasMore = out.length > limit;
+      return { page: hasMore ? out.slice(0, limit) : out, hasMore };
     }
     return { page: out };
   }
@@ -456,11 +574,19 @@ export class AccountReads {
       this.host.ensureConnected();
       await this.host.waitForSync();
       const chosen = await this.recentStored(hours, filter, types);
+      const filtered: Array<{ jid: string; stored: StoredMessage[] }> = [];
+      const allStored: StoredMessage[] = [];
+      for (const { jid, stored } of chosen) {
+        const kept = includeSystem ? stored : stored.filter((message) => message.type !== "system");
+        if (kept.length === 0) continue;
+        filtered.push({ jid, stored: kept });
+        for (const m of kept) allStored.push(m);
+      }
       // One read of every chosen message's reactions, votes and receipts, and each name once.
-      const lookups = this.views.viewLookups(chosen.flatMap((entry) => entry.stored));
+      const lookups = this.views.viewLookups(allStored);
       const conversations: RecentConversation[] = [];
       const people = this.identity.privateScope(opts.private ?? { others: [] });
-      for (const { jid, stored } of chosen) {
+      for (const { jid, stored } of filtered) {
         const messages = stored
           .map((message) => this.views.viewOfStored(message, lookups))
           .filter((view) => includeSystem || view.type !== "system")
@@ -557,7 +683,27 @@ export class AccountReads {
     return this.host.guarded(async () => {
       this.host.ensureConnected();
       await this.host.waitForSync();
-      const chosen = await this.recentRows(options.hours, options.filter, options.types, (db, jid, page) => db.messages.chatRefs(jid, page));
+      const cutoff = Date.now() - options.hours * 3_600_000;
+      const active = await this.prepareRecentActive(cutoff);
+      const db = this.storage.db;
+      const eligible = active.filter((chat) => chat.kind !== "status" && !isNoiseJid(chat.jid) && this.views.matchesChatFilter(chat, options.filter));
+      const wanted = options.types === undefined || options.types.length === 0 ? null : new Set<string>(options.types);
+      const batched = db.messages.recentRefsSince(eligible, cutoff, RECENT_PER_CHAT_MAX, {
+        includeSystem: options.includeSystem,
+        types: wanted,
+      });
+      if (batched !== null) {
+        const refs: Array<RecentMessageRefs & { _chatId: number }> = batched.map((entry) => ({
+          chat_id: entry.jid,
+          last_activity: isoWithOffset(entry.lastTs),
+          ids: entry.ids,
+          _chatId: entry.chatId,
+        }));
+        refs.sort((a, b) => b.last_activity.localeCompare(a.last_activity) || a._chatId - b._chatId);
+        return this.host.synced(refs.map(({ chat_id, last_activity, ids }) => ({ chat_id, last_activity, ids })));
+      }
+      // Fallback while chats are mid-fold (uses foldTwinCondition via chatRefs).
+      const chosen = this.collectRecentRows(eligible, cutoff, options.types, (d, jid, page) => d.messages.chatRefs(jid, page));
       const refs: RecentMessageRefs[] = [];
       for (const { jid, stored } of chosen) {
         const visible = stored.filter((message) => options.includeSystem || message.type !== "system");
@@ -574,6 +720,7 @@ export class AccountReads {
     return this.host.guarded(async () => {
       this.host.ensureConnected();
       await this.host.waitForSync();
+      await this.host.foldsSettled();
       const db = this.storage.db;
       const jid = this.identity.resolveId(ref.chat_id);
       const chat = db.identity.chat(jid);
@@ -617,32 +764,51 @@ export class AccountReads {
     return this.recentRows(hours, filter, types, (db, jid, page) => db.messages.chatPage(jid, page));
   }
 
-  /**
-   * Each chat active in the window, with its newest messages there (at most
-   * RECENT_PER_CHAT_MAX), as `read` takes them: whole rows to render, or
-   * only what a cursor keeps (chatRefs), which reads no words.
-   */
-  private async recentRows<T extends MessageRefRow>(
-    hours: number,
-    filter: Exclude<ChatFilter, "archived">,
+  /** Active chats since `cutoff`, with LID phones and unknown group participants learned. */
+  private async prepareRecentActive(cutoff: number) {
+    await this.host.foldsSettled();
+    const db = this.storage.db;
+    const writeVerBefore = db.writeVersion;
+    const active = db.digest.chatsActiveSince(cutoff);
+    const lids: string[] = [];
+    const activeGroups: string[] = [];
+    for (const chat of active) {
+      if (chat.jid.endsWith("@lid")) lids.push(chat.jid);
+      else if (
+        activeGroups.length < RECENT_GROUP_META_MAX &&
+        isGroupId(chat.jid) &&
+        !this.groups.groupCache.has(chat.jid) &&
+        !this.groups.unreadableGroups.has(chat.jid)
+      ) {
+        activeGroups.push(chat.jid);
+      }
+    }
+    if (lids.length > 0) await this.identity.learnLidPhones(lids);
+    if (activeGroups.length > 0) {
+      // A group's metadata is what names a sender the address book does not
+      // know; fetch it for the groups that spoke in the window, once each.
+      await Promise.all(activeGroups.map((jid) => this.groups.learnParticipants(jid)));
+    }
+    if (lids.length > 0 || activeGroups.length > 0) {
+      await this.host.foldsSettled();
+      const currentDb = this.storage.db;
+      if (currentDb !== db || currentDb.writeVersion !== writeVerBefore || currentDb.readOnly) {
+        return currentDb.digest.chatsActiveSince(cutoff);
+      }
+    }
+    return active;
+  }
+
+  private collectRecentRows<T extends MessageRefRow>(
+    eligible: readonly { jid: string }[],
+    cutoff: number,
     types: MessageType[] | undefined,
     read: (db: AccountDb, jid: string, page: { limit: number; since: number; before?: number }) => Page<T>
-  ): Promise<Array<{ jid: string; stored: T[] }>> {
-    const cutoff = Date.now() - hours * 3_600_000;
-    const active = this.storage.db.identity.listChats().filter((chat) => chat.lastTs !== null && chat.lastTs >= cutoff);
-    await this.identity.learnLidPhones(active.map((chat) => chat.jid));
-    // A group's metadata is what names a sender the address book does not
-    // know; fetch it for the groups that spoke in the window, once each.
-    const activeGroups = active
-      .map((chat) => chat.jid)
-      .filter((jid) => isGroupId(jid) && !this.groups.groupCache.has(jid) && !this.groups.unreadableGroups.has(jid));
-    await Promise.all(activeGroups.slice(0, RECENT_GROUP_META_MAX).map((jid) => this.groups.learnParticipants(jid)));
-
+  ): Array<{ jid: string; stored: T[] }> {
     const db = this.storage.db;
     const wanted = types === undefined || types.length === 0 ? null : new Set<string>(types);
     const chosen: Array<{ jid: string; stored: T[] }> = [];
-    for (const chat of active) {
-      if (chat.kind === "status" || isNoiseJid(chat.jid) || !this.views.matchesChatFilter(chat, filter)) continue;
+    for (const chat of eligible) {
       // Each chat's newest messages in the window, at most as many as main's per-chat ring held.
       const newestFirst: T[] = [];
       for (let before: number | undefined; newestFirst.length < RECENT_PER_CHAT_MAX; ) {
@@ -656,6 +822,23 @@ export class AccountReads {
       if (stored.length > 0) chosen.push({ jid: chat.jid, stored });
     }
     return chosen;
+  }
+
+  /**
+   * Each chat active in the window, with its newest messages there (at most
+   * RECENT_PER_CHAT_MAX), as `read` takes them: whole rows to render, or
+   * only what a cursor keeps (chatRefs), which reads no words.
+   */
+  private async recentRows<T extends MessageRefRow>(
+    hours: number,
+    filter: Exclude<ChatFilter, "archived">,
+    types: MessageType[] | undefined,
+    read: (db: AccountDb, jid: string, page: { limit: number; since: number; before?: number }) => Page<T>
+  ): Promise<Array<{ jid: string; stored: T[] }>> {
+    const cutoff = Date.now() - hours * 3_600_000;
+    const active = await this.prepareRecentActive(cutoff);
+    const eligible = active.filter((chat) => chat.kind !== "status" && !isNoiseJid(chat.jid) && this.views.matchesChatFilter(chat, filter));
+    return this.collectRecentRows(eligible, cutoff, types, read);
   }
 
   searchMessages(
@@ -690,14 +873,15 @@ export class AccountReads {
       const noCatchupChatIds = new Set<number>();
       let capped: number | null = null;
       let examined = 0;
-      const start = opts.before === undefined ? undefined : db.messages.get(opts.before)?.id;
+      const matchLiteral = opts.literal === undefined ? null : literalMatcher(opts.literal);
+      const start = opts.before === undefined ? undefined : db.messages.get(opts.before, { light: true })?.id;
       if (opts.before !== undefined && start === undefined) throw new WazapError("MESSAGE_NOT_FOUND", "The search cursor message is no longer available.");
       for (let before: number | undefined = start; found.length < limit; ) {
-        const batch = opts.literal !== undefined || (people !== null && author === undefined) || noCatchup !== null ? Math.max(limit, SEARCH_FILTER_BATCH) : limit;
+        const batch = matchLiteral !== null || (people !== null && author === undefined) || noCatchup !== null ? Math.max(limit, SEARCH_FILTER_BATCH) : limit;
         const page = db.search.text({ query, limit: Math.min(batch, SEARCH_FILTER_SCAN - examined), ...filter, ...(before === undefined ? {} : { before }) });
         for (const message of page.items) {
           examined++;
-          if (opts.literal !== undefined && !literalMatches(`${message.text ?? ""}\n${message.transcript ?? ""}\n${message.ocrText ?? ""}\n${message.docText ?? ""}`, opts.literal)) continue;
+          if (matchLiteral !== null && !matchLiteral(`${message.text ?? ""}\n${message.transcript ?? ""}\n${message.ocrText ?? ""}\n${message.docText ?? ""}`)) continue;
           // The status feed is not a chat: a story never answers a search.
           if (message.chatJid === STATUS_JID) continue;
           // Nor does someone kept #private, unless the call names them: counted, never an entry without its words.
@@ -815,8 +999,8 @@ export class AccountReads {
     return this.host.guarded(async () => {
       this.host.ensureConnected();
       const stored = this.views.storedOrThrow(messageId);
-      const view = this.views.viewOfStored(stored);
       const raw = this.views.rawOf(stored);
+      const view = this.views.viewOfStored(stored, undefined, raw);
       return raw === null ? view : { ...view, ...fullMessageDetails(raw) };
     });
   }
@@ -864,11 +1048,12 @@ export class AccountReads {
     return this.host.guarded(async () => {
       this.host.ensureConnected();
       await this.host.waitForSync();
+      await this.host.foldsSettled();
       const now = Date.now();
       const cutoff = now - minAgeHours * 3_600_000;
       const horizon = now - maxAgeHours * 3_600_000;
       const db = this.storage.db;
-      const found: UnansweredChat[] = [];
+      const candidates: Array<{ jid: string; ask: StoredMessage; theirsCount: number; group: boolean; waitingSince: string }> = [];
       const people = this.identity.privateScope(opts.private ?? { others: [] });
       // The database narrows to chats whose newest word is theirs inside the
       // horizon and that no handled mark still covers; the ask is judged here.
@@ -882,31 +1067,38 @@ export class AccountReads {
           const { ask, theirs } = open;
           if (handled?.askSid === ask.sid) continue;
           if (ask.ts > cutoff || ask.ts < horizon) continue;
-          const group = isGroupId(jid);
-          const note = this.identity.noteFor(jid);
-          found.push({
-            chat_id: jid,
-            name: this.identity.displayName(jid),
-            type: group ? "group" : "individual",
-            ask: people === null ? this.views.viewOfStored(ask)
-              : people.names(jid) || people.names(ask.senderJid ?? "")
-                ? withoutWords(this.views.viewOfStored(ask))
-                : withoutPrivateQuote(this.views.viewOfStored(ask), people),
-            messages_since_you: theirs.length,
-            business: !group && Boolean(db.identity.contact(jid)?.verifiedName),
-            ...(note && !people?.names(jid) ? { note } : {}),
-            waiting_since: isoWithOffset(ask.ts),
-            age: formatAge(ask.ts),
-          });
+          candidates.push({ jid, ask, theirsCount: theirs.length, group: isGroupId(jid), waitingSince: isoWithOffset(ask.ts) });
         }
         if (page.next === null) break;
         after = page.next;
       }
-      found.sort((a, b) => {
-        if (a.type !== b.type) return a.type === "individual" ? -1 : 1;
-        return a.waiting_since.localeCompare(b.waiting_since);
+      candidates.sort((a, b) => {
+        if (a.group !== b.group) return a.group ? 1 : -1;
+        return a.waitingSince.localeCompare(b.waitingSince);
       });
-      return this.host.synced(found.slice(0, limit));
+      const shown = candidates.slice(0, limit);
+      const lookups = shown.length > 0 ? this.views.viewLookups(shown.map((c) => c.ask)) : undefined;
+      const found: UnansweredChat[] = shown.map(({ jid, ask, theirsCount, group, waitingSince }) => {
+        const note = this.identity.noteFor(jid);
+        const view = this.views.viewOfStored(ask, lookups);
+        return {
+          chat_id: jid,
+          name: this.identity.displayName(jid),
+          type: group ? "group" : "individual",
+          ask:
+            people === null
+              ? view
+              : people.names(jid) || people.names(ask.senderJid ?? "")
+                ? withoutWords(view)
+                : withoutPrivateQuote(view, people),
+          messages_since_you: theirsCount,
+          business: !group && Boolean(db.identity.contact(jid)?.verifiedName),
+          ...(note && !people?.names(jid) ? { note } : {}),
+          waiting_since: waitingSince,
+          age: formatAge(ask.ts, now),
+        };
+      });
+      return this.host.synced(found);
     });
   }
 
@@ -945,6 +1137,7 @@ export class AccountReads {
   catchUpScan(request: CatchupScanRequest): Promise<CatchupScan> {
     return this.host.guarded(async () => {
       if (this.host.status() === "not_linked" || this.host.status() === "linking") this.host.ensureConnected();
+      await this.host.foldsSettled();
       return scanCatchup(this.storage.db, this.catchupHost(), request, { id: this.accountRecord.id, name: this.accountRecord.name });
     });
   }
@@ -1025,7 +1218,7 @@ export class AccountReads {
     return this.host.guarded(async () => {
       const jid = this.identity.resolveId(chatId);
       const db = this.storage.db;
-      const open = db.identity.chat(jid) === null ? null : this.openAsk(jid);
+      const open = db.identity.chatMeta(jid) === null ? null : this.openAsk(jid);
       const last = db.messages.chatPage(jid, { limit: 1 }).items[0] ?? null;
       const ask = open?.ask ?? (last && !last.fromMe ? last : null);
       if (ask) db.identity.markHandled(jid, ask.sid);
