@@ -174,6 +174,16 @@ const NEW_SINCE_OUTPUT = {
       deleted: z.literal(true).optional().describe("Deleted; no words are left"),
       expires_at: z.string().datetime({ offset: true }).optional().describe("Disappearing message deadline"),
       view_once: z.literal(true).optional(),
+      location: z
+        .object({
+          latitude: z.number(),
+          longitude: z.number(),
+          live: z.boolean(),
+          name: z.string().optional(),
+          address: z.string().optional(),
+        })
+        .optional()
+        .describe("A location message's exact place, full precision; never on private, deleted or view-once rows"),
     }).passthrough().or(z.object({ key: z.string(), chat_id: z.string(), expired: z.literal(true) }))
   ),
   sync: z.string(),

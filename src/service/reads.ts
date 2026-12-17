@@ -109,6 +109,23 @@ export interface ReadsHost {
   fetchOlder(sock: WASocket, anchor: StoredMessage, limit: number): Promise<void>;
 }
 
+/** A location row's exact place for new_since: full precision, only when it decodes and is on the globe; name and address only when not blank. */
+function exactLocation(raw: WAMessage): { location?: { latitude: number; longitude: number; live: boolean; name?: string; address?: string } } {
+  const found = fullMessageDetails(raw).location;
+  if (found?.latitude === undefined || found.longitude === undefined) return {};
+  if (Math.abs(found.latitude) > 90 || Math.abs(found.longitude) > 180) return {};
+  const { latitude, longitude, live, name, address } = found;
+  return {
+    location: {
+      latitude,
+      longitude,
+      live,
+      ...(name?.trim() ? { name } : {}),
+      ...(address?.trim() ? { address } : {}),
+    },
+  };
+}
+
 export class AccountReads {
   constructor(
     private readonly host: ReadsHost,
@@ -523,9 +540,11 @@ export class AccountReads {
         // A tombstone keeps its type and has no words; the answer says it was deleted.
         const raw = this.views.rawOf(message);
         const key = `${message.fromMe}_${message.keyId}`;
+        const viewOnce = message.type === "view_once" || (raw !== null && mediaViewOnce(raw));
         const metadata = {
           ...(message.expiresAt === null ? {} : { expires_at: isoWithOffset(message.expiresAt) }),
-          ...(message.type === "view_once" || (raw !== null && mediaViewOnce(raw)) ? { view_once: true as const } : {}),
+          ...(viewOnce ? { view_once: true as const } : {}),
+          ...(raw === null || hidden || viewOnce || message.deletedAt !== null || view.type !== "location" ? {} : exactLocation(raw)),
         };
         return message.deletedAt === null ? { ...shown, key, ...metadata } : { ...shown, key, ...metadata, ...(hidden ? {} : { text: "[deleted]" }), deleted: true as const };
       });

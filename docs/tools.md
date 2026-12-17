@@ -573,6 +573,10 @@ each in the shape `read_messages` gives, in its current state, plus `key`,
 even with retention off) and
 `view_once: true` for view-once messages. Consumers can exclude disappearing
 and view-once messages using these fields; both fields are omitted when inapplicable.
+A location message adds `location`: `{latitude, longitude, live, name?, address?}`
+at full precision. It never appears on private, view-once, deleted or expired
+rows, nor on rows stored without the original message. Rows stored before this
+release gain no new change number, so a consumer that wants their locations replays from `after: 0`.
 A message past a deadline that retention enforces (`WAZAP_RETENTION=1`) instead
 carries only `{key, chat_id, expired: true}`. With retention off, nothing is
 removed at the deadline: the message keeps its words, as in `read_messages`, and

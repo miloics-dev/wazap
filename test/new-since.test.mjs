@@ -722,3 +722,50 @@ test("new_since refuses if removal records are pruned while it learns identities
   assert.equal(result.isError, true, "cannot advance a cursor over a removal pruned during the call");
   assert.equal(JSON.parse(result.content[0].text).error, "CURSOR_EXPIRED");
 });
+
+test("new_since carries a location row's coordinates at full precision, with name and address only when present", async () => {
+  const { svc, call, tools, arrive } = account();
+  const place = arrive(ANA, { locationMessage: { degreesLatitude: 25.197197123, degreesLongitude: 55.274376987, name: "Café Test", address: "1 Example Road" } });
+  const pin = arrive(ANA, { locationMessage: { degreesLatitude: -33.8567844, degreesLongitude: 151.213108 } });
+  const blank = arrive(ANA, { locationMessage: { degreesLatitude: 10.123456, degreesLongitude: 20.654321, name: "  ", address: "" } });
+  const live = arrive(ANA, { liveLocationMessage: { degreesLatitude: 1.23456789, degreesLongitude: 2.3456789, caption: "on my way" } });
+  const text = arrive(ANA, "salut");
+  const bad = arrive(ANA, { locationMessage: { degreesLatitude: 91, degreesLongitude: 10 } });
+  const stored = (keyId) => {
+    svc.db.messages.upsert({ chatJid: ANA, keyId, fromMe: false, ts: Date.now() - MINUTE, type: "location", text: "[location] Old", transcript: null, raw: null });
+    return `false_${ANA}_${keyId}`;
+  };
+  const historical = stored("H1");
+  const rows = (await call("new_since", {})).structuredContent.messages;
+  const by = new Map(rows.map((row) => [row.message_id, row]));
+  assert.deepEqual(by.get(place).location, { latitude: 25.197197123, longitude: 55.274376987, live: false, name: "Café Test", address: "1 Example Road" });
+  assert.match(by.get(place).text, /^\[location\] /, "text is unchanged");
+  assert.deepEqual(by.get(pin).location, { latitude: -33.8567844, longitude: 151.213108, live: false });
+  assert.deepEqual(by.get(blank).location, { latitude: 10.123456, longitude: 20.654321, live: false });
+  assert.deepEqual(by.get(live).location, { latitude: 1.23456789, longitude: 2.3456789, live: true });
+  assert.ok(!("location" in by.get(text)));
+  assert.ok(!("location" in by.get(bad)), "an out-of-range coordinate is dropped, not guessed");
+  assert.ok(!("location" in by.get(historical)), "a row stored without its protobuf has no coordinates to give");
+  assert.ok(tools.get("new_since").meta.outputSchema.messages.element.options[0].shape.location, "declared, not just passed through");
+});
+
+test("new_since gives no location for a private or deleted location row", async () => {
+  const { svc, sock, call, arrive } = account();
+  svc.db.identity.updateFields(DAN, { addTags: ["private"] });
+  const secret = arrive(DAN, { locationMessage: { degreesLatitude: 25.197197123, degreesLongitude: 55.274376987, name: "Hidden" } });
+  const gone = arrive(ANA, { locationMessage: { degreesLatitude: 25.197197123, degreesLongitude: 55.274376987, name: "Gone" } });
+  const groupSecret = arrive(GROUP, { locationMessage: { degreesLatitude: 25.197197123, degreesLongitude: 55.274376987, name: "Hidden Group" } }, { participant: DAN });
+  const mark = (await call("new_since", {})).structuredContent.through;
+  sock.ev.emit("messages.update", [{ key: { remoteJid: ANA, fromMe: false, id: gone.split("_").at(-1) }, update: { message: null, messageStubType: proto.WebMessageInfo.StubType.REVOKE } }]);
+  const revoked = (await call("new_since", { after: mark })).structuredContent.messages;
+  // A revoked row has its raw nulled, so this proves only the outcome, not the deletedAt guard.
+  assert.deepEqual(revoked.map((m) => [m.message_id, m.deleted, "location" in m]), [[gone, true, false]]);
+  const rows = (await call("new_since", {})).structuredContent.messages;
+  const by = new Map(rows.map((row) => [row.message_id, row]));
+  assert.equal(by.get(secret).private, true);
+  assert.ok(!("location" in by.get(secret)));
+  assert.ok(!JSON.stringify(by.get(secret)).includes("Hidden"));
+  assert.equal(by.get(groupSecret).private, true);
+  assert.ok(!("location" in by.get(groupSecret)));
+  assert.ok(!JSON.stringify(by.get(groupSecret)).includes("Hidden Group"));
+});
