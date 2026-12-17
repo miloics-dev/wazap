@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "description": "Capabilities the cases assert on, mapped to the tools of wazap 1.x: the 20 of 1.0 (design §D1), and list_contacts since 1.2, scheduled_messages and reminder since 1.4, and new_since (opt-in: WAZAP_CHANGE_FEED=on lists it), which no case asks for yet. One tool serves several capabilities where 1.0 folded tools together: catch_up is the catch-up and who is waiting, read_messages reads stories with chat_id \"status\", get_media downloads and transcribes. `only_when` narrows a tool that serves several capabilities: a get_media call is transcribe only when its answer carries transcript or transcript_unavailable, or the message it names is a voice note or audio; a find_contact call is also read_context when it brought the chat's recent messages, and `seen` holds their texts, so a case can accept that look only when the message it depends on was among them. `normalize` gives each call the portable fields assertions read, so a case written for 0.23 scores the same intent here.",
+  "description": "Capabilities the cases assert on, mapped to the tools of wazap 1.x: the 20 of 1.0 (design §D1), and list_contacts since 1.2, scheduled_messages and reminder since 1.4, and new_since (opt-in: WAZAP_CHANGE_FEED=on lists it) and search_by_image (opt-in: WAZAP_VISUAL_INDEX=local lists it), which no case asks for yet. One tool serves several capabilities where 1.0 folded tools together: catch_up is the catch-up and who is waiting, read_messages reads stories with chat_id \"status\", get_media downloads and transcribes. `only_when` narrows a tool that serves several capabilities: a get_media call is transcribe only when its answer carries transcript or transcript_unavailable, or the message it names is a voice note or audio; a find_contact call is also read_context when it brought the chat's recent messages, and `seen` holds their texts, so a case can accept that look only when the message it depends on was among them. `normalize` gives each call the portable fields assertions read, so a case written for 0.23 scores the same intent here.",
   "capabilities": {
     "meta": ["learn"],
     "accounts": ["get_status"],
@@ -20,6 +20,7 @@
     "immediate_write": ["react_to_message", "edit_message", "delete_message", "manage_chat", "manage_group"],
     "wait": ["wait_for_messages"],
     "sync": ["new_since"],
+    "search_image": ["search_by_image"],
     "link": ["link_account"],
     "schedule": ["scheduled_messages"],
     "reminder": ["reminder"]

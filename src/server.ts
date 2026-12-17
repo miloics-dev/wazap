@@ -10,7 +10,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { isInitializeRequest, LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import type { Request, Response, NextFunction } from "express";
 import type { AccountBinding, AccountSource } from "./account-hub.js";
-import { WAZAP_VERSION, paths, writesHints, type Config } from "./config.js";
+import { WAZAP_VERSION, paths, visualIndexOn, writesHints, type Config } from "./config.js";
 import { answerFormatFor, possibleFormats, type AnswerFormat, type CredentialKind } from "./client-name.js";
 import { APPROVE_PATH, OAUTH_SCOPES, WazapOAuthProvider } from "./oauth.js";
 import { loadSkills, registerSkillPrompts, skillInstructions } from "./skills.js";
@@ -98,6 +98,7 @@ function buildMcpServer(hub: AccountSource, config: Config, allowWrite: boolean,
     legacyReads: shape.legacyReads,
     format: shape.format,
     changeFeed: shape.changeFeed,
+    visualIndex: shape.visualIndex,
     ...(links === null ? {} : { mediaLinks: links }),
     client: opts.client ?? LOCAL_CLIENT,
     ...(opts.draftIdentity === undefined ? {} : { draftIdentity: opts.draftIdentity }),
@@ -122,6 +123,8 @@ interface SessionShape {
   format: AnswerFormat;
   /** WAZAP_CHANGE_FEED: whether new_since is listed (never in a text-answer session). */
   changeFeed: boolean;
+  /** WAZAP_VISUAL_INDEX=local: whether search_by_image is listed. */
+  visualIndex: boolean;
   instructions: string;
   /**
    * A digest of all of that: a session id is signed with it (session-id.ts),
@@ -134,7 +137,7 @@ interface SessionShape {
 
 function sessionShape(hub: AccountSource, config: Config, allowWrite: boolean, allowLocalFiles: boolean, format: AnswerFormat): SessionShape {
   const writes = allowWrite && !config.readOnly && anyAccountAllowsWrites(hub);
-  return shapeFor(writes, !allowLocalFiles, namedAccounts(hub), format, config.changeFeed === "on");
+  return shapeFor(writes, !allowLocalFiles, namedAccounts(hub), format, config.changeFeed === "on", visualIndexOn(config));
 }
 
 /**
@@ -144,8 +147,8 @@ function sessionShape(hub: AccountSource, config: Config, allowWrite: boolean, a
  */
 const shapeCache = new Map<string, SessionShape>();
 
-function shapeFor(writes: boolean, legacyReads: boolean, accounts: ReturnType<typeof namedAccounts>, format: AnswerFormat, changeFeed: boolean): SessionShape {
-  const key = JSON.stringify([writes, legacyReads, accounts, format, changeFeed]);
+function shapeFor(writes: boolean, legacyReads: boolean, accounts: ReturnType<typeof namedAccounts>, format: AnswerFormat, changeFeed: boolean, visualIndex: boolean): SessionShape {
+  const key = JSON.stringify([writes, legacyReads, accounts, format, changeFeed, visualIndex]);
   let shape = shapeCache.get(key);
   if (shape === undefined) {
     if (shapeCache.size >= 32) shapeCache.clear();
@@ -158,11 +161,11 @@ function shapeFor(writes: boolean, legacyReads: boolean, accounts: ReturnType<ty
     // rewritten within one version still gets the 404 and a fresh initialize.
     // The answer format too: a revival, which never sees the client's name,
     // finds the format the id was minted with by which fingerprint it carries.
-    const catalogue = registerTools.catalogue({ allowWrite: writes, legacyReads, allowLocalFiles: !legacyReads, format, changeFeed });
+    const catalogue = registerTools.catalogue({ allowWrite: writes, legacyReads, allowLocalFiles: !legacyReads, format, changeFeed, visualIndex });
     const fingerprint = createHash("sha256")
-      .update(JSON.stringify([WAZAP_VERSION, writes, legacyReads, format, changeFeed, instructions, skills, catalogue]))
+      .update(JSON.stringify([WAZAP_VERSION, writes, legacyReads, format, changeFeed, visualIndex, instructions, skills, catalogue]))
       .digest("base64url");
-    shape = { writes, legacyReads, format, changeFeed, instructions, fingerprint };
+    shape = { writes, legacyReads, format, changeFeed, visualIndex, instructions, fingerprint };
     shapeCache.set(key, shape);
   }
   return shape;
@@ -228,6 +231,11 @@ const NO_ROOM_TO_REVIVE = (live: number): string => `HTTP MCP session not revive
 
 /** Every anonymous loopback reader shares this owner; such sessions are never revived. */
 const ANONYMOUS_OWNER = "anonymous";
+
+/** Whether a connection comes from this machine's own loopback address. */
+function loopbackPeer(address: string | undefined): boolean {
+  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+}
 
 /** What kind of credential a request carries, for the log: never which one. */
 function credentialKind(req: AuthedRequest): CredentialKind {
@@ -805,11 +813,22 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
   const largeBody = express.json({ limit: MCP_WRITE_BODY_MAX_BYTES, inflate: false });
   // A body past its limit is answered as JSON-RPC, so an MCP client shows the agent the limit and what to do instead
   // (the SDK puts the answer's text in the error it throws), not an anonymous 413.
+  const canSendLargeBody = (req: Request): boolean => {
+    const authed = req as AuthedRequest;
+    if (authed.mcpWrite === true) return true;
+    if (!visualIndexOn(config) || authed.sessionOwner === undefined) return false;
+    // Image search's data_base64 is the only query a remote or anonymous session has (file_path is refused there).
+    // An anonymous one gets the larger body only from this machine's own address: its Host check alone can be
+    // spoofed by a client on the network when the listener is exposed without a token.
+    return authed.sessionOwner !== ANONYMOUS_OWNER || loopbackPeer(req.socket.remoteAddress);
+  };
   const tooLarge = (req: Request, res: Response): void => {
     const write = (req as AuthedRequest).mcpWrite === true;
     const message = write
       ? `Request too large: a call to wazap carries at most ${MCP_WRITE_BODY_MAX_BYTES / 1_048_576} MB, its length declared, which holds send_message's data_base64 at its 5 MB. Put a larger file at a public URL and pass url instead.`
-      : `Request too large: a call from a read-only connection carries at most ${MCP_BODY_MAX_BYTES / 1024} KB.`;
+      : canSendLargeBody(req)
+        ? `Request too large: a call to wazap carries at most ${MCP_WRITE_BODY_MAX_BYTES / 1_048_576} MB, its length declared, which holds search_by_image's data_base64 at its 5 MB. Resize the query image and try again.`
+        : `Request too large: a call from a read-only connection carries at most ${MCP_BODY_MAX_BYTES / 1024} KB.`;
     res.status(413).json({ jsonrpc: "2.0", error: { code: -32600, message }, id: null });
   };
   const parsed =
@@ -821,11 +840,12 @@ export async function startHttpEndpoint(hub: AccountSource, config: Config, endp
   let largeInFlight = 0;
   const mcpBody = (req: Request, res: Response, next: NextFunction): void => {
     const declared = Number(req.headers["content-length"]);
-    if ((req as AuthedRequest).mcpWrite === true && Number.isFinite(declared) && declared > MCP_WRITE_BODY_MAX_BYTES) {
+    const largeAllowed = canSendLargeBody(req);
+    if (largeAllowed && Number.isFinite(declared) && declared > MCP_WRITE_BODY_MAX_BYTES) {
       tooLarge(req, res);
       return;
     }
-    if ((req as AuthedRequest).mcpWrite !== true || !Number.isFinite(declared) || declared <= MCP_BODY_MAX_BYTES) {
+    if (!largeAllowed || !Number.isFinite(declared) || declared <= MCP_BODY_MAX_BYTES) {
       smallBody(req, res, parsed(req, res, next));
       return;
     }

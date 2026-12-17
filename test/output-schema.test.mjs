@@ -41,7 +41,7 @@ before(async () => {
   home.db.messages.upsert({ chatJid: "40722002222@s.whatsapp.net", keyId: "K3", fromMe: true, ts: Date.now() - 20_000, type: "text", text: "vă trimit factura" });
 
   const server = new McpServer({ name: "wazap-test", version: "1" });
-  registerTools(server, asToolSource(hub), { allowWrite: true, changeFeed: true });
+  registerTools(server, asToolSource(hub), { allowWrite: true, changeFeed: true, visualIndex: true });
   const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
   client = new Client({ name: "sdk-client", version: "1" });
@@ -129,6 +129,11 @@ test("every tool with an output schema answers in its declared shape, through an
   arrive(GROUP, { conversation: "salutare" }, { participant: ANA });
   const photo = arrive(ANA, { imageMessage: { mimetype: "image/jpeg", fileLength: 4, caption: "meniul" } });
   home.mediaBuffer = async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  const stubVec = new Int8Array(16);
+  stubVec[0] = 127;
+  home.visualInfoRunner = async () => ({ version: "1.0.1", backend: "apple-vision", model: "apple-vision-fp2", dims: 16, quant: "int8", phash: "dhash64", animals: true });
+  home.visualQueryRunner = async (p) => ({ path: p, ok: true, model: "apple-vision-fp2", dims: 16, dhash: "ff00ff00ff00ff00", dhashRot: ["ff00ff00ff00ff00"], fullVec: stubVec });
+  home.db.visual.put({ sid: photo, model: "apple-vision-fp2", sourceKind: "original", sourceHash: "h1", dhash: "ff00ff00ff00ff00", dims: 16, fullVec: stubVec });
 
   const calls = [
     ["list_chats", {}],
@@ -140,6 +145,7 @@ test("every tool with an output schema answers in its declared shape, through an
     ["new_since", {}],
     ["search", { query: "vedem" }],
     ["search", { query: "vedem", match: "words" }],
+    ["search_by_image", { data_base64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64") }],
     ["find_contact", { tag: "client" }],
     ["remember", { chat_id: ANA, note: "vecina", add_tags: ["client"], handled: true }],
     ["get_media", { message_id: photo }],

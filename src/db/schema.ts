@@ -1258,6 +1258,37 @@ END;
 INSERT OR REPLACE INTO meta(key, value) VALUES ('change_epoch', lower(hex(randomblob(8))));
 `;
 // ---- end v11 ----------------------------------------------------------------
+// ---- v12: opt-in local visual image indexing (WAZAP_VISUAL_INDEX) ----------
+// Additive table storing per-image perceptual hash (dhash64) and quantized int8
+// Apple Vision embeddings (full image + optional foreground animal crop) so
+// search_by_image matches exact/resized/rotated copies and visually similar
+// photos in milliseconds without external services.
+// - dims = 0 marks an undecodable file so backlog scans do not retry forever.
+// - source_kind ('original' | 'opened' | 'preview') lets an original upgrade
+//   an earlier preview-only entry.
+// - Tombstones delete media_visual rows so retracted images keep no features.
+const V12 = `
+CREATE TABLE media_visual(
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  model TEXT NOT NULL,
+  source_kind TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  dhash TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  full_vec BLOB NOT NULL,
+  animal_vec BLOB,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX media_visual_model ON media_visual(model, updated_at);
+
+CREATE TRIGGER messages_tombstone_visual AFTER UPDATE OF deleted_at ON messages
+WHEN old.deleted_at IS NULL AND new.deleted_at IS NOT NULL
+BEGIN
+  DELETE FROM media_visual WHERE message_id = new.id;
+END;
+`;
+// ---- end v12 ---------------------------------------------------------------
 
 /** Every migration, in order. The schema version a build knows is the last one's. */
 export const MIGRATIONS: readonly Migration[] = [
@@ -1272,6 +1303,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 9, sql: V9 },
   { version: 10, sql: V10 },
   { version: 11, sql: V11 },
+  { version: 12, sql: V12 },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

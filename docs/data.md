@@ -128,6 +128,12 @@ its log.
   of the pre-migration copy. It is atomic; a failure leaves the file at the version
   it had. A random `change_epoch` in the file tells a `new_since` consumer which
   numbering its cursor belongs to; a copy of the data directory keeps it.
+- **Images can be indexed by how they look** (schema 12, `media_visual`), only
+  with `WAZAP_VISUAL_INDEX=local`: a 64-bit perceptual hash and two quantized
+  Apple Vision feature prints (the whole picture, and the most prominent
+  animal) per kept, previewed or opened image, for `search_by_image`. No image
+  is copied into it. A deleted message's row goes with its words. The upgrade
+  only adds the empty table.
   Schema 11 also observes expiry and privacy changes. `messages.observed_expires_at`
   stores disappearing deadlines even with retention off; `expires_at` alone
   still controls retention and ordinary read visibility. Changing either takes

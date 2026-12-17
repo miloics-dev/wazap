@@ -102,6 +102,8 @@ export interface StatusInfo {
   webhook: WebhookInfo;
   /** Local semantic recall: off, or how far the index is from caught-up. */
   recall: RecallStatus;
+  /** Opt-in local visual image index for search_by_image (`WAZAP_VISUAL_INDEX`). */
+  visual?: VisualStatus;
   /** The account database: preparing, ready or failed, and the earlier message files it was imported from. */
   storage?: StorageInfo;
   /** Voice notes transcribed without being asked: the durable queue, without content. */
@@ -207,6 +209,40 @@ export interface StorageInfo {
  * `WAZAP_TRANSCRIBE_AUTO=0`, or read-only forbids the API provider; `degraded`
  * when the settings do not parse. A queue kept while auto is off stays, idle.
  */
+export interface VisualStatus {
+  enabled: boolean;
+  state: "off" | "unavailable" | "indexing" | "ready";
+  model?: string;
+  indexed: number;
+  pending: number;
+  total_local_images: number;
+}
+
+export interface VisualHit {
+  message: MessageView;
+  match_kind: "exact" | "similar";
+  score: number;
+  full_similarity: number;
+  animal_similarity?: number;
+  hamming: number;
+  source_kind: "original" | "opened" | "preview";
+}
+
+export interface VisualSearchOptions extends SearchOptions {
+  signal?: AbortSignal;
+}
+
+export interface VisualSearchAnswer {
+  mode: "auto" | "exact" | "similar";
+  hits: VisualHit[];
+  contexts?: SearchContext[];
+  query_animal?: string;
+  index: VisualStatus;
+  privateOmitted?: number;
+  noCatchupOmitted?: number;
+  noCatchupNames?: string[];
+}
+
 export interface TranscriptionStatus {
   auto: "on" | "off" | "degraded";
   /** Notes waiting or being transcribed. */
@@ -1174,6 +1210,14 @@ export interface WhatsAppApi {
     limit: number,
     opts?: SearchOptions
   ): Promise<Synced<RecallAnswer>>;
+  /** Visual image search over locally indexed photos; optional, so stand-ins need not implement it. */
+  searchByImage?(
+    query: { filePath?: string; buffer?: Buffer; mime?: string },
+    mode: "auto" | "exact" | "similar",
+    chatId: string | undefined,
+    limit: number,
+    opts?: VisualSearchOptions
+  ): Promise<Synced<VisualSearchAnswer>>;
   getMessage(messageId: string): Promise<MessageView>;
   searchContacts(query: string, limit: number, opts?: { tag?: string }): Promise<ContactSummary[]>;
   /** searchContacts' match for one exact number, without the scan; optional, so a stand-in need not have it. */

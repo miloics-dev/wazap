@@ -8,7 +8,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { BYTES_PER_TOKEN, MAX_CHANGE_FEED_LIST_TOKENS, MAX_DESCRIPTION_CHARS, MAX_LIST_TOKENS, measureToolBudget } from "../scripts/tool-budget.mjs";
+import {
+  BYTES_PER_TOKEN,
+  MAX_CHANGE_FEED_LIST_TOKENS,
+  MAX_DESCRIPTION_CHARS,
+  MAX_LIST_TOKENS,
+  MAX_VISUAL_INDEX_LIST_TOKENS,
+  listBudget,
+  measureToolBudget,
+} from "../scripts/tool-budget.mjs";
 import { HOST_FILE_ARGS } from "../dist/tool-catalogue.js";
 
 test("a session that can write lists its tools within the token budget, locally and remotely", async () => {
@@ -36,6 +44,22 @@ test("the change feed adds only new_since to the list, within its own ceiling; t
   }
   const text = await measureToolBudget({ allowWrite: true, changeFeed: true, format: "text" });
   assert.ok(!text.rows.some((row) => row.name === "new_since"), "a text-answer session lists no new_since");
+});
+
+test("the visual index adds only search_by_image to the list, within its own ceiling; with the change feed too, both raises", async () => {
+  for (const remote of [false, true]) {
+    const without = await measureToolBudget({ allowWrite: true, remote });
+    const visual = await measureToolBudget({ allowWrite: true, remote, visualIndex: true });
+    assert.equal(visual.tools, without.tools + 1);
+    assert.deepEqual(visual.rows.map((row) => row.name).filter((name) => !without.rows.some((row) => row.name === name)), ["search_by_image"]);
+    assert.ok(!without.rows.some((row) => row.name === "search_by_image"));
+    assert.equal(visual.list_bytes - without.list_bytes, visual.rows.find((row) => row.name === "search_by_image").list_bytes);
+    assert.ok(visual.list_tokens <= MAX_VISUAL_INDEX_LIST_TOKENS, `${visual.session}: ${visual.list_tokens} tokens, over ${MAX_VISUAL_INDEX_LIST_TOKENS}`);
+    assert.ok(visual.rows.every((row) => row.description_chars <= MAX_DESCRIPTION_CHARS));
+    const both = await measureToolBudget({ allowWrite: true, remote, visualIndex: true, changeFeed: true });
+    assert.equal(both.tools, without.tools + 2);
+    assert.ok(both.list_tokens <= listBudget({ changeFeed: true, visualIndex: true }), `${both.session}: ${both.list_tokens} tokens`);
+  }
 });
 
 test("every description fits in 300 characters", async () => {

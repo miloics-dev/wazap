@@ -249,3 +249,19 @@ test("config rejects a setting it does not know", async () => {
     return true;
   });
 });
+
+test("config visual local writes WAZAP_VISUAL_INDEX once the helper can run, off writes it back, and config shows it", async () => {
+  const dir = dataDir();
+  // A stand-in helper: the command only needs an executable, so no compile runs here.
+  const helper = join(dir, "fake-vision-embed");
+  writeFileSync(helper, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const env = { WAZAP_VISION_EMBED_BIN: helper };
+  const on = await wazap(dir, ["config", "visual", "local"], env);
+  assert.match(on.stderr, /visual index: local — kept images are indexed on this machine and search_by_image is listed/);
+  assert.equal(parse(readFileSync(join(dir, ".env"))).WAZAP_VISUAL_INDEX, "local");
+  assert.match((await wazap(dir, ["config"], env)).stderr, /visual index: local/);
+  const off = await wazap(dir, ["config", "visual", "off"], env);
+  assert.match(off.stderr, /visual index: off — search_by_image is not listed/);
+  assert.equal(parse(readFileSync(join(dir, ".env"))).WAZAP_VISUAL_INDEX, "off");
+  await assert.rejects(wazap(dir, ["config", "visual", "on"], env), (err) => /wazap config visual local\|off/.test(err.stderr));
+});

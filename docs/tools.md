@@ -45,6 +45,13 @@ for words. `limit` 1-200 (default 100). Expired messages carry only `key`,
 `chat_id` and `expired: true`; physical removals are retained for 90 days.
 Clearing messages without an expiry is not reported.
 
+**`search_by_image`** (read, off by default): the stored photos that match a
+query image, `file_path` (a local session) or `data_base64` (up to 5 MB): copies
+of it (resized, a thumbnail, rotated, mirrored) and, in `mode: "auto"` or
+`"similar"`, photos that look alike, with the conversation around each. It is not
+one of the 23: `wazap config visual local` lists it (see
+[Searching by image](#searching-by-image)).
+
 Each session gets one rendering of every answer, fixed at its `initialize`
 (`WAZAP_ANSWER_FORMAT`, [settings](settings.md)). A client that names itself
 as an assistant (Claude Code, claude.ai and Claude Desktop, Codex, Cursor,
@@ -632,6 +639,35 @@ number.
   still requires syncing from 0 to refresh privacy.
 - A message under two spellings of a chat that is being folded into another is
   listed once, under the chat it reads as.
+
+### Searching by image
+
+**Turn it on.** `wazap config visual local` (or `WAZAP_VISUAL_INDEX=local` in
+`.env`, then restart the server; see [settings](settings.md)). It needs macOS:
+the first time, wazap builds a small Apple Vision helper into the data
+directory's `bin/` with the Xcode Command Line Tools (`xcode-select --install`),
+and `wazap config visual local` refuses on a machine that cannot. Every session
+then lists `search_by_image`, text sessions and sessions without writes too.
+`wazap config visual off` takes it out of the list; what was indexed stays until
+its message goes. With `WAZAP_PERSIST_HISTORY=0` it stays off: the index lives in
+the stored history.
+
+**What it indexes.** In the background, the photos wazap keeps
+([kept media](data.md#kept-media)), their previews until the original is kept,
+and any image `get_media` opens. It never downloads media on its own. Each image
+gets a 64-bit perceptual hash and an Apple Vision feature print, of the whole
+picture and of the most prominent animal in it, stored in the account's database
+(schema 12). Nothing leaves the machine. A deleted message's features go with
+its words. `get_status` shows the index: indexed, pending and how many local
+images there are.
+
+**Asking.** `mode: "exact"` returns only copies of the query image; `"auto"`
+(default) copies first, then photos that look alike; `"similar"` reaches further,
+to photos less alike. Each hit carries `match_kind`, `score` and `source_kind`
+(`original`, `opened` or `preview`), with the messages around it unless
+`include_context: false`. `chat_id` (up to 10), `from`, `tag`, `since` and
+`until` narrow it as they narrow `search`; `#private` and `#no-catchup` chats are
+left out and counted the same way.
 
 ### Finding people
 

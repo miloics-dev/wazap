@@ -84,6 +84,7 @@ import type {
   Preview,
   ReadWindow,
   UnconfirmedSend,
+  VisualSearchAnswer,
   WaitResult,
   WhatsAppApi,
 } from "./wa-types.js";
@@ -251,6 +252,32 @@ const SEARCH_OUTPUT = {
   coverage: OPEN_OBJECT.nullable().optional().describe("null: it could not be counted"),
   index: OPEN_OBJECT.optional(),
   recall_unavailable: z.object({ code: z.string(), message: z.string(), fix: z.string().optional() }).optional(),
+  freshness: OPEN_OBJECT.nullable(),
+  notes: NOTES,
+  sync: z.string(),
+  account_id: z.string(),
+};
+
+const SEARCH_BY_IMAGE_OUTPUT = {
+  mode: z.enum(["auto", "exact", "similar"]),
+  resolved: RESOLVED_OUT,
+  from_resolved: z.string().optional(),
+  query_animal: z.string().optional(),
+  count: z.number(),
+  contexts: z.array(z.object({ anchor_id: z.string(), messages: z.array(MESSAGE_OUT), later: z.array(MESSAGE_OUT).optional(), bounded: z.literal(true) })).optional(),
+  messages: z.array(
+    MESSAGE_OUT.extend({
+      match_kind: z.enum(["exact", "similar"]),
+      score: z.number(),
+      full_similarity: z.number(),
+      animal_similarity: z.number().optional(),
+      hamming: z.number(),
+      source_kind: z.enum(["original", "opened", "preview"]).optional(),
+    }).passthrough()
+  ),
+  private_omitted: z.number().optional(),
+  no_catchup_omitted: z.number().optional(),
+  index: OPEN_OBJECT,
   freshness: OPEN_OBJECT.nullable(),
   notes: NOTES,
   sync: z.string(),
@@ -430,6 +457,7 @@ const HINTS: Record<string, ToolHints> = {
   wait_for_messages: hint(true, false, true, true),
   new_since: hint(true, false, true, true),
   search: hint(true, false, true, true),
+  search_by_image: hint(true, false, true, false),
   get_message: hint(true, false, true, true),
   find_contact: hint(true, false, true, true),
   list_contacts: hint(true, false, true, true),
@@ -486,6 +514,7 @@ function tool<S extends z.ZodRawShape>(def: {
   outputSchema?: z.ZodRawShape | z.ZodObject;
   write: boolean;
   changeFeed?: boolean;
+  visualIndex?: boolean;
   rate?: number;
   handler: (args: z.infer<z.ZodObject<S>>, ctx: ToolCtx) => Promise<ToolResult>;
 }): ToolDef {
@@ -1064,7 +1093,9 @@ const TOOLS: readonly ToolDef[] = [
           const resolved: string[] = [];
           let resolvedAccount: { id: string; wa: WhatsAppApi } | undefined;
           for (const entry of raw) {
-            const hit = await chatByName(entry, resolvedAccount?.id ?? args.account_id, outer);
+            // Once a name picked an account, the next names are looked up on that account, not the default one.
+            const lookup = resolvedAccount === undefined ? outer : { ...outer, wa: resolvedAccount.wa, accountId: resolvedAccount.id };
+            const hit = await chatByName(entry, resolvedAccount?.id ?? args.account_id, lookup);
             if (hit !== undefined) {
               if (resolvedAccount !== undefined && resolvedAccount.id !== hit.binding.id) {
                 throw new WazapError("INVALID_ID", "Chats in one search must belong to the same account.", "Pass chats from one account, or search each account separately with account_id");
@@ -1261,6 +1292,155 @@ const TOOLS: readonly ToolDef[] = [
           ...privateFields(found.privateOmitted),
           ...noCatchupFields(found.noCatchupOmitted),
           coverage: cov,
+          freshness: fresh,
+          ...notesField(notes),
+        })
+      );
+    },
+  }),
+
+  tool({
+    name: "search_by_image",
+    visualIndex: true,
+    title: "Search WhatsApp photos by image",
+    description: `Find photos matching a query image (exact, resized, thumbnail, rotated, or visually similar like another angle of the same animal), with nearby context. Pass file_path or data_base64 (≤5 MB).`,
+    schema: {
+      file_path: z.string().min(1).optional().describe("Local image path"),
+      data_base64: z.string().min(1).optional().describe("Base64 image (≤5 MB)"),
+      mode: z.enum(["auto", "exact", "similar"]).default("auto"),
+      chat_id: z.union([rawChatId, z.array(rawChatId).min(1).max(10)]).optional(),
+      from: z.string().min(1).optional(),
+      sender_id: z.string().min(1).optional(),
+      tag: tagFilter,
+      since: moment,
+      until: moment,
+      limit: z.number().int().min(1).max(30).default(10),
+      include_context: z.boolean().default(true),
+      full_text: fullText,
+      account_id: ACCOUNT_ID.optional(),
+    },
+    outputSchema: SEARCH_BY_IMAGE_OUTPUT,
+    write: false,
+    handler: async ({ sender_id, ...given }, outer) => {
+      if (sender_id !== undefined && given.from !== undefined && sender_id !== given.from) {
+        throw new WazapError("INVALID_ID", "from and sender_id name the same thing and differ.", "Pass only from");
+      }
+      if ((given.file_path === undefined) === (given.data_base64 === undefined)) {
+        throw new WazapError("INVALID_ID", "Pass either file_path or data_base64, not both.", "Provide one query image");
+      }
+      const from = given.from ?? sender_id;
+      let named: NamedChat | undefined;
+      let ctx = outer;
+      let chat_id: string | undefined;
+      let chatIds: string[] | undefined;
+      if (Array.isArray(given.chat_id)) {
+        const raw = [...new Set(given.chat_id.map((id) => id.trim()).filter(Boolean))];
+        if (raw.length === 1) {
+          named = await chatByName(raw[0]!, given.account_id, outer);
+          if (named !== undefined) ctx = { ...outer, wa: named.binding.wa, accountId: named.binding.id };
+          chat_id = named?.chatId ?? raw[0]!;
+        } else if (raw.length > 1) {
+          const resolved: string[] = [];
+          let resolvedAccount: { id: string; wa: WhatsAppApi } | undefined;
+          for (const entry of raw) {
+            // Once a name picked an account, the next names are looked up on that account, not the default one.
+            const lookup = resolvedAccount === undefined ? outer : { ...outer, wa: resolvedAccount.wa, accountId: resolvedAccount.id };
+            const hit = await chatByName(entry, resolvedAccount?.id ?? given.account_id, lookup);
+            if (hit !== undefined) {
+              if (resolvedAccount !== undefined && resolvedAccount.id !== hit.binding.id) {
+                throw new WazapError("INVALID_ID", "Chats in one search must belong to the same account.", "Pass chats from one account, or search each account separately with account_id");
+              }
+              resolvedAccount = { id: hit.binding.id, wa: hit.binding.wa };
+              resolved.push(hit.chatId);
+            } else {
+              resolved.push(entry);
+            }
+          }
+          if (resolvedAccount !== undefined) ctx = { ...outer, wa: resolvedAccount.wa, accountId: resolvedAccount.id };
+          const unique = [...new Set(resolved)];
+          if (unique.length === 1) chat_id = unique[0]!;
+          else chatIds = unique;
+        }
+      } else if (given.chat_id !== undefined) {
+        named = await chatByName(given.chat_id, given.account_id, outer);
+        if (named !== undefined) ctx = { ...outer, wa: named.binding.wa, accountId: named.binding.id };
+        chat_id = named?.chatId ?? given.chat_id;
+      }
+
+      const { wa } = ctx;
+      if (typeof wa.searchByImage !== "function") {
+        throw new WazapError("SERVICE_ERROR", "This account does not support visual image search.", "Use another account_id");
+      }
+      const query =
+        given.data_base64 !== undefined
+          ? (() => {
+              const decoded = inlineMedia(given.data_base64, "query.jpg", undefined);
+              return { buffer: decoded.bytes, ...(decoded.mime === undefined ? {} : { mime: decoded.mime }) };
+            })()
+          : { filePath: given.file_path! };
+
+      const scoped = chat_id !== undefined || chatIds !== undefined;
+      const resolvedFrom = await resolveSenderFilter(wa, from);
+      const sinceMs = given.since === undefined ? undefined : parseMoment(given.since, "since");
+      const untilMs = given.until === undefined ? undefined : parseMoment(given.until, "until", true);
+      if (sinceMs !== undefined && untilMs !== undefined && sinceMs > untilMs) {
+        throw new WazapError("INVALID_TIME", "since is after until.", "Swap them or widen the range");
+      }
+      const broad = !scoped && resolvedFrom === undefined && given.tag === undefined;
+      const rules = !scoped ? await searchRules(ctx.hub, ctx.accountId) : undefined;
+      const result = await wa.searchByImage(query, given.mode, chat_id, given.limit, {
+        ...(chatIds === undefined ? {} : { chatIds }),
+        ...(resolvedFrom === undefined ? {} : { from: resolvedFrom }),
+        ...(given.tag === undefined ? {} : { tag: given.tag }),
+        ...(sinceMs === undefined ? {} : { sinceMs }),
+        ...(untilMs === undefined ? {} : { untilMs }),
+        includeContext: given.include_context,
+        ...(rules === undefined ? {} : { private: rules.private }),
+        ...(broad && rules !== undefined ? { noCatchup: rules.noCatchup } : {}),
+        ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+      });
+
+      const identified = await withSenderIdentity(
+        wa,
+        result.data.hits.map((hit) => hit.message)
+      );
+      const rankedMessages = withChatNames(
+        wa,
+        result.data.hits.map(({ message: _m, ...meta }, i) => ({ ...identified[i]!, ...meta }))
+      );
+      const fresh = await readFreshness(wa, chat_id);
+      const idx = result.data.index;
+      const notes = [
+        idx.indexed === 0 && idx.total_local_images > 0
+          ? idx.enabled
+            ? `Visual index is warming up (0/${idx.total_local_images} local images indexed); retry shortly.`
+            : `Visual index is empty (0/${idx.total_local_images} local images indexed). Set WAZAP_VISUAL_INDEX=local and restart wazap.`
+          : idx.pending > 0
+            ? `Visual index: ${idx.indexed} indexed, ${idx.pending} pending (indexing in background).`
+            : null,
+        privateNote(result.data.privateOmitted),
+        noCatchupNote(result.data.noCatchupOmitted, result.data.noCatchupNames),
+        freshnessNote(fresh),
+      ];
+      const shownIds = new Set(rankedMessages.map((m) => m.message_id));
+      const introduced = new Set<string>();
+      const text =
+        renderVisualSearch(given.mode, result.data, rankedMessages, listTextCap(given.full_text), notes, introduced) +
+        renderSearchContexts(result.data.contexts, shownIds, introduced);
+
+      return ok(
+        text,
+        synced(result, {
+          mode: given.mode,
+          ...(resolvedFrom === undefined ? {} : { from_resolved: resolvedFrom }),
+          ...resolvedField(named, ctx.accountId),
+          ...(result.data.query_animal === undefined ? {} : { query_animal: result.data.query_animal }),
+          count: rankedMessages.length,
+          ...(result.data.contexts === undefined ? {} : { contexts: result.data.contexts }),
+          messages: rankedMessages,
+          ...privateFields(result.data.privateOmitted),
+          ...noCatchupFields(result.data.noCatchupOmitted),
+          index: idx,
           freshness: fresh,
           ...notesField(notes),
         })
@@ -1770,8 +1950,8 @@ const TOOLS: readonly ToolDef[] = [
 ];
 
 export const TOOL_NAMES: readonly string[] = TOOLS.map((t) => t.name);
-/** What a session lists unless the user turned an opt-in tool on (WAZAP_CHANGE_FEED). */
-export const DEFAULT_TOOL_NAMES: readonly string[] = TOOLS.filter((t) => !t.changeFeed).map((t) => t.name);
+/** What a session lists unless the user turned an opt-in tool on (WAZAP_CHANGE_FEED, WAZAP_VISUAL_INDEX). */
+export const DEFAULT_TOOL_NAMES: readonly string[] = TOOLS.filter((t) => !t.changeFeed && !t.visualIndex).map((t) => t.name);
 
 /** A wait ends early on a cancelled call, and on a server shutting down, which still gets its answer. */
 function waitSignal(ctx: ToolCtx): { signal?: AbortSignal } {
@@ -2403,6 +2583,41 @@ const UNAVAILABLE_NOTE = "Meaning search is unavailable, so these match the word
 /** The meaning index is behind the history: how far, for the note. */
 function indexingNote(index: { indexed: number; pending: number }): string {
   return `The meaning index is still catching up (${index.indexed} indexed, ${index.pending} pending): more matches may appear.`;
+}
+
+function renderVisualSearch(
+  mode: string,
+  answer: VisualSearchAnswer,
+  messages: ReadonlyArray<AnyMessage & { match_kind: "exact" | "similar"; score: number; full_similarity: number; animal_similarity?: number; hamming: number; source_kind?: string }>,
+  textCap: number | null,
+  notes: ReadonlyArray<string | null>,
+  introduced: Set<string>
+): string {
+  const idx = answer.index;
+  const header =
+    messages.length === 0
+      ? `No image matches (${mode}, ${idx.indexed} indexed${idx.pending > 0 ? `, ${idx.pending} pending` : ""}).`
+      : `${messages.length} ${messages.length === 1 ? "match" : "matches"} by image (${mode}${idx.model ? `, model=${idx.model}` : ""}, ${idx.indexed} indexed${idx.pending > 0 ? `, ${idx.pending} pending` : ""}):`;
+  const today = localDay(Date.now());
+  const lines = [header];
+  for (const m of messages) {
+    const scoreBits = [
+      m.match_kind,
+      `score=${m.score.toFixed(3)}`,
+      `full=${m.full_similarity.toFixed(3)}`,
+      ...(m.animal_similarity === undefined ? [] : [`animal=${m.animal_similarity.toFixed(3)}`]),
+      `ham=${m.hamming}`,
+    ].join(" ");
+    const body = textCap === null ? m.text : truncate(oneLine(m.text), textCap);
+    const ocr = m.ocr_text ? ` [ocr: ${compactExtraText(m.ocr_text, textCap)}]` : "";
+    lines.push(
+      `- ${shortStamp(m.timestamp, today)} ${senderLabel(m, introduced)} [${scoreBits}] · in ${chatRef(m)}: ${body}${ocr} · ${m.message_id}`
+    );
+  }
+  for (const note of notes) {
+    if (note !== null && note !== "") lines.push(`Note: ${note}`);
+  }
+  return lines.join("\n");
 }
 
 

@@ -9,6 +9,7 @@ import { WazapError, asWazapError } from "./errors.js";
 import { lockHolder } from "./lock.js";
 import { say } from "./logger.js";
 import { readRecallSettings } from "./recall/index.js";
+import { compileVisionEmbed, findVisionEmbed, VISUAL_HELPER_MISSING } from "./visual.js";
 import { normalizeSendRule } from "./send-guard.js";
 import {
   maskKey,
@@ -175,6 +176,10 @@ const COMMANDS: Record<string, { values: readonly string[]; apply: (config: Conf
       values: ["local", "off"],
       apply: applyRecall,
     },
+    visual: {
+      values: ["local", "off"],
+      apply: applyVisual,
+    },
     webhook: {
       values: ["on", "off", "auth", "no-auth"],
       apply: applyWebhook,
@@ -186,7 +191,7 @@ const COMMANDS: Record<string, { values: readonly string[]; apply: (config: Conf
   };
 
 const USAGE_FIX =
-  "Run `wazap config writes on|off`, `wazap config transcribe local|openai|off`, `wazap config recall local|off`, `wazap config webhook on|off|auth|no-auth|chats|tag|coalesce|retry-401|filter off`, `wazap config draft-context on|off`, or `wazap config send allow|deny <list>|open`";
+  "Run `wazap config writes on|off`, `wazap config transcribe local|openai|off`, `wazap config recall local|off`, `wazap config visual local|off`, `wazap config webhook on|off|auth|no-auth|chats|tag|coalesce|retry-401|filter off`, `wazap config draft-context on|off`, or `wazap config send allow|deny <list>|open`";
 
 const WEBHOOK_OPTION_FIX =
   "Run `wazap config webhook chats <list>|none|off`, `wazap config webhook tag <name>|off`, `wazap config webhook coalesce <seconds>|off`, `wazap config webhook retry-401 on|off`, or `wazap config webhook filter off`";
@@ -201,12 +206,13 @@ export async function runConfig(config: Config): Promise<void> {
     }
     for (const line of transcribeRows(config)) say(line);
     for (const line of recallRows(config)) say(line);
+    say(`visual index: ${config.visualIndex ?? "off"}`);
     for (const line of webhookRows(config)) say(line);
     for (const line of sendRuleRows(config)) say(line);
     say("");
     say(
       dim(
-        "Change writes with `wazap config writes on|off`, transcription with `wazap config transcribe`, recall with `wazap config recall`, webhook with `wazap config webhook on|off|auth|no-auth` (and `chats`, `tag`, `coalesce`, `retry-401`), the draft context with `wazap config draft-context on|off`, send rules with `wazap config send`. Probe it with `wazap webhook test`."
+        "Change writes with `wazap config writes on|off`, transcription with `wazap config transcribe`, recall with `wazap config recall`, image search with `wazap config visual`, webhook with `wazap config webhook on|off|auth|no-auth` (and `chats`, `tag`, `coalesce`, `retry-401`), the draft context with `wazap config draft-context on|off`, send rules with `wazap config send`. Probe it with `wazap webhook test`."
       )
     );
     const selected = resolveAccount(config.dataDir, config.accountId);
@@ -372,6 +378,34 @@ async function applyRecall(config: Config, value: string): Promise<void> {
   setEnvSetting(p.envFile, "WAZAP_RECALL", value);
   say(ok(RECALL_SAID[value]!));
   say(dim(`Stored in ${shortPath(p.envFile)}.`));
+  const running = lockHolder(p.lockFile);
+  if (running !== null) say(warn(`A server is running (pid ${running}); restart it for this to apply.`));
+}
+
+/**
+ * `wazap config visual local|off`: WAZAP_VISUAL_INDEX, which lists
+ * search_by_image and indexes kept images in the background. Turning it on
+ * builds the macOS helper first, so a machine that cannot run it is told now
+ * and keeps the setting off.
+ */
+async function applyVisual(config: Config, value: string): Promise<void> {
+  const p = paths(config.dataDir);
+  if (value === "local" && findVisionEmbed(config.dataDir) === null) {
+    if (process.platform === "darwin") say(dim("Building the visual helper once (Apple Vision; can take a minute)…"));
+    if ((await compileVisionEmbed(config.dataDir)) === null) {
+      throw new WazapError("INVALID_ID", "Image search cannot run on this machine.", VISUAL_HELPER_MISSING.replace(/^./, (c) => c.toUpperCase()));
+    }
+  }
+  setEnvSetting(p.envFile, "WAZAP_VISUAL_INDEX", value);
+  say(
+    ok(
+      value === "local"
+        ? "visual index: local — kept images are indexed on this machine and search_by_image is listed; nothing leaves it."
+        : "visual index: off — search_by_image is not listed; images already indexed stay until their messages go."
+    )
+  );
+  say(dim(`Stored in ${shortPath(p.envFile)}.`));
+  if (value === "local" && !config.persistHistory) say(warn("WAZAP_PERSIST_HISTORY=0 keeps no images, so nothing will be indexed."));
   const running = lockHolder(p.lockFile);
   if (running !== null) say(warn(`A server is running (pid ${running}); restart it for this to apply.`));
 }

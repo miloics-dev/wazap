@@ -211,6 +211,21 @@ function storageStatusLine(s: StatusInfo): string | null {
   return `- **storage**: ${parts.join("; ")}`;
 }
 
+/** Visual image index line for get_status, only when enabled or already populated. */
+function visualStatusLine(visual: StatusInfo["visual"]): string | null {
+  if (visual === undefined || (!visual.enabled && visual.indexed === 0)) return null;
+  const label = visual.enabled
+    ? visual.state === "unavailable"
+      ? "on (visual helper unavailable: macOS with the Xcode Command Line Tools)"
+      : visual.model
+        ? `on (${visual.model})`
+        : "on"
+    : visual.model
+      ? `off (${visual.model})`
+      : "off";
+  return `- **visual index**: ${label} · ${visual.indexed} indexed, ${visual.pending} pending (${visual.total_local_images} local images)`;
+}
+
 /**
  * The get_status body: `write_tools` is this session's, not the process default.
  * The `history` line is how an agent tells a stale store from a quiet one — the
@@ -238,6 +253,7 @@ export function renderGetStatus(s: StatusInfo, writeTools: boolean, hub: Account
       : null,
     webhookStatusLine(s.webhook),
     storageStatusLine(s),
+    visualStatusLine(s.visual),
     s.transcription === undefined ? null : transcriptionStatusLine(s.transcription),
     s.last_error ? `- **last error**: ${s.last_error}` : null,
     s.hint ? `- **hint**: ${s.hint}` : null,

@@ -78,6 +78,7 @@ import { Sends } from "./sends.js";
 import { Transcripts } from "./transcripts.js";
 import type { BulkDeleteResult, Counts, MergeReport } from "./types.js";
 import { Vectors } from "./vectors.js";
+import { VisualIndex } from "./visual.js";
 
 export { StorageError, type StorageErrorCode } from "./errors.js";
 export { SCHEMA_VERSION } from "./schema.js";
@@ -125,6 +126,14 @@ export type {
   VectorHit,
   VectorSearchInput,
 } from "./vectors.js";
+export type {
+  PendingVisualImage,
+  VisualCounts,
+  VisualDbHit,
+  VisualEntryInput,
+  VisualQueryInput,
+  VisualSourceKind,
+} from "./visual.js";
 export type * from "./types.js";
 
 /** Pages one incremental merge step writes; ~3 ms a step on a 100k-message index. */
@@ -173,6 +182,7 @@ export class AccountDb {
   readonly messages: Messages;
   readonly search: Search;
   readonly vectors: Vectors;
+  readonly visual: VisualIndex;
   readonly sends: Sends;
   /** Scheduled messages and reminders (v6); see src/schedule.ts for who runs them. */
   readonly schedule: Schedule;
@@ -192,6 +202,7 @@ export class AccountDb {
     this.messages = new Messages(connection, this.identity, options.scrubQuote ?? null, options.contentHash ?? null);
     this.search = new Search(connection, this.identity, this.messages);
     this.vectors = new Vectors(connection, this.identity, this.messages, this.search);
+    this.visual = new VisualIndex(connection, this.messages, this.search);
     this.sends = new Sends(connection);
     this.schedule = new Schedule(connection);
     this.transcripts = new Transcripts(connection, this.messages);

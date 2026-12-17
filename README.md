@@ -136,6 +136,13 @@ into its own store instead of paging each chat. It stays out of the tool list an
 assistant reads on every conversation until `WAZAP_CHANGE_FEED=on`
 ([settings](docs/settings.md), [Syncing with new_since](docs/tools.md#syncing-with-new_since)).
 
+**Search by image, off by default.** `search_by_image` finds where a photo was
+sent: the same picture resized, as a thumbnail, rotated or mirrored, or a
+similar one, such as another photo of the same dog, with the conversation
+around it. Images are indexed on this machine with Apple Vision, so it needs
+macOS and the Xcode Command Line Tools. `wazap config visual local` turns it on
+([Searching by image](docs/tools.md#searching-by-image)).
+
 **Scheduled messages and reminders.** `send_message` with `send_at` ("tomorrow
 at 9" as `2026-10-12T09:00` in `Europe/Bucharest`) drafts a message for later;
 the user's yes to that preview, time included, schedules it, and every send

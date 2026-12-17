@@ -78,6 +78,8 @@ export interface Config {
   indexDocuments?: IndexDocumentsMode;
   /** WAZAP_CHANGE_FEED: lists the `new_since` tool (`off` by default); a session in text answers never lists it. */
   changeFeed?: ChangeFeedMode;
+  /** WAZAP_VISUAL_INDEX: opt-in local visual image indexing for `search_by_image` (`off` by default, `local` uses the compiled `vision-embed` helper). */
+  visualIndex?: VisualIndexMode;
   sources: Record<"dataDir" | "readOnly" | "transport" | "transcribe" | "webhook" | "recall" | "port", Source>;
   command: Command;
   /** The command was named on the command line rather than defaulted to serve. */
@@ -239,7 +241,7 @@ const COMMAND_USAGE: Partial<Record<Command, string>> = {
   embed: "Run `wazap embed download`",
   contacts: "Run `wazap contacts resync`",
   config:
-    "Run `wazap config`, `wazap config writes on|off`, `wazap config transcribe local|openai|off`, `wazap config recall local|off`, `wazap config webhook on|off|auth|no-auth|chats|tag|coalesce|retry-401|filter off`, `wazap config draft-context on|off`, or `wazap config send allow|deny <list>|open`",
+    "Run `wazap config`, `wazap config writes on|off`, `wazap config transcribe local|openai|off`, `wazap config recall local|off`, `wazap config visual local|off`, `wazap config webhook on|off|auth|no-auth|chats|tag|coalesce|retry-401|filter off`, `wazap config draft-context on|off`, or `wazap config send allow|deny <list>|open`",
   webhook: "Run `wazap webhook test`",
   account: ACCOUNT_USAGE,
   backup: BACKUP_USAGE,
@@ -281,6 +283,7 @@ export function readOnlySetting(value: string | undefined): boolean {
 export type OcrMode = "off" | "local";
 export type IndexDocumentsMode = "off" | "local";
 export type ChangeFeedMode = "off" | "on";
+export type VisualIndexMode = "off" | "local";
 
 /**
  * WAZAP_OCR: opt-in local OCR for kept and opened images (`off` by default;
@@ -326,6 +329,30 @@ export function indexDocumentsSetting(value: string | undefined): IndexDocuments
     "INVALID_ID",
     "WAZAP_INDEX_DOCUMENTS must be off or local.",
     "Set WAZAP_INDEX_DOCUMENTS=local to index text inside kept documents locally, or leave it unset"
+  );
+}
+
+/**
+ * WAZAP_VISUAL_INDEX: opt-in local visual image indexing for `search_by_image`
+ * (`off` by default; `local` uses the `vision-embed` helper, compiled on first use on macOS).
+ */
+/**
+ * Whether image search is on: WAZAP_VISUAL_INDEX=local, with history kept
+ * (WAZAP_PERSIST_HISTORY), which the index lives in. Listing search_by_image,
+ * the larger request body and get_status all follow this, as indexing does.
+ */
+export function visualIndexOn(config: Pick<Config, "visualIndex" | "persistHistory">): boolean {
+  return config.visualIndex === "local" && config.persistHistory;
+}
+
+export function visualIndexSetting(value: string | undefined): VisualIndexMode {
+  const normalized = (value ?? "").trim().toLowerCase();
+  if (normalized === "" || normalized === "off" || normalized === "0" || normalized === "false") return "off";
+  if (normalized === "local") return "local";
+  throw new WazapError(
+    "INVALID_ID",
+    "WAZAP_VISUAL_INDEX must be off or local.",
+    "Set WAZAP_VISUAL_INDEX=local to index kept images visually for search_by_image, or leave it unset"
   );
 }
 
@@ -534,6 +561,7 @@ export function parseCli(argv: string[] = process.argv.slice(2)): CliInvocation 
       ocr: ocrSetting(process.env.WAZAP_OCR),
       indexDocuments: indexDocumentsSetting(process.env.WAZAP_INDEX_DOCUMENTS),
       changeFeed: changeFeedSetting(process.env.WAZAP_CHANGE_FEED),
+      visualIndex: visualIndexSetting(process.env.WAZAP_VISUAL_INDEX),
       sources: {
         // Resolved before dotenv runs, so the data dir's own .env cannot name it.
         dataDir: values["data-dir"] !== undefined ? "flag" : shell.has("WAZAP_DATA_DIR") ? "env" : "default",

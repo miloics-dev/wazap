@@ -68,7 +68,7 @@ test("a v6 file's messages are numbered in stored_seq order, those from before v
 
   const db = AccountDb.open(path, { now: () => T0 + 86_400_000, checkpointDelayMs: 0 });
   assert.equal(db.schemaVersion, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 11);
+  assert.ok(SCHEMA_VERSION >= 11);
   assert.equal(db.getMeta("migrated_v11") !== null, true);
   const copyPath = join(path, "..", "wazap.6.pre-migration.sqlite");
   assert.ok(existsSync(copyPath));

@@ -14,11 +14,12 @@
  *   cloud agent over HTTP, which is not shown file_path or save_to).
  * - metric 2 (reported): outputSchema.
  *
- *   npm run build && node scripts/tool-budget.mjs [--read] [--local] [--json] [--check] [--change-feed]
+ *   npm run build && node scripts/tool-budget.mjs [--read] [--local] [--json] [--check] [--change-feed] [--visual-index]
  *
  * `--check` fails when metric 1 is over MAX_LIST_TOKENS (MAX_CHANGE_FEED_LIST_TOKENS
- * with `--change-feed`, the list WAZAP_CHANGE_FEED=on gives) or a description is
- * over MAX_DESCRIPTION_CHARS; test/tool-budget.test.mjs holds the same lines.
+ * with `--change-feed`, the list WAZAP_CHANGE_FEED=on gives; MAX_VISUAL_INDEX_LIST_TOKENS
+ * with `--visual-index`, WAZAP_VISUAL_INDEX=local's; both raises add up) or a
+ * description is over MAX_DESCRIPTION_CHARS; test/tool-budget.test.mjs holds the same lines.
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -40,6 +41,16 @@ export const MAX_LIST_TOKENS = 9550;
  * Only a program that syncs an account turns it on, so the default list keeps MAX_LIST_TOKENS.
  */
 export const MAX_CHANGE_FEED_LIST_TOKENS = 9800;
+/**
+ * The same, with WAZAP_VISUAL_INDEX=local: search_by_image adds about 550 tokens (24 tools, 24,731 bytes, 10,094 tokens).
+ * Only a user who indexes images turns it on, so the default list keeps MAX_LIST_TOKENS.
+ */
+export const MAX_VISUAL_INDEX_LIST_TOKENS = 10100;
+
+/** The ceiling for a list with these opt-in tools: each one's raise over the default, added up. */
+export function listBudget({ changeFeed = false, visualIndex = false } = {}) {
+  return MAX_LIST_TOKENS + (changeFeed ? MAX_CHANGE_FEED_LIST_TOKENS - MAX_LIST_TOKENS : 0) + (visualIndex ? MAX_VISUAL_INDEX_LIST_TOKENS - MAX_LIST_TOKENS : 0);
+}
 export const MAX_OUTPUT_SCHEMA_TOKENS = 13000;
 export const MAX_DESCRIPTION_CHARS = 300;
 
@@ -51,10 +62,10 @@ const oldTokens = (n) => Math.round(n / 4);
  * The tools/list an SDK client receives, and each tool's share of it.
  * `remote`: a session over HTTP that cannot use this machine's files.
  */
-export async function measureToolBudget({ allowWrite = true, remote = false, format, changeFeed = false } = {}) {
+export async function measureToolBudget({ allowWrite = true, remote = false, format, changeFeed = false, visualIndex = false } = {}) {
   const server = new McpServer({ name: "wazap-budget", version: "1" });
   // Listing never reaches the accounts; a handler would.
-  registerTools(server, {}, { allowWrite, allowLocalFiles: !remote, legacyReads: remote, changeFeed, ...(format === undefined ? {} : { format }) });
+  registerTools(server, {}, { allowWrite, allowLocalFiles: !remote, legacyReads: remote, changeFeed, visualIndex, ...(format === undefined ? {} : { format }) });
   const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
   const client = new Client({ name: "budget", version: "1" });
@@ -78,8 +89,8 @@ export async function measureToolBudget({ allowWrite = true, remote = false, for
     });
     const sum = (key) => rows.reduce((n, row) => n + row[key], 0);
     return {
-      budget: changeFeed ? MAX_CHANGE_FEED_LIST_TOKENS : MAX_LIST_TOKENS,
-      session: `${remote ? "remote" : "local"} ${allowWrite ? "write" : "read"}${changeFeed ? " with the change feed" : ""}`,
+      budget: listBudget({ changeFeed, visualIndex }),
+      session: `${remote ? "remote" : "local"} ${allowWrite ? "write" : "read"}${changeFeed ? " with the change feed" : ""}${visualIndex ? " with the visual index" : ""}`,
       tools: rows.length,
       rows,
       list_bytes: sum("list_bytes"),
@@ -121,10 +132,11 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const args = process.argv.slice(2);
   const allowWrite = !args.includes("--read");
   const changeFeed = args.includes("--change-feed");
-  const budget = changeFeed ? MAX_CHANGE_FEED_LIST_TOKENS : MAX_LIST_TOKENS;
+  const visualIndex = args.includes("--visual-index");
+  const budget = listBudget({ changeFeed, visualIndex });
   const reports = [];
-  if (!args.includes("--remote")) reports.push(await measureToolBudget({ allowWrite, changeFeed }));
-  if (!args.includes("--local")) reports.push(await measureToolBudget({ allowWrite, remote: true, changeFeed }));
+  if (!args.includes("--remote")) reports.push(await measureToolBudget({ allowWrite, changeFeed, visualIndex }));
+  if (!args.includes("--local")) reports.push(await measureToolBudget({ allowWrite, remote: true, changeFeed, visualIndex }));
   if (args.includes("--json")) {
     console.log(JSON.stringify(reports.map(({ raw: _raw, ...rest }) => rest), null, 2));
   } else {

@@ -479,6 +479,21 @@ export class Merger {
       keepId
     );
 
+    // Visual features: keep survivor's original/opened; otherwise move the folded twin's row over.
+    this.c.run(
+      `DELETE FROM media_visual WHERE message_id = ? AND source_kind = 'preview'
+         AND EXISTS (SELECT 1 FROM media_visual d WHERE d.message_id = ? AND d.source_kind != 'preview' AND d.dims > 0)`,
+      keepId,
+      dropId
+    );
+    this.c.run(
+      `UPDATE media_visual SET message_id = ? WHERE message_id = ?
+         AND NOT EXISTS (SELECT 1 FROM media_visual k WHERE k.message_id = ?)`,
+      keepId,
+      dropId,
+      keepId
+    );
+
     // The embedding still describes the survivor when it was made from the survivor's words.
     const merged = this.c.get<{ text: string | null; transcript: string | null }>(
       "SELECT text, transcript FROM messages WHERE id = ?",

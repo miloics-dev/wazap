@@ -81,6 +81,8 @@ export interface MediaHost {
   offerKept(messageId: string, raw: WAMessage, buffer: Buffer): Promise<void>;
   /** Called once an original is opened on demand (e.g. to kick opt-in OCR on images or text indexing on documents). */
   onOpened?(messageId: string, buffer: Buffer, mime: string, filename?: string): void;
+  /** Called once a photo's preview is made and recorded (e.g. to index it for search_by_image). */
+  onPreview?(messageId: string, path: string): void;
 }
 
 export class AccountMedia {
@@ -152,7 +154,8 @@ export class AccountMedia {
             // A cancelled shrink or frame grab made nothing, which says nothing about the media.
             if (buffer !== null && made === null && signal?.aborted !== true) this.rememberUnpreviewable(sid);
             if (made && this.host.hasMessage(sid)) {
-              await this.writePreview(sid, made);
+              const written = await this.writePreview(sid, made);
+              if (written !== null && photo) this.host.onPreview?.(sid, written);
               chosen = { mime: "image/jpeg", base64: made.toString("base64") };
             }
           } catch {
@@ -200,18 +203,20 @@ export class AccountMedia {
   /**
    * Writes the file, then records it against its message. A message deleted
    * meanwhile refuses the record, and the file goes at once; one deleted after
-   * the record releases it through the database's unlink queue.
+   * the record releases it through the database's unlink queue. The path
+   * when it was recorded, otherwise null.
    */
-  private async writePreview(sid: string, jpeg: Buffer): Promise<void> {
-    if (!this.host.hasMessage(sid)) return;
+  private async writePreview(sid: string, jpeg: Buffer): Promise<string | null> {
+    if (!this.host.hasMessage(sid)) return null;
     const path = this.previewPath(sid);
     await mkdir(this.paths.previewsDir, { recursive: true, mode: DIR_MODE });
-    if (!this.host.hasMessage(sid)) return;
+    if (!this.host.hasMessage(sid)) return null;
     await writeFile(path, jpeg, { mode: FILE_MODE });
     const db = this.storage.readyDb();
     const recorded = db?.messages.setMedia(sid, "preview", path) ?? { stored: false, replaced: null };
     if (!recorded.stored) await rm(path, { force: true });
     if (recorded.replaced !== null && recorded.replaced !== path) await rm(recorded.replaced, { force: true });
+    return recorded.stored ? path : null;
   }
 
   /**

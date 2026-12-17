@@ -46,6 +46,15 @@ import type { MediaNetwork } from "./safe-media.js";
 import { momentsOf } from "./store.js";
 import { cdnOnlyMessage, downloadableMessage, isoWithOffset, mediaInfo, messageIdFor, protoNumber, reuploadableMessage } from "./messages.js";
 import { ocrFile, type OcrRunner } from "./ocr.js";
+import {
+  extractVisualBatch,
+  extractVisualQuery,
+  visualBackendInfo,
+  type VisualBatchRunner,
+  type VisualInfoRunner,
+  type VisualQueryRunner,
+  type VisualSearchMode,
+} from "./visual.js";
 import { PAIRING_TIMEOUT_MS, WA_BROWSER, prettyCode, socketFactory, startPairing } from "./pairing.js";
 import { FALLBACK_WA_VERSION, resolveWaVersion } from "./wa-version.js";
 import { transcribeFile, transcribeReady } from "./transcribe/index.js";
@@ -64,6 +73,7 @@ import { AccountMedia } from "./service/media.js";
 import { cdnExpired, downloadToMemory } from "./service/media-download.js";
 import { AccountDocIndex, extractDocumentForIndex, type DocExtractor } from "./service/doc-index.js";
 import { AccountOcr } from "./service/ocr.js";
+import { AccountVisualIndex } from "./service/visual-index.js";
 import { AccountRecall } from "./service/recall.js";
 import { AccountReads } from "./service/reads.js";
 import { AccountSchedule } from "./service/schedule.js";
@@ -119,6 +129,8 @@ import type {
   Synced,
   TranscribeOptions,
   TranscribeResult,
+  VisualSearchAnswer,
+  VisualSearchOptions,
   WhatsAppApi,
   HandledResult,
   Preview,
@@ -274,6 +286,8 @@ export class WhatsAppService implements WhatsAppApi {
   private readonly ocr: AccountOcr;
   /** Opt-in local document text indexing for kept and opened documents (src/service/doc-index.ts). */
   private readonly docIndex: AccountDocIndex;
+  /** Opt-in local visual image indexing and search_by_image (src/service/visual-index.ts). */
+  private readonly visualIndex: AccountVisualIndex;
   /** manage_chat and delete_message, and the forgetting each asks for (src/service/chats.ts). */
   private readonly chats: AccountChats;
   /** What the account posts to the webhook, and its status (src/service/webhooks.ts). */
@@ -290,6 +304,12 @@ export class WhatsAppService implements WhatsAppApi {
   private readonly defaultOcrRunner: OcrRunner = (imagePath, signal) => ocrFile(imagePath, signal, this.config.dataDir);
   private ocrRunner: OcrRunner = this.defaultOcrRunner;
   private docExtractor: DocExtractor = extractDocumentForIndex;
+  private readonly defaultVisualInfoRunner: VisualInfoRunner = (signal) => visualBackendInfo(this.config.dataDir, signal);
+  private readonly defaultVisualQueryRunner: VisualQueryRunner = (imagePath, signal) => extractVisualQuery(imagePath, this.config.dataDir, signal);
+  private readonly defaultVisualBatchRunner: VisualBatchRunner = (imagePaths, signal) => extractVisualBatch(imagePaths, this.config.dataDir, signal);
+  private visualInfoRunner: VisualInfoRunner = this.defaultVisualInfoRunner;
+  private visualQueryRunner: VisualQueryRunner = this.defaultVisualQueryRunner;
+  private visualBatchRunner: VisualBatchRunner = this.defaultVisualBatchRunner;
   private readonly drafts = new DraftStore();
   private readonly writes: RateLimiter;
   /** `mark_read`'s own bucket, READ_MARK_MULTIPLIER times the writes', off when the writes' is. */
@@ -346,6 +366,7 @@ export class WhatsAppService implements WhatsAppApi {
         bootOcr: () => {
           this.ocr.boot();
           this.docIndex.boot();
+          this.visualIndex.boot();
         },
       },
       this.identity,
@@ -543,7 +564,9 @@ export class WhatsAppService implements WhatsAppApi {
         onOpened: (messageId, buffer, mime, filename) => {
           this.ocr.noteOpened(messageId, buffer, mime);
           this.docIndex.noteOpened(messageId, buffer, mime, filename);
+          this.visualIndex.noteOpened(messageId, buffer, mime);
         },
+        onPreview: (messageId, path) => this.visualIndex.notePreview(messageId, path),
       },
       this.views,
       this.storage,
@@ -558,8 +581,10 @@ export class WhatsAppService implements WhatsAppApi {
         mediaBuffer: (sock, messageId, raw, maxBytes) => this.mediaBuffer(sock, messageId, raw, maxBytes),
         scheduleFileCleanup: () => this.storage.scheduleFileCleanup(),
         onKept: (sid, path, type) => {
-          if (type === "image") this.ocr.noteKept(sid, path);
-          else if (type === "document") this.docIndex.noteKept(sid, path);
+          if (type === "image") {
+            this.ocr.noteKept(sid, path);
+            this.visualIndex.noteKept(sid, path);
+          } else if (type === "document") this.docIndex.noteKept(sid, path);
         },
       },
       this.identity,
@@ -588,6 +613,28 @@ export class WhatsAppService implements WhatsAppApi {
         embedFeed: () => this.recallIndex.embedFeed,
         extractor: () => this.docExtractor,
       },
+      this.views,
+      config,
+      paths
+    );
+    this.visualIndex = new AccountVisualIndex(
+      {
+        db: () => this.db,
+        readyDb: () => this.storage.readyDb(),
+        stopped: () => this.stopped,
+        guarded: (work) => this.guarded(work),
+        ensureConnected: () => this.ensureConnected(),
+        waitForSync: () => this.waitForSync(),
+        synced: (data) => this.synced(data),
+        infoRunner: () => this.visualInfoRunner,
+        queryRunner: () => this.visualQueryRunner,
+        batchRunner: () => this.visualBatchRunner,
+        customRunner: () =>
+          this.visualInfoRunner !== this.defaultVisualInfoRunner ||
+          this.visualQueryRunner !== this.defaultVisualQueryRunner ||
+          this.visualBatchRunner !== this.defaultVisualBatchRunner,
+      },
+      this.identity,
       this.views,
       config,
       paths
@@ -771,6 +818,7 @@ export class WhatsAppService implements WhatsAppApi {
     this.voice.transcribeWorker.unregister(this.voice.transcribeSource);
     await this.ocr.stop();
     await this.docIndex.stop();
+    await this.visualIndex.stop();
     await this.recallIndex.stopRecall();
     await this.keep.stop();
     const db = this.storage.accountDb;
@@ -1056,6 +1104,7 @@ export class WhatsAppService implements WhatsAppApi {
       last_error: this.lastError ?? this.storage.storageFault?.message ?? null,
       webhook: this.webhooks.webhookStatus(),
       recall: this.recallIndex.recallStatus(),
+      visual: this.visualIndex.status(),
       storage: this.storage.storageInfo(),
       transcription: this.voice.transcriptionStatus(),
       health: this.health.info(),
@@ -1220,9 +1269,24 @@ export class WhatsAppService implements WhatsAppApi {
     return this.recallIndex.recall(query, chatId, limit, opts);
   }
 
+  searchByImage(
+    query: { filePath?: string; buffer?: Buffer; mime?: string },
+    mode: VisualSearchMode,
+    chatId: string | undefined,
+    limit: number,
+    opts: VisualSearchOptions = {}
+  ): Promise<Synced<VisualSearchAnswer>> {
+    return this.visualIndex.searchByImage(query, mode, chatId, limit, opts);
+  }
+
   /** Resolves when background image OCR finishes its active pass (test helper). */
   ocrIdle(): Promise<void> {
     return this.ocr.idle();
+  }
+
+  /** Resolves when background visual indexing finishes its active pass (test helper). */
+  visualIndexIdle(): Promise<void> {
+    return this.visualIndex.idle();
   }
 
   /** Resolves when background document indexing finishes its active pass (test helper). */

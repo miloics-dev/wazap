@@ -92,11 +92,11 @@ function registered(opts = {}) {
 }
 
 const tools = registered();
-/** The same, with WAZAP_CHANGE_FEED=on: the one opt-in tool is listed too. */
-const withChangeFeed = registered({ changeFeed: true });
+/** The same, with WAZAP_CHANGE_FEED=on and WAZAP_VISUAL_INDEX=local: the two opt-in tools are listed too. */
+const withOptIn = registered({ changeFeed: true, visualIndex: true });
 /** Every argument name and every enum value the tools accept. */
 const vocabulary = new Set(TOOL_NAMES);
-for (const meta of withChangeFeed.values()) {
+for (const meta of withOptIn.values()) {
   for (const [arg, shape] of Object.entries(meta.inputSchema ?? {})) {
     vocabulary.add(arg);
     // An enum, bare or under one optional/default wrapper: `options` is its public list of values.
@@ -132,15 +132,20 @@ test("the tool list the document prints is the registry, argument for argument",
   }
 });
 
-test("the document names the one tool WAZAP_CHANGE_FEED=on adds, with the arguments it takes", () => {
-  const added = [...withChangeFeed.keys()].filter((name) => !tools.has(name));
-  assert.deepEqual(added, ["new_since"]);
-  assert.deepEqual([...TOOL_NAMES].sort(), [...withChangeFeed.keys()].sort());
-  const opening = paragraph("`new_since` is the one tool a setting adds");
-  assert.match(opening, /WAZAP_CHANGE_FEED=on/);
+test("the document names the two tools a setting adds, with the arguments they take", () => {
+  const added = [...withOptIn.keys()].filter((name) => !tools.has(name));
+  assert.deepEqual(added.sort(), ["new_since", "search_by_image"]);
+  assert.deepEqual([...TOOL_NAMES].sort(), [...withOptIn.keys()].sort());
+  const opening = paragraph("Two tools come with a setting");
+  assert.match(opening, /`new_since`: `WAZAP_CHANGE_FEED=on`/);
+  assert.match(opening, /`search_by_image`: `WAZAP_VISUAL_INDEX=local`/);
   assert.match(opening, /answers? in text|text answers/i);
-  const required = Object.keys(withChangeFeed.get("new_since").inputSchema).filter((arg) => withChangeFeed.get("new_since").inputSchema[arg].isOptional() === false);
-  assert.deepEqual(required, [], "it requires nothing, as the document says");
+  assert.match(opening, /neither requires anything/);
+  for (const name of added) {
+    const shape = withOptIn.get(name).inputSchema;
+    const required = Object.keys(shape).filter((arg) => shape[arg].isOptional() === false);
+    assert.deepEqual(required, [], `${name} requires nothing, as the document says`);
+  }
 });
 
 test("every identifier the document quotes is one the build actually has", () => {
