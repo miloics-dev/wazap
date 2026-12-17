@@ -692,8 +692,6 @@ test("external invalidation during background reconciliation rewarms before publ
   assert.deepEqual(await db.vectors.hybridAsync(input), db.vectors.hybrid(input));
 });
 
-const turn = () => new Promise((resolve) => setImmediate(resolve));
-
 test("a top hit edited while the workers scan sends the search to SQLite, not its old score", async (t) => {
   const { db } = openTemp();
   t.after(() => db.close());
@@ -702,11 +700,19 @@ test("a top hit edited while the workers scan sends the search to SQLite, not it
   const before = await db.vectors.hybridAsync(input);
   assert.equal(before.hits[0].message.keyId, "R3");
   const cache = db.vectors.cache;
-  const pending = db.vectors.hybridAsync(input);
-  await turn();
-  assert.ok(cache.pending.size > 0, "the edit lands while the workers scan");
-  db.messages.upsert(textMessage(PEER, "R3", T0 + 3000, "fixture 3 edited", { editedAt: T0 + 100000 }));
-  const result = await pending;
+  const origScan = cache.scan.bind(cache);
+  let edited = false;
+  cache.scan = (...args) => {
+    const p = origScan(...args);
+    if (!edited) {
+      edited = true;
+      assert.ok(cache.pending.size > 0, "the edit lands while the workers scan");
+      db.messages.upsert(textMessage(PEER, "R3", T0 + 3000, "fixture 3 edited", { editedAt: T0 + 100000 }));
+    }
+    return p;
+  };
+  const result = await db.vectors.hybridAsync(input);
+  assert.equal(edited, true);
   assert.ok(!result.hits.some((hit) => hit.message.keyId === "R3"), "the edited message keeps no score from its old words");
   assert.deepEqual(result, db.vectors.hybrid(input));
   assert.equal(result.hits.length, input.limit, "a full list, not one short of the dropped hit");
@@ -741,13 +747,21 @@ test("a clear barrier raised while the workers scan, before its purge, sends the
   await db.vectors.warmCache("m");
   await db.vectors.hybridAsync(query);
   const cache = db.vectors.cache;
-  const pending = db.vectors.hybridAsync(query);
-  await turn();
-  assert.ok(cache.pending.size > 0, "the barrier lands while the workers scan");
-  // What clearChat does first; its purge, which would mark the embeddings changed, has not run.
-  db.messages.raiseBarrier(PEER, T0 + 3000);
-  assert.equal(db.messages.purgePending(), true);
-  const result = await pending;
+  const origScan = cache.scan.bind(cache);
+  let raised = false;
+  cache.scan = (...args) => {
+    const p = origScan(...args);
+    if (!raised) {
+      raised = true;
+      assert.ok(cache.pending.size > 0, "the barrier lands while the workers scan");
+      // What clearChat does first; its purge, which would mark the embeddings changed, has not run.
+      db.messages.raiseBarrier(PEER, T0 + 3000);
+      assert.equal(db.messages.purgePending(), true);
+    }
+    return p;
+  };
+  const result = await db.vectors.hybridAsync(query);
+  assert.equal(raised, true);
   assert.deepEqual(result, db.vectors.hybrid(query));
   assert.equal(result.hits.length, 5, "the newer messages fill the list the hidden ones left");
 });
