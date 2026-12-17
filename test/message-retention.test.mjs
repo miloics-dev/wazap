@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { proto } from "baileys";
 import { WhatsAppService } from "../dist/whatsapp.js";
-import { NO_MARKS, connectedService, databaseHolds, onlyTombstone } from "./helpers.mjs";
+import { NO_MARKS, connectedService, databaseHolds, onlyTombstone, storageRows } from "./helpers.mjs";
 
 const CHAT = "40700000002@s.whatsapp.net";
 const SECRET = "synthetic-retention-secret-27182";
@@ -216,6 +216,104 @@ test("an admin's group revoke stub cannot confuse actor direction with the origi
     message: null, messageStubType: proto.WebMessageInfo.StubType.REVOKE,
   } }]);
   assert.equal(svc.hasMessage(sidOf(raw)), false);
+});
+
+/** A group REVOKE stub from `actorFromMe`'s side, and the rows the key leaves, one per direction. */
+async function groupRevoke(t, { stored, actorFromMe }) {
+  const { svc, sock } = await fixture(t);
+  const raw = rawMessage("PHANTOM1"); raw.key.remoteJid = "120000001@g.us"; raw.key.participant = CHAT;
+  for (const fromMe of stored) await seed(svc, { ...raw, key: { ...raw.key, fromMe } });
+  sock.ev.emit("messages.update", [{ key: { ...raw.key, fromMe: actorFromMe }, update: {
+    message: null, messageStubType: proto.WebMessageInfo.StubType.REVOKE,
+  } }]);
+  await idle(svc);
+  svc.db.checkpoint();
+  const rows = storageRows(svc, "SELECT from_me, type, deleted_at IS NOT NULL AS gone FROM messages WHERE key_id = ? ORDER BY from_me", raw.key.id);
+  return { svc, raw, rows: rows.map((row) => ({ ...row })) };
+}
+
+test("a group revoke of someone else's message leaves no phantom tombstone in the owner's direction", async (t) => {
+  const { rows } = await groupRevoke(t, { stored: [false], actorFromMe: false });
+  assert.deepEqual(rows, [{ from_me: 0, type: "text", gone: 1 }]);
+});
+
+test("an admin's revoke of the owner's own group message leaves no phantom tombstone in the other direction", async (t) => {
+  const { rows } = await groupRevoke(t, { stored: [true], actorFromMe: false });
+  assert.deepEqual(rows, [{ from_me: 1, type: "text", gone: 1 }]);
+});
+
+test("a group revoke of a message already tombstoned in one direction adds nothing for the other", async (t) => {
+  const { svc, sock } = await fixture(t);
+  const raw = rawMessage("PHANTOM2"); raw.key.remoteJid = "120000001@g.us"; raw.key.participant = CHAT;
+  await seed(svc, raw);
+  remove(sock, raw);
+  await idle(svc);
+  sock.ev.emit("messages.update", [{ key: { ...raw.key }, update: { message: null, messageStubType: proto.WebMessageInfo.StubType.REVOKE } }]);
+  await idle(svc);
+  svc.db.checkpoint();
+  const rows = storageRows(svc, "SELECT from_me, type FROM messages WHERE key_id = ?", raw.key.id);
+  assert.deepEqual(rows.map((row) => ({ ...row })), [{ from_me: 0, type: "text" }]);
+});
+
+test("a group revoke tombstones both directions when the message exists in both", async (t) => {
+  const { rows } = await groupRevoke(t, { stored: [false, true], actorFromMe: false });
+  assert.deepEqual(rows, [{ from_me: 0, type: "text", gone: 1 }, { from_me: 1, type: "text", gone: 1 }]);
+});
+
+test("a group revoke ahead of its message guards both directions against a later arrival", async (t) => {
+  const { svc, raw, rows } = await groupRevoke(t, { stored: [], actorFromMe: false });
+  assert.deepEqual(rows, [{ from_me: 0, type: "deleted", gone: 1 }, { from_me: 1, type: "deleted", gone: 1 }]);
+  for (const fromMe of [false, true]) await seed(svc, { ...raw, key: { ...raw.key, fromMe } });
+  assert.equal(svc.hasMessage(sidOf(raw)), false);
+  assert.equal(svc.hasMessage(sidOf({ key: { ...raw.key, fromMe: true } })), false);
+});
+
+const GROUP = "120000001@g.us";
+const groupMessage = (id, fromMe) => ({ ...rawMessage(id), key: { remoteJid: GROUP, fromMe, id, participant: CHAT } });
+const revokeStub = (id, fromMe) => ({
+  key: { remoteJid: GROUP, fromMe, id, participant: CHAT },
+  messageTimestamp: Math.floor(Date.now() / 1000),
+  messageStubType: proto.WebMessageInfo.StubType.REVOKE,
+});
+const keyRows = (svc, id) => {
+  svc.db.checkpoint();
+  return storageRows(svc, "SELECT from_me, type, deleted_at IS NOT NULL AS gone FROM messages WHERE key_id = ? ORDER BY from_me", id).map((row) => ({ ...row }));
+};
+
+// The stub itself arrives as a message, under the actor's direction: it must leave no row of its own.
+for (const [via, deliver] of [
+  ["a live upsert", (svc, sock, raws) => svc.ingest.ingestMessages(raws)],
+  ["a history batch", (svc, sock, raws) => sock.ev.emit("messaging-history.set", { chats: [], contacts: [], messages: raws, isLatest: true })],
+]) {
+  for (const [name, stored, actor, expected] of [
+    ["only theirs stored, the stub from the owner's side", false, true, [{ from_me: 0, type: "text", gone: 1 }]],
+    ["only the owner's stored, the stub from the other side", true, false, [{ from_me: 1, type: "text", gone: 1 }]],
+    ["neither stored", null, true, [{ from_me: 0, type: "deleted", gone: 1 }, { from_me: 1, type: "deleted", gone: 1 }]],
+  ]) {
+    test(`a group revoke stub arriving as ${via} (${name}) leaves one tombstone and no visible row`, async (t) => {
+      const { svc, sock } = await fixture(t);
+      const id = "STUB1";
+      if (stored !== null) await seed(svc, groupMessage(id, stored));
+      deliver(svc, sock, [revokeStub(id, actor)]);
+      await idle(svc);
+      assert.deepEqual(keyRows(svc, id), expected);
+      assert.equal(svc.hasMessage(`true_${GROUP}_${id}`), false);
+      assert.equal(svc.hasMessage(`false_${GROUP}_${id}`), false);
+    });
+  }
+}
+
+test("a group revoke finds a direction that only a retraction record remembers, after a clear purged its tombstone", async (t) => {
+  const { svc, sock } = await fixture(t);
+  const raw = groupMessage("PURGED1", false);
+  await seed(svc, raw);
+  remove(sock, raw);
+  await idle(svc);
+  await svc.db.messages.clearChat(GROUP, Date.now() - 30_000);
+  assert.deepEqual(keyRows(svc, "PURGED1"), [], "the clear purged the tombstone");
+  sock.ev.emit("messages.update", [{ key: { ...raw.key, fromMe: true }, update: { message: null, messageStubType: proto.WebMessageInfo.StubType.REVOKE } }]);
+  await idle(svc);
+  assert.deepEqual(keyRows(svc, "PURGED1"), [{ from_me: 0, type: "deleted", gone: 1 }], "nothing for the owner's direction");
 });
 
 test("history-sync chat metadata cannot retain a hidden second copy of a deleted message", async (t) => {

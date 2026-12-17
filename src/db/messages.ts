@@ -566,6 +566,12 @@ export class Messages {
     return result;
   }
 
+  /** Whether this direction of the key has a row, a tombstone or a retraction record: the message arrived or was retracted. */
+  knows(chatJid: string, fromMe: boolean, keyId: string): boolean {
+    const chat = this.identity.chat(chatJid);
+    return chat !== null && (this.identity.findByKey(chat, fromMe, keyId) !== null || this.wasRetracted(chat, fromMe, keyId) !== null);
+  }
+
   private findKey(chatJid: string, fromMe: boolean, keyId: string): MessageKey | null {
     const chat = this.identity.chat(chatJid);
     return chat === null ? null : this.identity.findByKey(chat, fromMe, keyId);

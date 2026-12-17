@@ -167,7 +167,10 @@ export class AccountIngest {
    * sender-relative, unlike reactions', and an embedded key cannot revoke a
    * message in a different chat. Baileys' group REVOKE stub retains the
    * actor's fromMe, not necessarily the original author's (an admin may
-   * revoke somebody else's message), so it takes back both directions.
+   * revoke somebody else's message), so it takes back both directions: the
+   * one that holds the message when only one does, so the other direction gets
+   * no empty tombstone, and both when none or both do (a message not arrived
+   * yet stays guarded against a replay of either direction).
    */
   private revokeTargets(raw: WAMessage): MessageRef[] {
     const target = revokedTargetKey(raw);
@@ -175,10 +178,13 @@ export class AccountIngest {
     const chatJid = this.identity.canonical(raw.key.remoteJid);
     if (raw.messageStubType === proto.WebMessageInfo.StubType.REVOKE) {
       if (isGroupId(chatJid)) {
-        return [
+        const both = [
           { chatJid, fromMe: false, keyId: target.id },
           { chatJid, fromMe: true, keyId: target.id },
         ];
+        const db = this.storage.readyDb();
+        const held = db === null ? [] : both.filter((ref) => db.messages.knows(ref.chatJid, ref.fromMe, ref.keyId));
+        return held.length === 1 ? held : both;
       }
       return [{ chatJid, fromMe: Boolean(target.fromMe), keyId: target.id }];
     }
@@ -541,6 +547,9 @@ export class AccountIngest {
         if (this.applyReaction(raw, jid)) continue;
         if (this.applyVote(raw, jid)) continue;
         if (!this.keepOverEarlierCall(raw, jid)) continue;
+        // A group REVOKE stub is a mark: retractRevokes has applied it. Its own key is the actor's
+        // direction, which may hold no message, and a row there would be a visible one.
+        if (raw.messageStubType === proto.WebMessageInfo.StubType.REVOKE && isGroupId(jid)) continue;
         const result = this.storeRaw(raw, jid, live);
         if (result === null || !this.kept(result)) continue;
         this.host.noteInbound(Boolean(raw.key.fromMe), messageTimestampMs(raw));
