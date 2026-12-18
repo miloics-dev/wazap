@@ -575,3 +575,183 @@ test("the semantic model receives the complete question even when lexical planni
   assert.equal(answer.structuredContent.mode, "hybrid");
   assert.ok(f.svc.recallIndex.queryVectors.has(query));
 });
+
+test("everyday paraphrases retrieve answers that omit the wording of the question", async (t) => {
+  const f = await setup(t, false);
+  const receipts = f.arrive(PEER, "Nu putem accepta factura fără chitanță.");
+  const stay = f.arrive(PEER, "Aș putea sta la voi cât timp bunicul e în spital?");
+  const objects = f.arrive(PEER, "We found the bag in the guest room.");
+  const fee = f.arrive(OTHER, "Pentru rezervare este necesar un avans de 120 euro.");
+  f.arrive(OTHER, "Somebody left the hotel behind us.");
+  f.arrive(PEER, "Am întrebat cât costă aniversarea.");
+  for (const [query, expected] of [
+    ["De ce refuză firma să accepte refacturarea?", receipts],
+    ["Cui am cerut găzduire cât timp bunicul era internat?", stay],
+    ["Did the hotel find anything I left behind in the room?", objects],
+    ["Câți bani au cerut dinainte ca să ținem pensiunea?", fee],
+  ]) {
+    const { messages } = (await f.call("search", { query })).structuredContent;
+    assert.ok(
+      messages.slice(0, 3).some((m) => m.message_id === expected),
+      query
+    );
+  }
+  const exact = await f.call("search", { query: '"refacturarea"' });
+  assert.equal(exact.structuredContent.count, 0);
+});
+
+test("a general query cannot promote an answer from an excluded conversation", async (t) => {
+  const f = await setup(t, false);
+  const q = "Câți bani au cerut dinainte ca să ținem pensiunea?";
+  f.arrive(PEER, "Rezervarea are avans de 300 lei pentru pensiune. SECRET-DEPOSIT");
+  f.svc.db.identity.updateFields(PEER, { addTags: ["no-catchup"] });
+  f.arrive(GROUP, "Solicităm avans de 400 lei pentru pensiune. SECRET-GROUP", { key: { participant: OTHER } });
+  f.svc.db.identity.updateFields(OTHER, { addTags: ["private"] });
+  const result = await f.call("search", { query: q });
+  assert.doesNotMatch(JSON.stringify(result), /SECRET-/);
+  const scoped = await f.call("search", { query: q, chat_id: PEER });
+  assert.match(JSON.stringify(scoped), /SECRET-DEPOSIT/);
+});
+
+test("the immediate correction of a proposal can be selected, but no unrelated or out-of-range update", async (t) => {
+  const f = await setup(t, false);
+  const ts = Math.floor(Date.now() / 1000) - 300;
+  const proposal = f.arrive(PEER, "Prima întâlnire pentru atelierul de vitralii este pe 11 martie.", {
+    messageTimestamp: ts,
+  });
+  const corrected = f.arrive(PEER, "Rectificare, vitraliile se fac pe 12 martie.", { messageTimestamp: ts + 69 });
+  const unrelated = f.arrive(PEER, "Rectificare, trenul vine vineri.", { messageTimestamp: ts + 87 });
+  const query = "Când este în final întâlnirea pentru atelierul de vitralii?";
+  const find = async (filters = {}) =>
+    (await f.call("search", { query, ...filters })).structuredContent.messages.map((m) => m.message_id);
+  const results = await find();
+  assert.ok(results.includes(proposal));
+  assert.ok(results.includes(corrected));
+  assert.ok(!results.includes(unrelated));
+  assert.ok(!(await find({ until: new Date((ts + 50) * 1000).toISOString() })).includes(corrected));
+  assert.ok(!(await find({ include_context: false })).includes(corrected));
+  assert.ok(!(await find({ from: PEER })).includes(corrected));
+});
+
+test("a requested reason can be a refusal even in an older, crowded thread", async (t) => {
+  const f = await setup(t, false);
+  const id = f.arrive(PEER, "Nu putem accepta factura până nu e semnată.");
+  for (let i = 0; i < 120; i++) {
+    f.arrive(OTHER, "Am trimis factura numărul " + i);
+    f.arrive(OTHER, "Acceptăm cererea " + i);
+  }
+  const r = await f.call("search", { query: "De ce nu voiau să accepte refacturarea serviciilor?" });
+  assert.ok(r.structuredContent.messages.slice(0, 3).some((m) => m.message_id === id));
+});
+
+test("calendar coincidence alone never links a correction to a different subject", async () => {
+  const { followUp } = await import("../dist/service/search-context.js");
+  const item = (id, text) => ({
+    id,
+    ts: id * 5000,
+    chatJid: PEER,
+    type: "text",
+    text,
+    transcript: null,
+    docText: null,
+    ocrText: null,
+  });
+  for (const date of ["luni", "martie", "vendredi", "Februar", "2028"]) {
+    const plan = item(1, "Întâlnirea pentru expoziție era în " + date);
+    assert.equal(
+      followUp("Când avem în final întâlnirea?", plan, [plan, item(2, "Rectificare, trenul vine în " + date)]),
+      undefined
+    );
+  }
+});
+
+test("dates, quantities and names have separate answer cues", async () => {
+  const { answerSignals } = await import("../dist/search-signals.js");
+  const time = answerSignals("Care este ora întâlnirii la garaj?");
+  assert.equal(time("ana si maria ajung in garaj.", "Ana și Maria ajung în garaj."), 0);
+  assert.ok(time("ne intalnim la garaj la 18:30.", "") > 0);
+  const number = answerSignals("How many subscribers?");
+  for (const s of ["https://example.test/3383/abc", "@12345678 hello"]) assert.equal(number(s, s), 0);
+  assert.ok(number("approximately 125 people", "") > 0);
+});
+
+test("one translated word needs a second visible topic or independent meaning", async () => {
+  const { scoreAndFilterContexts } = await import("../dist/service/search-context.js");
+  const item = (id, text) => ({
+    id,
+    chatJid: PEER,
+    senderJid: null,
+    text,
+    transcript: null,
+    docText: null,
+    ocrText: null,
+  });
+  const message = item(1, "Am două bilete de tren");
+  const rank = (reply, similarity = 0.57) =>
+    scoreAndFilterContexts(
+      [{ message, translationOnly: "tickets", similarity, lexicalRank: 1, semanticRank: 1, score: 0.03 }],
+      "summer concert tickets",
+      new Map([[1, [message, item(2, reply)]]]),
+      { displayName: () => "Summer" },
+      undefined,
+      undefined,
+      { model: "bge-m3", meaningOnlyMinSimilarity: 0.62 }
+    );
+  assert.equal(rank("two tickets").length, 0);
+  assert.equal(rank("for the concert").length, 1);
+  assert.equal(rank("two tickets", 0.65).length, 1);
+});
+
+test("Romanian case endings can recover whole nouns without changing name resolution", async () => {
+  const { searchWordForms } = await import("../dist/db/vectors.js");
+  assert.ok(searchWordForms("editiei").includes("editie"));
+  assert.deepEqual(searchWordForms("elenei"), ["elenei", "elena"]);
+  assert.deepEqual(searchWordForms("andrei"), ["andrei"]);
+  assert.ok(!searchWordForms("editiei").includes("edit"));
+});
+
+test("questions about commitments can connect weekday and action across languages", async (t) => {
+  const f = await setup(t, false);
+  const target = f.arrive(PEER, "I promise to send the ticket on Wednesday.");
+  f.arrive(OTHER, "I can send the parcel on Tuesday.");
+  const query = "Cine a promis să trimită biletul miercuri?";
+  const res = await f.call("search", { query });
+  assert.equal(res.structuredContent.messages[0]?.message_id, target);
+});
+
+test("explicit voice and group cues only favor evidence with the right source and topic", async () => {
+  const { scoreAndFilterContexts } = await import("../dist/service/search-context.js");
+  const hit = (id, chatJid, text, transcript = null) => ({
+    message: {
+      id,
+      chatJid,
+      senderJid: null,
+      type: transcript ? "voice" : "text",
+      text,
+      transcript,
+      ocrText: null,
+      docText: null,
+    },
+    lexicalRank: id,
+    semanticRank: null,
+    similarity: null,
+    score: 0.03,
+  });
+  const results = (query) =>
+    scoreAndFilterContexts(
+      [
+        hit(1, PEER, "Livrare colet"),
+        hit(2, GROUP, "Livrare colet"),
+        hit(3, PEER, null, "Livrare colet"),
+        hit(4, GROUP, null, "Struguri roșii"),
+      ],
+      query,
+      new Map(),
+      { displayName: () => "" }
+    ).map((row) => row.message.id);
+  assert.equal(results("Ce am zis în mesajul vocal despre livrare colet?")[0], 3);
+  assert.equal(results("Ce au zis pe grup despre livrare colet?")[0], 2);
+  assert.equal(results("Livrare colet")[0], 1);
+  assert.equal(results("Livrare colet echipament audio")[0], 1);
+  assert.equal(results("Ce au zis pe grup în mesajul vocal despre livrare colet?").at(-1), 4);
+});

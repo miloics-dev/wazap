@@ -309,6 +309,9 @@ test("status names the endpoint a served session is shared on, and never its tok
 test("status leaves the sharing suffix off a session that is not shared", async () => {
   await withDaemon({ WAZAP_NO_SHARE: "1" }, async ({ child, dataDir, lockFile }) => {
     await waitFor(() => existsSync(lockFile), STARTUP_MS, "server.lock to appear");
+    // On first boot the lock precedes policy publication. The status reader
+    // must still fail closed between creation of the marker and the file.
+    await waitFor(() => existsSync(paths(dataDir).accountsFile), STARTUP_MS, "initial account policy to appear");
     const { stderr } = await status(dataDir);
     assert.equal(
       stderr.split("\n").find((line) => line.startsWith("server:")),

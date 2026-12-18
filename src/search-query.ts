@@ -44,14 +44,18 @@ export function simplifyQuestion(query: string, names?: ReadonlySet<string>, str
   // Leave quoted literals, identifiers and URLs entirely alone.
   if (!/["«»„“”@:]/.test(query)) query = query.replace(/\b(check|log|sign)[ -](in|out)(?:-?ul(?:ui)?)\b/gi, "$1-$2");
   const parts = questionParts(query);
-  const framed = parts.some((part) => FRAMING.has(foldText(part)));
+  // "Find" can be the event being asked about ("did they find …?").
+  // Dropping it in that position reverses what a lost-property search seeks.
+  const eventVerb = /\b(?:did|does|has|have|had|can|could|will|would|who)\b[^?!.]{0,80}\bfind\b/iu.test(query);
+  const isFraming = (word: string) => FRAMING.has(word) && !(word === "find" && eventVerb);
+  const framed = parts.some((part) => isFraming(foldText(part)));
   if (!stripNames && !framed) return query;
   const kept = parts.filter((part) => {
     const word = foldText(part);
     if (names?.has(word)) return !stripNames;
     if (KEEP.has(word) || /^\p{Lu}{2}/u.test(part)) return true;
     if (word === "lui" && stripNames) return false;
-    return !framed || (!FRAMING.has(word) && !QUERY_STOPWORDS.has(word) && !/^(?:mi|ti|i|s|m)-a(?:u)?$/.test(word));
+    return !framed || (!isFraming(word) && !QUERY_STOPWORDS.has(word) && !/^(?:mi|ti|i|s|m)-a(?:u)?$/.test(word));
   });
   const reduced = kept.join(" ");
   return stripNames || contentTokens(reduced).length > 0 ? reduced : query;

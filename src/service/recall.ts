@@ -40,6 +40,7 @@ import {
   CONTEXT_SHOWN,
   contextRows,
   extractPersonBoost,
+  followUp,
   hasNamedEvidence,
   laterOf,
   renderContexts,
@@ -188,7 +189,16 @@ export class AccountRecall {
       const widen = (people !== null && author === undefined) || noCatchup !== null;
       const terms = simplifyQuestion(query, personBoost?.names);
       // Without a vector the SQLite lexical path does not read a model.
+      // Direct recall has no lexical fallback. Synonyms alone must not
+      // bypass the caller's semantic threshold, even if several match.
+      const translationEvidence = !opts.lexicalFallback
+        ? ("meaning" as const)
+        : opts.includeContext && from === undefined && opts.tag === undefined && contentTokens(terms).length >= 2
+          ? ("context" as const)
+          : undefined;
       const ranking = {
+        ...(translationEvidence === undefined ? {} : { translationEvidence }),
+        question: query,
         model: settings?.model ?? "",
         minSimilarity: settings?.minSimilarity ?? 0,
         recencyHalfLifeMs: RECALL_RECENCY_HALF_LIFE_MS,
@@ -277,7 +287,7 @@ export class AccountRecall {
         }
       }
       const rankedContexts = needsContextRanking
-        ? scoreAndFilterContexts(candidates, query, contexts, this.identity, personBoost?.names, terms)
+        ? scoreAndFilterContexts(candidates, query, contexts, this.identity, personBoost?.names, terms, settings)
         : candidates;
       const boostChats = personBoost === null ? null : new Set(personBoost.chats);
       const boostCap = Math.max(CHAT_SLOT_CAP, Math.ceil(limit / 2));
@@ -290,8 +300,8 @@ export class AccountRecall {
         boostChats === null ? undefined : (chat) => (boostChats.has(chat) ? boostCap : CHAT_SLOT_CAP),
         limit
       ).slice(0, limit);
-      // When the strongest match is itself a question, surface its direct
-      // answer with a distinct label. Dates and visibility are already applied
+      // Surface a direct reply or immediate correction with a distinct
+      // label. Dates and visibility are already applied
       // to the context. Rehydrate only the selected neighbour for rendering.
       const first = kept[0]?.message;
       let replyId: number | undefined;
@@ -302,19 +312,11 @@ export class AccountRecall {
         from === undefined &&
         opts.tag === undefined &&
         /@(?:s\.whatsapp\.net|lid|c\.us)$/.test(first.chatJid) &&
-        query.includes("?") &&
-        first.text?.includes("?")
+        first.text?.trim()
       ) {
         const window = contexts.get(first.id) ?? contextRows(db, first, opts, people, author, true, authorIds);
-        const row = window.find((m) => m.id > first.id && m.ts > first.ts);
-        if (
-          row &&
-          row.ts - first.ts <= 300_000 &&
-          row.fromMe !== first.fromMe &&
-          row.type === "text" &&
-          row.text?.trim() &&
-          !row.text.trim().endsWith("?")
-        ) {
+        const row = followUp(query, first, window);
+        if (row) {
           const index = kept.findIndex((h) => h.message.id === row.id);
           if (index >= 1) kept.splice(1, 0, ...kept.splice(index, 1));
           else {

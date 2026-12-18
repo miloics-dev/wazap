@@ -21,16 +21,24 @@ quoted literals use exact matching without starting the embedding model.
 Natural questions can use ranked lexical search when the model is unavailable.
 The original wording still controls visibility and literal matching. A small
 offline vocabulary adds multilingual alternatives to multi-word topic searches.
-A lowercase name may suggest several direct chats. It grants no access to
-private messages and does not select a recipient.
+The ranker looks for the expected kind of answer, such as a time or amount,
+alongside a matching topic. It reserves space for literal terms when a common
+synonym fills a search window. A single translated term in a longer question
+needs more evidence in the visible messages or a strong semantic match.
+Explicit requests for a voice message or group conversation can move a
+matching source higher among visible results. A lowercase name may suggest
+several direct chats. It grants no access to private messages and does not
+select a recipient.
 
 By default the best five hits carry chronological `contexts` with up to three
 neighbors on each side within 15 minutes, plus visible quoted sources. A
 contiguous album can extend the window by up to 12 items per side from the same
 author within two minutes. If a question is the strongest result in a direct
 chat, its immediate answer can follow it with `matched: "context"`. This
-requires a question mark in both the query and the matching message. It is
-disabled for sender and tag filters. A neighboring message is a clue. Check
+requires a question mark in both the query and the matching message. When
+asking for an update, the immediate correction can also follow if it shares a
+subject with the original. Both paths are limited to five minutes and disabled
+for sender and tag filters. A neighboring message is a clue. Check
 its text before drawing conclusions.
 
 Each window can include up to two `later` updates with shared subject words.

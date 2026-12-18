@@ -1,3 +1,4 @@
+import { answerSignals, answerPhrases, lengthWeight } from "../search-signals.js";
 import { family } from "../search-vocabulary.js";
 /**
  * Semantic search over stored embeddings, and the hybrid search that fuses
@@ -519,6 +520,11 @@ export interface HybridSearchInput extends MessageFilter {
   lexicalCandidates?: number;
   /** A known contact already supplies one signal. Require another in the body itself. */
   contactTopic?: boolean;
+  /** Original question, before dropping conversational framing for FTS. */
+  question?: string;
+  /** Direct recall requires meaning for translation-only hits. A contextual
+   * search can corroborate a single translation in its visible window. */
+  translationEvidence?: "meaning" | "context";
   /** How many of the most similar messages whose weighed similarity reaches the floor the semantic side ranks. */
   semanticCandidates?: number;
   /** FTS rows examined on the lexical side before it stops. */
@@ -539,6 +545,8 @@ export interface HybridHit {
   similarity: number | null;
   /** Optional contextual refinement, leaving the original fused score intact. */
   contextScore?: number;
+  /** The sole translated term to corroborate before showing the result. */
+  translationOnly?: string;
 }
 
 export interface HybridResult {
@@ -568,9 +576,12 @@ export function searchWordForms(token: string): string[] {
   // Whole-word alternatives only. Never promote a bare prefix ("handle" -> "hand").
   // Romanian plural articles and English plurals often change the final vowel.
   if (/^[a-z]{5,}$/.test(token) && !isKnownBase(token) && !QUERY_STOPWORDS.has(token)) {
-    const base = token.replace(/(?:elor|ilor|ele|ile|uri(?:le|lor)?|ies|ii|ie|e|s)$/, "");
+    const base = token.replace(/(?:elor|ilor|ele|ile|uri(?:le|lor)?|ies|ii|ie|ei|e|s)$/, "");
     if (base.length >= 4 && base !== token) {
       const ending = token.slice(base.length);
+      // Romanian genitives can also stand for a noun ending in -e.
+      // Keep established name resolutions such as Elenei → Elena intact.
+      if (ending === "ei" && out.some(isKnownBase)) return out;
       if (ending === "ies") out.push(base + "y");
       else if (ending === "s" || ending.startsWith("uri")) out.push(base);
       else if (ending === "ie") out.push(base + "ii", base + "iile");
@@ -1210,7 +1221,9 @@ export class Vectors {
       input.lexicalCandidates ?? DEFAULT_CANDIDATES,
       input.scanCap,
       input.excludeChatIds,
-      input.contactTopic
+      input.contactTopic,
+      input.question,
+      input.translationEvidence
     );
     // Only a meaning at the floor ranks: a word hit whose meaning falls under it fuses as a word hit alone.
     const semanticRanked =
@@ -1272,7 +1285,15 @@ export class Vectors {
     const messages = new Map(this.messages.byIds(best.map(([id]) => id)).map((message) => [message.id, message]));
     const hits = best.flatMap(([id, entry]) => {
       const message = messages.get(id);
-      return message === undefined ? [] : [{ message, ...entry }];
+      return message === undefined
+        ? []
+        : [
+            {
+              message,
+              ...entry,
+              ...(lexical.translationOnly?.has(id) ? { translationOnly: lexical.translationOnly.get(id)! } : {}),
+            },
+          ];
     });
     return {
       hits,
@@ -1310,8 +1331,18 @@ export class Vectors {
     want: number,
     scanCap: number | undefined,
     excludeChatIds: readonly number[] | undefined,
-    contactTopic = false
-  ): { ids: number[]; weak: number[]; loose: number[]; capped: boolean; excluded: number; excludedChatIds: number[] } {
+    contactTopic = false,
+    question = query,
+    translationEvidence?: HybridSearchInput["translationEvidence"]
+  ): {
+    ids: number[];
+    weak: number[];
+    translationOnly?: Map<number, string>;
+    loose: number[];
+    capped: boolean;
+    excluded: number;
+    excludedChatIds: number[];
+  } {
     const { trigram, short } = hybridWords(query);
     const tokens = [...trigram, ...short];
     if (tokens.length === 0) return { ids: [], weak: [], loose: [], capped: false, excluded: 0, excludedChatIds: [] };
@@ -1321,9 +1352,14 @@ export class Vectors {
       Math.floor(Math.min(scanCap ?? DEFAULT_SCAN_CAP, DEFAULT_SCAN_CAP) / Math.max(1, short.length))
     );
     const tokenForms = new Map<string, string[]>();
+    const questionFolded = foldText(question);
     const trigramExprs = new Map<string, string>();
     for (const token of tokens) {
       const forms = searchWordForms(token);
+      if (tokens.length > 1 && token === "sare" && /\bfara sare\b/.test(questionFolded))
+        forms.push("nesarat", "nesarata", "unsalted");
+      if (tokens.length > 1 && token === "chat" && /\b(?:le|un|du|mon|son) chat\b/.test(questionFolded))
+        forms.push("pisica", "cat", "katze");
       // Expand topic words only for multi-word hybrid questions. A quoted
       // literal, a one-word lookup and the caller's filters stay exact.
       const related = tokens.length > 1 && !QUERY_STOPWORDS.has(token) ? family(token) : undefined;
@@ -1340,6 +1376,7 @@ export class Vectors {
         : undefined;
     const candidates = new Set<number>();
     const weights = new Map<string, number>();
+    const literalWeights = new Map<string, number>();
     let capped = false;
     const take = (found: { ids: number[]; cappedAt: number | null }): number => {
       if (found.ids.length > want || found.cappedAt !== null) capped = true;
@@ -1352,6 +1389,14 @@ export class Vectors {
       const expr = forms.length <= 1 ? ftsPhrase(token) : forms.map(ftsPhrase).join(" OR ");
       trigramExprs.set(token, forms.length <= 1 ? expr : `(${expr})`);
       const count = take(this.search.trigramIds(token, filter, filter.upper, want + 1, perWordCap, expr, exclude));
+      // A frequent synonym can crowd out even an exact occurrence in a
+      // different language. Reserve a bounded pass for the original token.
+      if (count > want && forms.length > 1 && !QUERY_STOPWORDS.has(token)) {
+        const exact = take(
+          this.search.trigramIds(token, filter, filter.upper, want + 1, perWordCap, ftsPhrase(token), exclude)
+        );
+        if (exact <= want) literalWeights.set(token, 1 / Math.log2(2 + exact));
+      }
       // A token that overflowed `want` is high-frequency (often thousands of rows); weight it below genuinely rare topic terms.
       weights.set(token, 1 / Math.log2(2 + (count > want ? want * 20 : count)));
     }
@@ -1362,6 +1407,30 @@ export class Vectors {
     if (trigram.length > 1) {
       const everyWord = trigram.map((token) => trigramExprs.get(token)!).join(" AND ");
       take(this.search.trigramIds(query, filter, filter.upper, want + 1, perWordCap, everyWord, exclude));
+    }
+    const topics = trigram.filter((t) => !QUERY_STOPWORDS.has(t));
+    if (topics.length >= 3) {
+      // Only terms that individually filled their result window can
+      // lose an intersection. Keep a separate bounded pass for pairs.
+      const crowded = topics.filter((t) => weights.get(t)! < 1 / Math.log2(2 + want));
+      for (const [i, topic] of crowded.slice(0, 3).entries()) {
+        const rest = crowded.slice(i + 1);
+        if (!rest.length) break;
+        const expr = trigramExprs.get(topic)! + " AND (" + rest.map((t) => trigramExprs.get(t)!).join(" OR ") + ")";
+        take(this.search.trigramIds(query, filter, filter.upper, want + 1, perWordCap, expr, exclude));
+      }
+    }
+    if (topics.length >= 2) {
+      const clues = answerPhrases(question);
+      if (clues.length > 0) {
+        const expr =
+          "(" +
+          clues.map(ftsPhrase).join(" OR ") +
+          ") AND (" +
+          topics.map((t) => trigramExprs.get(t)!).join(" OR ") +
+          ")";
+        take(this.search.trigramIds(query, filter, filter.upper, want + 1, perWordCap, expr, exclude));
+      }
     }
     if (candidates.size === 0) {
       return {
@@ -1374,6 +1443,7 @@ export class Vectors {
       };
     }
     const phrase = foldText(query).replace(WS_RUN_RE, " ").trim();
+    const signal = topics.length >= 2 ? answerSignals(question) : undefined;
     const scores = new Map<number, number>();
     const tokenInfos = tokens.map((token) => {
       const forms = tokenForms.get(token)!;
@@ -1384,6 +1454,7 @@ export class Vectors {
       return {
         token,
         weight: weights.get(token)!,
+        literalWeight: literalWeights.get(token),
         stopword: QUERY_STOPWORDS.has(token),
         extraForms: forms.slice(1),
         nameForms: [...nameFormSet],
@@ -1393,6 +1464,7 @@ export class Vectors {
     // Content words a hit must carry: two of a long question, one of a query of function words alone, else none.
     const required = contactTopic || content === 0 ? 1 : content >= LEXICAL_PAIR_FROM ? LEXICAL_MIN_MATCHES : 0;
     const weak = new Set<number>();
+    const translationOnly = new Map<number, string>();
     const loose = new Set<number>();
     const nameSetCache = new Map<string, ReadonlySet<string>>();
     for (const row of this.c.all<{
@@ -1459,6 +1531,7 @@ export class Vectors {
       }
       let score = 0;
       let matched = 0;
+      let translatedTerm: string | undefined;
       let directTerm = false;
       let textMatched = 0;
       let allTokensLiteral = true;
@@ -1486,37 +1559,48 @@ export class Vectors {
           }
         }
         if (!inText && !inName) continue;
-        if (
-          !info.stopword &&
-          inText &&
-          (haystack.includes(info.token) || [...info.nameForms].some((form) => haystackWords?.has(form)))
-        )
-          directTerm = true;
-        score += info.weight * (inText ? 1 : 0.9);
+        if (inText && info.literalWeight !== undefined) haystackWords ??= new Set(splitFoldedWords(haystack));
+        const exact = inText && info.literalWeight !== undefined && haystackWords?.has(info.token);
+        score += exact ? info.literalWeight! : info.weight * (inText ? 1 : 0.9);
         if (!info.stopword) {
           matched++;
-          if (inText) textMatched++;
+          if (inText) {
+            textMatched++;
+            if (haystack.includes(info.token) || info.nameForms.some((form) => haystackWords?.has(form)))
+              directTerm = true;
+            else translatedTerm = info.token;
+          }
         }
       }
-      // Chat/sender name tokens strengthen a message that already matched a content word in its own words,
-      // never a message matching only stopwords.
-      // FTS alternatives are substrings. A rejected whole-word variant alone is not a hit.
-      // One translated word alone in a long question is semantic evidence.
-      // Let the vector side judge it without a second lexical vote.
+      // Two independent clues can include a typed answer (amount, time,
+      // duration, etc.) as long as a topical term is present in the message.
+      const cue = textMatched ? (signal?.(haystack, rawText) ?? 0) : 0;
+      if (cue > 0) {
+        matched++;
+        score += Math.min(2, cue) * 0.26;
+      }
+      // A single translation must be corroborated by the meaning alone
+      // or a second term in the caller's visibility-filtered context.
+      const loneTranslation = matched < required ? translatedTerm : undefined;
       if (
         score === 0 ||
         (contactTopic && textMatched === 0) ||
-        (textMatched > 0 && !directTerm && matched < required)
+        (loneTranslation && translationEvidence !== "context") ||
+        (translationEvidence === "meaning" && translatedTerm && !directTerm)
       ) {
         candidates.delete(row.id);
         continue;
       }
+      if (loneTranslation) translationOnly.set(row.id, loneTranslation);
       const effectiveMatched = textMatched > 0 ? matched : 0;
       const verbatim =
         tokens.length > 1 &&
         allTokensLiteral &&
         (haystack.includes(phrase) || haystack.replace(WS_RUN_RE, " ").includes(phrase));
       if (verbatim) score += 1;
+      // Long transcripts and OCR have many chances to match by accident.
+      // Keep verbatim hits and short replies intact. Cap the length penalty.
+      if (content > 1 && !verbatim) score *= lengthWeight(rawText.length);
       scores.set(row.id, score);
       if (effectiveMatched < required && !verbatim) weak.add(row.id);
       else if (!contactTopic && content > 1 && content < LEXICAL_PAIR_FROM && effectiveMatched < content && !verbatim)
@@ -1526,6 +1610,7 @@ export class Vectors {
     return {
       ids,
       weak: ids.filter((id) => weak.has(id)),
+      translationOnly,
       loose: ids.filter((id) => loose.has(id)),
       capped,
       excluded: excludedIds.size,

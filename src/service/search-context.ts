@@ -13,11 +13,13 @@ import {
   type StoredMessage,
   type HybridHit,
 } from "../db/index.js";
+import { answerSignals, lengthWeight } from "../search-signals.js";
 import { family } from "../search-vocabulary.js";
 import { QUERY_STOPWORDS, searchWordForms } from "../db/vectors.js";
 import { withoutPrivateQuote, type NoCatchupChats, type PrivatePeople } from "../private-contacts.js";
 import { contentTokens, questionParts, simplifyQuestion } from "../search-query.js";
 import type { SearchContext, SearchOptions } from "../wa-types.js";
+import type { RecallSettings } from "../recall/types.js";
 import type { MessageViews } from "./views.js";
 import type { AccountIdentity } from "./identity.js";
 import { isFirstName, splitFoldedWords } from "../db/names.js";
@@ -36,7 +38,7 @@ const CHAT_FILLER = new Set(
 const CONTEXT_TEXT_CHARS = 600;
 const NAME_PREPOSITIONS = new Set(["pentru", "lui", "pe", "cu", "despre", "for", "about"]);
 const TEMPORAL_NAMES = new Set(
-  "january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday ianuarie februarie martie aprilie mai iunie iulie august septembrie octombrie noiembrie decembrie luni marti miercuri joi vineri sambata duminica".split(
+  "january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday ianuarie februarie martie aprilie mai iunie iulie august septembrie octombrie noiembrie decembrie luni marti miercuri joi vineri sambata duminica lundi mardi mercredi jeudi vendredi samedi dimanche janvier fevrier mars avril juin juillet aout septembre octobre novembre decembre montag dienstag mittwoch donnerstag freitag samstag sonntag januar februar marz april mai juni juli august september oktober november dezember".split(
     " "
   )
 );
@@ -226,10 +228,11 @@ export function contextRows(
 }
 
 /** A message's subject words, each cut to five letters: Romanian and English endings move, the start of a word seldom does. */
-function subjectStems(message: StoredMessage): Set<string> {
+function subjectStems(message: StoredMessage, skipDates = false): Set<string> {
   const stems = new Set<string>();
   const folded = foldText(messageBodyText(message));
   for (const word of splitFoldedWords(folded)) {
+    if (skipDates && (TEMPORAL_NAMES.has(word) || /^\d+$/.test(word))) continue;
     if (word.length < 4 || QUERY_STOPWORDS.has(word) || CHAT_FILLER.has(word)) continue;
     if (hasSurrogate(word)) {
       const cps = [...word];
@@ -517,7 +520,8 @@ export function scoreAndFilterContexts(
   rows: ReadonlyMap<number, StoredMessage[]>,
   identity: AccountIdentity,
   knownPersonNames?: ReadonlySet<string>,
-  terms = query
+  terms = query,
+  settings?: Pick<RecallSettings, "model" | "meaningOnlyMinSimilarity">
 ): HybridHit[] {
   const tokens = contentTokens(terms);
   const evidenceNames = extractEvidenceNames(query, knownPersonNames);
@@ -532,11 +536,22 @@ export function scoreAndFilterContexts(
   const asksAboutOwnWords =
     /\b(?:did i|have i|i said|i told|i asked|i-am spus|i-am zis|am spus eu|am zis eu|j.ai dit)\b/.test(foldText(query));
   const foldedQuery = foldText(query);
-  const wantsTime = /\b(?:ce ora|what time|which hour|quelle heure|um wie viel uhr)\b/.test(foldedQuery);
-  const wantsAmount = /\b(?:cat costa|cat am platit|cati bani|how much|combien|wie viel)\b/.test(foldedQuery);
+  const signal = answerSignals(query);
+  // In a short noun phrase ("the document about ...", "factura cu ..."),
+  // prefer the requested item over messages repeating just its modifiers.
+  const head = /^(?:(?:the|un|o|le|la) )?([a-z]{4,}) (?:cu|despre|about|with|pour|avec)\b/.exec(foldedQuery)?.[1];
+  const subject = head && !QUERY_STOPWORDS.has(head) ? searchWordForms(head) : [];
   const wantsPhoto =
     /\b(?:poza|poze|pozele|screenshot|captura|fotografie|fotografia|photo|picture|image|imagine|imaginea)\b/.test(
-      foldText(query)
+      foldedQuery
+    );
+  const wantsVoice =
+    /\b(?:(?:mesaj(?:ul|ului|e|ele)?|nota|messages?|notes?) (?:vocal[ae]?|audio)|(?:o|pe|in|din|prin) vocal[ae]?|(?:voice|audio) (?:note|message|recording|memo)|voicemail|transcript|transcrierea?)\b/.test(
+      foldedQuery
+    );
+  const wantsGroup =
+    /\b(?:(?:pe|in|din|de pe) grup(?:ul)?|(?:in|from|on) (?:the |our |a )?group|(?:dans|sur) le groupe)\b/.test(
+      foldedQuery
     );
   const displayCache = new Map<string, string>();
   const displayOf = (jid: string): string => {
@@ -611,7 +626,17 @@ export function scoreAndFilterContexts(
         if (info.forms.some((form) => wordSet.has(form))) matched++;
       }
     }
-    const own = foldText(messageBodyText(hit.message));
+    if (hit.translationOnly && (hit.similarity ?? 0) < (settings?.meaningOnlyMinSimilarity ?? Infinity)) {
+      // Neither a display name nor the same word in a second language
+      // corroborates a single translation in a longer question.
+      const visible = new Set(splitFoldedWords(foldedBody));
+      if (
+        !tokenInfos.some((info) => info.token !== hit.translationOnly && info.forms.some((form) => visible.has(form)))
+      )
+        continue;
+    }
+    const raw = messageBodyText(hit.message);
+    const own = foldText(raw);
     const ownWords = new Set(splitFoldedWords(own));
     let topical = 0;
     for (const { token, forms } of tokenInfos) {
@@ -626,18 +651,34 @@ export function scoreAndFilterContexts(
       )
         topical++;
     }
-    const media = wantsPhoto && hit.message.ocrText && topical > 0 ? 0.022 : 0;
+    // Source cues can rerank only existing visible hits. Mentioning an
+    // audio message in a text does not make that text a recording.
+    const supported = topical > 0 || (hit.similarity ?? 0) >= (settings?.meaningOnlyMinSimilarity ?? Infinity);
+    const requestedMedia =
+      (wantsPhoto && hit.message.ocrText) ||
+      (wantsVoice && (hit.message.type === "voice" || hit.message.type === "audio") && hit.message.transcript?.trim());
+    const media = supported && requestedMedia ? 0.022 : 0;
+    const group = supported && wantsGroup && hit.message.chatJid.endsWith("@g.us") ? 0.012 : 0;
     const authorship = asksAboutOwnWords && hit.message.fromMe ? 0.012 : 0;
-    // A concrete time or amount can break a tie between messages on
-    // the same topic. Never promote a number with no supporting topic.
-    const value =
-      topical > 0 &&
-      ((wantsTime && /\b(?:[01]?\d|2[0-3])[:h][0-5]\d\b/.test(own)) ||
-        (wantsAmount && /(?:\d\s*(?:eur|ron|lei|gbp|euro|usd|€|£)|[€£$]\s*\d)/.test(own)))
-        ? 0.012
+    const cue = topical > 0 ? (signal?.(own, raw) ?? 0) : 0;
+    const focus = topical >= 2 && subject.some((form) => ownWords.has(form)) ? 0.018 : 0;
+    const value = 0.02 * Math.min(2, cue);
+    const length = lengthWeight(raw.length);
+    // Keep an independent strong semantic result competitive with a
+    // keyword match. Very long text needs stronger support than a reply.
+    const semantic =
+      settings?.model === "bge-m3" && hit.semanticRank !== null && hit.similarity !== null
+        ? Math.min(0.064, Math.max(0, (hit.similarity - 0.4) * 0.16))
         : 0;
     const rank =
-      hit.score + 0.008 * (matched / tokenInfos.length) + Math.min(0.014, topical * 0.007) + media + authorship + value;
+      Math.max(
+        semantic,
+        (hit.score + 0.008 * (matched / tokenInfos.length) + Math.min(0.032, topical * 0.009) + value) * length
+      ) +
+      media +
+      group +
+      authorship +
+      focus;
     kept.push({ hit, index, rank });
   }
 
@@ -951,4 +992,33 @@ export function contextExcerpt(
     text_truncated: true,
     ...(best > 0 ? { text_offset: best } : {}),
   };
+}
+
+const revision =
+  /\b(?:rectific\w*|corect\w*|schimbare|schimbat|renunt\w*|anulat\w*|amanat\w*|in locul|in loc de|mutat|ramanem|update|correction|instead|changed|cancelled|rescheduled|report[eé]|prolonge|annule|au lieu)\b/;
+const asksForUpdate =
+  /\b(?:final|pana la urma|dupa|ramas|acum|ultima|noua|latest|after|finally|settle|dernier|derniere|apres|maintenant)\b/;
+
+/** Only an immediate answer or a correction grounded in the same subject.
+ * Call with a visibility-filtered, date-bounded direct conversation. */
+export function followUp(
+  query: string,
+  first: StoredMessage,
+  window: readonly StoredMessage[]
+): StoredMessage | undefined {
+  const next = window.find((m) => m.id > first.id && m.ts > first.ts);
+  if (
+    !next ||
+    next.chatJid !== first.chatJid ||
+    next.ts - first.ts > 300_000 ||
+    next.type !== "text" ||
+    !next.text?.trim() ||
+    next.text.trim().endsWith("?")
+  )
+    return;
+  if (query.includes("?") && first.text?.includes("?") && next.fromMe !== first.fromMe) return next;
+  if (!asksForUpdate.test(foldText(query)) || !revision.test(foldText(next.text))) return;
+  const earlier = subjectStems(first, true);
+  for (const stem of subjectStems(next, true)) if (earlier.has(stem)) return next;
+  return;
 }
