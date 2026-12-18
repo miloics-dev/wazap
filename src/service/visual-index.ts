@@ -274,7 +274,7 @@ export class AccountVisualIndex {
    * sender, tag, and date filters plus nearby source contexts.
    */
   searchByImage(
-    query: { filePath?: string; buffer?: Buffer; mime?: string },
+    query: { filePath?: string; buffer?: Buffer; mime?: string; messageId?: string },
     mode: VisualSearchMode,
     chatId: string | undefined,
     limit: number,
@@ -285,9 +285,42 @@ export class AccountVisualIndex {
       await this.host.waitForSync();
       const boundedLimit = Math.min(MAX_VISUAL_LIMIT, pageLimit(limit));
 
+      const scope = chatId === undefined ? undefined : this.identity.resolveId(chatId);
+      const scopes =
+        opts.chatIds !== undefined && opts.chatIds.length > 0
+          ? opts.chatIds.map((id) => this.identity.resolveId(id))
+          : undefined;
+      const scoped = scope !== undefined || scopes !== undefined;
+
+      let referenceId: number | undefined;
+      let verifyReference: VisualSearchAnswer["verifyReference"];
       let extracted: VisualExtract;
       try {
-        if (query.buffer !== undefined) {
+        if (query.messageId !== undefined) {
+          const sid = query.messageId;
+          const missing = () => new WazapError(
+            "INVALID_ID", "No visible indexed query image.", "Pass an indexed photo message_id on this account"
+          );
+          if (!visualIndexOn(this.config)) throw missing();
+          // Constraining the results to another chat never grants access to a private example.
+          const visible = (rules: Pick<VisualSearchOptions, "private" | "noCatchup">) => {
+            const message = this.host.db().messages.get(sid, { light: true });
+            if (!message || message.type !== "image" || message.chatJid === STATUS_JID) throw missing();
+            if (scope !== message.chatJid && !scopes?.includes(message.chatJid)) {
+              if (this.identity.privateScope(rules.private ?? { others: [] })?.message(message) ||
+                  this.identity.noCatchupScope(rules.noCatchup ?? { others: [] }, "")?.message(message)) throw missing();
+            }
+            return message;
+          };
+          const reference = visible(opts);
+          const features = this.host.db().visual.example(reference);
+          if (!features) throw missing();
+          referenceId = reference.id;
+          verifyReference = (rules) => {
+            if (visible(rules).id !== reference.id) throw missing();
+          };
+          extracted = { path: "", ok: true, ...features };
+        } else if (query.buffer !== undefined) {
           extracted = await extractVisualBuffer(
             query.buffer,
             query.mime ?? "image/jpeg",
@@ -338,19 +371,13 @@ export class AccountVisualIndex {
           "Pass a valid JPEG, PNG, WebP, HEIC or GIF image"
         );
       }
-      this.activeModel = extracted.model;
+      if (referenceId === undefined) this.activeModel = extracted.model;
       // The helper answers again: work left during its pause need not wait for the pause to end.
-      if (this.retryAt !== 0) {
+      if (referenceId === undefined && this.retryAt !== 0) {
         this.retryAt = 0;
         this.kick();
       }
 
-      const scope = chatId === undefined ? undefined : this.identity.resolveId(chatId);
-      const scopes =
-        opts.chatIds !== undefined && opts.chatIds.length > 0
-          ? opts.chatIds.map((id) => this.identity.resolveId(id))
-          : undefined;
-      const scoped = scope !== undefined || scopes !== undefined;
       const from = this.identity.senderFilter(opts.from);
       const people = !scoped ? this.identity.privateScope(opts.private) : null;
       const author = people !== null && from !== undefined && people.names(from) ? from : undefined;
@@ -386,7 +413,7 @@ export class AccountVisualIndex {
             : statsPending > 0
               ? "indexing"
               : "ready";
-        if (canCache) {
+        if (canCache && referenceId === undefined) {
           this.cachedStats = {
             db,
             at: now,
@@ -407,7 +434,7 @@ export class AccountVisualIndex {
       let noCatchupOmitted = 0;
       const noCatchupChatIds = new Set<number>();
       const accept = (message: StoredMessage): boolean => {
-        if (message.chatJid === STATUS_JID) return false;
+        if (message.chatJid === STATUS_JID || message.id === referenceId) return false;
         if (people !== null && author === undefined && people.message(message)) {
           privateOmitted++;
           return false;
@@ -471,6 +498,7 @@ export class AccountVisualIndex {
             : "ready";
 
       return this.host.synced<VisualSearchAnswer>({
+        ...(verifyReference === undefined ? {} : { verifyReference }),
         mode,
         hits: messages,
         ...(contexts === undefined || contexts.length === 0 ? {} : { contexts }),

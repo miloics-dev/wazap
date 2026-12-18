@@ -4,6 +4,7 @@
  */
 import { contactLabel, formatPhone } from "./contact-display.js";
 import { isoWithOffset, namedMentions } from "./format.js";
+import { describeInstant } from "./schedule-time.js";
 import { oneLine } from "./media-answer.js";
 import { MAX_PREVIEWS, previewsLine } from "./previews.js";
 import type { IdentifiedMessage, IdentifiedRecallAnswer } from "./sender-identity.js";
@@ -70,6 +71,19 @@ export function noteLines(notes: string | ReadonlyArray<string | null> | null | 
   return (typeof notes === "string" ? [notes] : notes).filter((note): note is string => note !== null && note !== "");
 }
 
+/** Convert only returned rows, after filtering, ordering, paging and privacy checks. */
+export function zonedMessages<T extends { timestamp: string }>(rows: T[], zone?: string): T[] {
+  return zone === undefined ? rows : rows.map((row) => ({ ...row, timestamp: describeInstant(Date.parse(row.timestamp), zone).iso }));
+}
+
+export function zonedContexts(contexts: SearchContext[] | undefined, zone?: string): SearchContext[] | undefined {
+  return zone === undefined ? contexts : contexts?.map((c) => ({
+    ...c,
+    messages: zonedMessages(c.messages, zone),
+    ...(c.later === undefined ? {} : { later: zonedMessages(c.later, zone) }),
+  }));
+}
+
 /** The calendar day of an instant in the server's zone, as a timestamp's first ten characters give it. */
 export function localDay(ms: number): string {
   return isoWithOffset(ms).slice(0, 10);
@@ -124,7 +138,7 @@ export function renderChats(chats: Array<ChatSummary & { picture_url?: string | 
 }
 
 export function newestFirst(messages: MessageView[]): string[] {
-  return [...messages].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).map((m) => m.message_id);
+  return [...messages].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp)).map((m) => m.message_id);
 }
 
 /** message_id → "preview 3", numbered the way the image blocks are attached. */
@@ -153,7 +167,7 @@ export function previewNote(previews: Preview[]): string | null {
  * the id that asks the phone for what came before: an empty window is then
  * not proof of nothing.
  */
-export function windowNoteOf(result: ChatRead, span: string, untilMs: number | undefined): string | null {
+export function windowNoteOf(result: ChatRead, span: string, untilMs: number | undefined, zone?: string): string | null {
   const window = result.window;
   if (result.scanStoppedAt !== undefined) {
     if (window?.forward === true) {
@@ -173,7 +187,7 @@ export function windowNoteOf(result: ChatRead, span: string, untilMs: number | u
   if (window.storedFrom === null) {
     return `No message of this chat is stored (${span}), and the phone may hold its history. Say so; do not say there are none.`;
   }
-  const at = isoWithOffset(window.storedFrom);
+  const at = zone === undefined ? isoWithOffset(window.storedFrom) : describeInstant(window.storedFrom, zone).iso;
   const ask = window.storedFromId === undefined ? "" : ` read_messages again with before "${window.storedFromId}" and everything else the same asks the phone for what came before.`;
   if (result.data.length > 0) return `The stored history of this chat starts at ${at}, inside the window${ask === "" ? "." : `:${ask}`}`;
   const later = untilMs !== undefined && window.storedFrom > untilMs;
@@ -342,7 +356,7 @@ export function deliveryLines(m: AnyMessage): string | null {
 /**
  * Messages as text, everything a reply or a later call needs and nothing
  * twice: a heading per day ("2026-11-10 Tue · today") and the minute on each
- * line, in the server's zone the timestamps carry; each sender's id, note and
+ * line, or full ISO instants for a window or an explicit timezone. Each sender's id, note and
  * tags the first time they appear; the message_id on every line, the chat
  * only where it changes (a search's hits come from several); a reply's quote
  * with its own id when that message is not in the list; a voice note's
@@ -355,7 +369,8 @@ export function renderMessages(
   notes: string | ReadonlyArray<string | null> | null = null,
   textCap: number | null = LIST_TEXT_CHARS,
   quoteCap: number | null = 160,
-  introduced: Set<string> = new Set()
+  introduced: Set<string> = new Set(),
+  precise = false
 ): string {
   const noteText = noteLines(notes);
   if (messages.length === 0) return [`${title}: no messages found.`, ...noteText].join("\n");
@@ -370,7 +385,7 @@ export function renderMessages(
       lines.push(`- [expired] key: \`${m.key}\` · chat: \`${m.chat_id}\``);
       continue;
     }
-    if (m.timestamp.slice(0, 10) !== day) {
+    if (!precise && m.timestamp.slice(0, 10) !== day) {
       day = m.timestamp.slice(0, 10);
       lines.push(`## ${dayHeading(day, today)}`);
     }
@@ -391,12 +406,13 @@ export function renderMessages(
     ].filter(Boolean);
     const where = chats.size > 1 && m.chat_id !== chat ? ` · in ${chatRef(m)}` : "";
     chat = m.chat_id;
-    lines.push(`- ${m.timestamp.slice(11, 16)} ${senderLabel(m, introduced)}${tags.length ? ` [${tags.join(", ")}]` : ""}${where} · ${m.message_id}`);
+    lines.push(`- ${precise ? m.timestamp : m.timestamp.slice(11, 16)} ${senderLabel(m, introduced)}${tags.length ? ` [${tags.join(", ")}]` : ""}${where} · ${m.message_id}`);
     if (m.quoted) lines.push(`  > ${truncate(m.quoted.text, quoteCap)}${shown.has(m.quoted.message_id) ? "" : ` (${m.quoted.message_id})`}`);
     lines.push(`  ${text}`);
     if (m.transcript !== undefined && m.transcript !== "") lines.push(`  transcript: ${truncate(m.transcript, textCap)}`);
     if (m.ocr_text !== undefined && m.ocr_text !== "") lines.push(`  ocr: ${compactExtraText(m.ocr_text, textCap, 220)}`);
     if (m.doc_text !== undefined && m.doc_text !== "") lines.push(`  doc: ${compactExtraText(m.doc_text, textCap, 220)}`);
+    if (m.map_text) lines.push(`  Maps: ${compactExtraText(m.map_text, textCap)}`);
   }
   return lines.join("\n");
 }
@@ -430,7 +446,6 @@ export function renderVisualSearch(
     messages.length === 0
       ? `No image matches (${mode}, ${idx.indexed} indexed${idx.pending > 0 ? `, ${idx.pending} pending` : ""}).`
       : `${messages.length} ${messages.length === 1 ? "match" : "matches"} by image (${mode}${idx.model ? `, model=${idx.model}` : ""}, ${idx.indexed} indexed${idx.pending > 0 ? `, ${idx.pending} pending` : ""}):`;
-  const today = localDay(Date.now());
   const lines = [header];
   for (const m of messages) {
     const scoreBits = [
@@ -443,7 +458,7 @@ export function renderVisualSearch(
     const body = textCap === null ? m.text : truncate(oneLine(m.text), textCap);
     const ocr = m.ocr_text ? ` [ocr: ${compactExtraText(m.ocr_text, textCap)}]` : "";
     lines.push(
-      `- ${shortStamp(m.timestamp, today)} ${senderLabel(m, introduced)} [${scoreBits}] · in ${chatRef(m)}: ${body}${ocr} · ${m.message_id}`
+      `- ${m.timestamp} ${senderLabel(m, introduced)} [${scoreBits}] · in ${chatRef(m)}: ${body}${ocr} · ${m.message_id}`
     );
   }
   for (const note of notes) {
@@ -458,11 +473,10 @@ export function renderVisualSearch(
  */
 export function renderSearchContexts(contexts: readonly SearchContext[] | undefined, hits: ReadonlySet<string> = new Set(), introduced: Set<string> = new Set()): string {
   if (contexts === undefined || contexts.length === 0) return "";
-  const today = localDay(Date.now());
   const blocks = contexts
     .map((context) => {
       const line = (message: SearchContext["messages"][number]): string =>
-        `- ${shortStamp(message.timestamp, today)} ${senderLabel(message, introduced)}: ${message.text_offset ? "… " : ""}${message.text}${message.text_truncated ? "… [cut; get_message reads it whole]" : ""} · ${message.message_id}`;
+        `- ${message.timestamp} ${senderLabel(message, introduced)}: ${message.text_offset ? "… " : ""}${message.text}${message.text_truncated ? "… [cut; get_message reads it whole]" : ""} · ${message.message_id}`;
       const around = context.messages.filter((message) => !hits.has(message.message_id));
       const later = (context.later ?? []).filter((message) => !hits.has(message.message_id));
       if (around.length === 0 && later.length === 0) return null;
@@ -476,7 +490,7 @@ export function renderSearchContexts(contexts: readonly SearchContext[] | undefi
 }
 
 /**
- * Ranked hits with the day and minute always on the line and the score that
+ * Ranked hits with a full timestamp on the line and the score that
  * ordered them; the chat where it changes. "index only" warns that wazap holds
  * the message only as text, so get_media has nothing to open.
  */
@@ -485,7 +499,8 @@ export function renderRecall(
   answer: RecallAnswer | IdentifiedRecallAnswer,
   textCap: number | null = LIST_TEXT_CHARS,
   notes: ReadonlyArray<string | null> = [],
-  introduced: Set<string> = new Set()
+  introduced: Set<string> = new Set(),
+  withOffset = false
 ): string {
   const { hits } = answer;
   if (hits.length === 0) return [`${title}: no messages found.`, ...noteLines(notes)].join("\n");
@@ -504,12 +519,13 @@ export function renderRecall(
     ].filter(Boolean);
     const where = m.chat_id !== chat ? ` · in ${chatRef(m)}` : "";
     chat = m.chat_id;
-    lines.push(`- ${m.timestamp.slice(0, 10)} ${m.timestamp.slice(11, 16)} ${senderLabel(m, introduced)} [${tags.join(", ")}]${where} · ${m.message_id}`);
+    lines.push(`- ${withOffset ? m.timestamp : shortStamp(m.timestamp, "")} ${senderLabel(m, introduced)} [${tags.join(", ")}]${where} · ${m.message_id}`);
     if (m.quoted) lines.push(`  > ${truncate(m.quoted.text, 160)}${shown.has(m.quoted.message_id) ? "" : ` (${m.quoted.message_id})`}`);
     lines.push(`  ${truncate(namedMentions(m.text, m.mentions), textCap)}`);
     if (m.transcript !== undefined && m.transcript !== "") lines.push(`  transcript: ${truncate(m.transcript, textCap)}`);
     if (m.ocr_text !== undefined && m.ocr_text !== "") lines.push(`  ocr: ${compactExtraText(m.ocr_text, textCap, 220)}`);
     if (m.doc_text !== undefined && m.doc_text !== "") lines.push(`  doc: ${compactExtraText(m.doc_text, textCap, 220)}`);
+    if (m.map_text) lines.push(`  Maps: ${compactExtraText(m.map_text, textCap)}`);
   }
   return lines.join("\n");
 }
@@ -519,7 +535,8 @@ export function renderStories(
   hours: number,
   labels: Map<string, string>,
   notes: ReadonlyArray<string | null>,
-  textCap: number | null = 300
+  textCap: number | null = 300,
+  precise = false
 ): string {
   if (stories.length === 0) return [`No stories in the last ${hours}h.`, ...noteLines(notes)].join("\n");
   const lines = [`# Stories · last ${hours}h (${stories.length})`, ...noteLines(notes)];
@@ -532,7 +549,7 @@ export function renderStories(
     }
     const label = labels.get(m.message_id);
     const kind = typeTag(m);
-    lines.push(`- ${shortStamp(m.timestamp, today)}${kind === null ? "" : ` [${kind}]`} ${truncate(m.text, textCap)}${label ? ` (${label})` : ""} · ${m.message_id}`);
+    lines.push(`- ${precise ? m.timestamp : shortStamp(m.timestamp, today)}${kind === null ? "" : ` [${kind}]`} ${truncate(m.text, textCap)}${label ? ` (${label})` : ""} · ${m.message_id}`);
   }
   return lines.join("\n");
 }

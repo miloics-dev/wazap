@@ -7,6 +7,7 @@
  * state through ReadsHost.
  */
 
+import { withMapText } from "./views.js";
 import type { ChangedRow } from "../db/messages.js";
 import { WazapError } from "../errors.js";
 import type { WAMessage, WASocket } from "baileys";
@@ -881,7 +882,7 @@ export class AccountReads {
         const page = db.search.text({ query, limit: Math.min(batch, SEARCH_FILTER_SCAN - examined), ...filter, ...(before === undefined ? {} : { before }) });
         for (const message of page.items) {
           examined++;
-          if (matchLiteral !== null && !matchLiteral(`${message.text ?? ""}\n${message.transcript ?? ""}\n${message.ocrText ?? ""}\n${message.docText ?? ""}`)) continue;
+          if (matchLiteral !== null && !matchLiteral(`${message.text ?? ""}\n${message.transcript ?? ""}\n${message.ocrText ?? ""}\n${message.docText ?? ""}\n${message.mapText ?? ""}`)) continue;
           // The status feed is not a chat: a story never answers a search.
           if (message.chatJid === STATUS_JID) continue;
           // Nor does someone kept #private, unless the call names them: counted, never an entry without its words.
@@ -907,7 +908,7 @@ export class AccountReads {
         if (examined >= SEARCH_FILTER_SCAN && found.length < limit) { capped = page.nextBefore; break; }
         before = page.nextBefore;
       }
-      const views = this.views.viewsOfStored(found);
+      const views = this.views.viewsOfStored(found).map((view, i) => withMapText(view, found[i]!));
       const answer: SearchAnswer = this.host.synced(people === null ? views : views.map((view) => withoutPrivateQuote(view, people, author)));
       if (opts.includeContext && !opts.deferContext) {
         const top = found.slice(0, CONTEXT_SHOWN);
@@ -950,10 +951,10 @@ export class AccountReads {
     const unchanged: StoredMessage[] = [];
     for (const message of stored) {
       const source = sources.get(message.id)!;
-      const fresh = this.views.viewOfStored(message, lookups);
+      const fresh = withMapText(this.views.viewOfStored(message, lookups), message);
       // An edit has invalidated the rank: leave it for a fresh search rather
       // than attaching yesterday's semantic score to today's words.
-      if (fresh.text !== source.text || fresh.transcript !== source.transcript || fresh.ocr_text !== source.ocr_text || fresh.doc_text !== source.doc_text) continue;
+      if (fresh.text !== source.text || fresh.transcript !== source.transcript || fresh.ocr_text !== source.ocr_text || fresh.doc_text !== source.doc_text || fresh.map_text !== source.map_text) continue;
       unchanged.push(message);
       rows.push({ source_id: source.message_id, message: people === null ? fresh : withoutPrivateQuote(fresh, people, author) });
     }
@@ -1000,7 +1001,7 @@ export class AccountReads {
       this.host.ensureConnected();
       const stored = this.views.storedOrThrow(messageId);
       const raw = this.views.rawOf(stored);
-      const view = this.views.viewOfStored(stored, undefined, raw);
+      const view = withMapText(this.views.viewOfStored(stored, undefined, raw), stored);
       return raw === null ? view : { ...view, ...fullMessageDetails(raw) };
     });
   }

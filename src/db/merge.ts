@@ -421,10 +421,10 @@ export class Merger {
       status: number | null; edited_at: number | null;
       expires_at: number | null; observed_expires_at: number | null; deleted_at: number | null; sender_id: number | null;
       text: string | null; transcript: string | null; transcript_info: string | null;
-      ocr_text: string | null; doc_text: string | null; raw: Uint8Array | null; content_hash: string | null; flags: number;
+      ocr_text: string | null; doc_text: string | null; map_text: string | null; raw: Uint8Array | null; content_hash: string | null; flags: number;
     };
     const columns =
-      "id, type, quoted_sid, quoted_from_me, quoted_key_id, status, edited_at, expires_at, observed_expires_at, deleted_at, sender_id, text, transcript, transcript_info, ocr_text, doc_text, raw, content_hash, flags";
+      "id, type, quoted_sid, quoted_from_me, quoted_key_id, status, edited_at, expires_at, observed_expires_at, deleted_at, sender_id, text, transcript, transcript_info, ocr_text, doc_text, map_text, raw, content_hash, flags";
     const keep = this.c.get<Twin>(`SELECT ${columns} FROM messages WHERE id = ?`, keepId)!;
     const drop = this.c.get<Twin>(`SELECT ${columns} FROM messages WHERE id = ?`, dropId)!;
 
@@ -451,7 +451,7 @@ export class Merger {
     const mergedDoc = keep.doc_text || drop.doc_text || (keep.doc_text ?? drop.doc_text);
     this.c.run(
       `UPDATE messages SET type = ?, text = ?, raw = ?, content_hash = ?, quoted_sid = ?, quoted_from_me = ?, quoted_key_id = ?, edited_at = ?,
-         transcript = ?, transcript_info = ?, ocr_text = ?, doc_text = ?, status = ?, expires_at = ?, sender_id = ?, flags = ? WHERE id = ?+0`,
+         transcript = ?, transcript_info = ?, ocr_text = ?, doc_text = ?, map_text = ?, status = ?, expires_at = ?, sender_id = ?, flags = ? WHERE id = ?+0`,
       winner.type,
       mergedText,
       winner.raw ?? other.raw,
@@ -464,6 +464,8 @@ export class Merger {
       keep.transcript !== null ? keep.transcript_info : drop.transcript_info,
       mergedOcr,
       mergedDoc,
+      // Never borrow a destination from a different version.
+      winner.text === null ? other.map_text : winner.map_text,
       keep.status === null || drop.status === null
         ? (keep.status ?? drop.status)
         : statusRank(drop.status) > statusRank(keep.status)

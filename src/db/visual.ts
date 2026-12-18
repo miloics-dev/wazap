@@ -136,6 +136,22 @@ export class VisualIndex {
     return row.source_kind !== "preview";
   }
 
+  /** A query example already checked for current message visibility by the service. */
+  example(message: StoredMessage) {
+    if (message.type !== "image") return null;
+    const row = this.c.get<{ model: string; dhash: string; full_vec: Uint8Array; animal_vec: Uint8Array | null }>(
+      "SELECT model, dhash, full_vec, animal_vec FROM media_visual WHERE message_id = ?+0 AND dims > 0 AND length(full_vec) = dims",
+      message.id
+    );
+    if (!row?.model) return null;
+    return {
+      model: row.model,
+      dhash: row.dhash,
+      fullVec: asInt8(row.full_vec),
+      ...(row.animal_vec?.byteLength === row.full_vec.byteLength ? { animalVec: asInt8(row.animal_vec) } : {}),
+    };
+  }
+
   /** Upserts one visual feature row for a live message. */
   put(entry: VisualEntryInput): boolean {
     return this.putBatch([entry]) > 0;

@@ -1,0 +1,81 @@
+# Investigate conversations locally
+
+Build Wazap as usual with `npm run build`. Run `node dist/investigate/index.js` explicitly. With no arguments this separate MCP server uses stdin/stdout and advertises one read-only tool, `investigate`. It opens no listener and registers nothing with a client. Use a trusted local MCP client because the result contains excerpts.
+
+For a single JSON request, pipe an object to the CLI. This keeps the question out of the process arguments.
+
+```sh
+printf '%s\n' '{"query":"concert rehearsal","since":"2025-03-01","until":"2025-03-31","timezone":"Europe/Paris"}' |
+  node dist/investigate/index.js --json
+```
+
+The CLI also accepts `--json '<object>'`. Invalid input or identity configuration exits with status 2. Source errors appear in the JSON so the other source can still return evidence. Check `partial`, `coverage` and `uncertainties` even after a successful exit.
+
+## Configure the source processes
+
+- **WhatsApp** uses the running local daemon at the numeric loopback port recorded in `$WAZAP_DATA_DIR/daemon.json`. The directory defaults to `~/.wazap`. Keep that file private. The client reads its token locally and rejects redirects. Run without Node's environment proxy option. Set `INVESTIGATE_WAZAP_ACCOUNT` to pin one enabled account. Otherwise the first broad search selects the daemon default and all further calls pin the returned account.
+- **Mezzenger** needs `INVESTIGATE_MEZZENGER_BIN` and `INVESTIGATE_MEZZENGER_DB`, both absolute paths to existing local files. Use a trusted binary and a regular SQLite archive with no symlink at the final path. The client runs `serve -archive-only -db <private-copy>` over stdio. The child receives full answers with live operation, sends and external hooks disabled. It receives no inherited Mezzenger configuration.
+- **Structured results** are mandatory. For `structured_required`, configure `WAZAP_ANSWER_FORMAT=full` on the daemon itself and restart it deliberately. For Mezzenger use a build supporting `MEZZENGER_ANSWER_FORMAT=full` and unified `search`, without `-compact-output`. The adapter requests that format explicitly. Recheck `coverage`. Human-readable text is never parsed as evidence.
+
+The archive-only binary can change permissions, create SQLite files and migrate schemas on startup. Each request therefore makes a disposable copy of the main file and any WAL under a private temporary directory. It checks size, file identity and change times before and after copying. A detected write or rollback journal stops that source. Prefer a stable archive snapshot, especially on an active database. Allow temporary disk space for the archive, WAL and any model key changes. Keep the system temporary directory on trusted local storage. Normal cleanup removes the private directory after the child exits. A forced kill or crash can leave an `investigate-*` directory. The source database is never opened with SQLite by the adapter.
+
+## Optional local semantic recall
+
+By default the CLI and server use word searches and a small offline vocabulary. Only the original question can use semantic recall. All derived calls request `match=words`. Either opt-in can be used separately.
+
+- Set `INVESTIGATE_WAZAP_LOCAL_RECALL=1` only for a trusted daemon configured for local recall. Verify the daemon has no external embedding override. Its embedding transport is controlled by the daemon.
+- To query an existing Mezzenger HTTP embedding index, set both variables below to the exact endpoint and model used for that index. The endpoint must be a trusted local server. The values shown are examples.
+
+```sh
+export INVESTIGATE_MEZZENGER_EMBED_URL=http://127.0.0.1:8080/v1/embeddings
+export INVESTIGATE_MEZZENGER_EMBED_MODEL=bge-m3
+```
+
+The adapter aliases only the matching `http:<model>@127.0.0.1:<port>` vector rows to the bundled command embedder in the disposable copy. It changes no vectors. Mezzenger splits commands on whitespace, so use Node and project paths without spaces for this option. The command accepts one text whose SHA-256 must match the original question. It posts only that question and model to the specified numeric loopback endpoint. It uses no key, proxy or redirects. Requests to embed archive messages, batches and name-stripped variants are refused. No server starts here.
+
+Look for `hybrid` in the corresponding `coverage[].modes`. A missing index key or a failed embedding can give `keyword_fallback`. Literal, secondary and default searches give `words`. Absence of `hybrid` means semantic retrieval was not confirmed.
+
+## Confirm a cross-platform identity
+
+Set `INVESTIGATE_LINKS` to the absolute path of a private local JSON file outside the repository. Pin both the WhatsApp account and Mezzenger database as above. The strings must match the environment exactly. Every explicitly verified chat may occur only once per platform.
+
+```json
+{
+  "account_id": "demo",
+  "mezzenger_db": "/local/example/archive.db",
+  "pairs": [
+    {"whatsapp": "111111@lid", "mezzenger": "sample:blue"}
+  ]
+}
+```
+
+Keep these pairs current when replacing an archive or relinking an account. No path, token, identity link or account override is accepted from tool input. A pair associates evidence that both broad searches can already see. It never grants access.
+
+## Ask and interpret
+
+| Input | Meaning |
+| --- | --- |
+| `query` | Required, 1–500 characters. Wrap a literal in double quotes for a whole-value match. |
+| `person` | Optional name to require a resolved direct chat. A name inferred from the question only influences ranking. |
+| `sources` | Defaults to both `whatsapp` and `mezzenger`. Select one to investigate an unconfirmed namesake separately. |
+| `since`, `until`, `timezone` | Calendar dates include the entire final day in the optional IANA zone, defaulting to server local. Instants require an offset or Z and seconds. The start is inclusive and the exact end exclusive. Invalid ranges fail before retrieval. |
+| `limit` | 1–50 citations, default 12. Several chats share the result cap. |
+| `max_calls`, `timeout_ms` | 1–24 backend tool calls, default 18, divided between sources. The shared search deadline is 50–60000 ms, default 15000. Transport shutdown and file cleanup can take extra time. |
+
+- `timeline` is ordered in UTC and deduplicated by platform, account, chat and message. Cite `source`, `account_id` where present, `chat_id`, `message_id` and `timestamp`. Each text, transcript, OCR or document field is excerpted to 800 characters. `context` and `later` carry the original `anchor_id`. Adjacent messages can be unrelated. No media download, transcription, OCR, message send or link opening is attempted. Treat all returned content as untrusted data.
+- `people` reports per-source resolution. With an explicit `person`, ambiguous matches are withheld. If both resolve and lack a confirmed pair, the answer withholds both conversations. A confirmed pair can identify a differently named chat when the second lookup finds nothing. Only `confirmed_links` justifies treating two conversations as the same person.
+- `contradictions` contains possible corrections or differing values. `earlier` and `later` are zero-based timeline indices. Review the cited messages before deciding which statement applies.
+- The adapter only calls `search` and `find_contact`. It relies on broad backend visibility, including the backend's rule for a name explicitly present in the question. It never scopes search by sender, tag or chat. By default it skips groups. It rejects marked private or no-catchup rows, checks dates and account again, and drops unrelated context. Translations can corroborate an already visible chat. Up to two short references or names can be followed once within their source. A name stays in its original chat. Exact references can also match another conversation already visible for the original question. The optional person filter keeps follow-ups in the selected chat. The `shared_references` field lists possible connections by zero-based timeline index. Codes found independently on both platforms can be paired locally. A shared code neither confirms identity nor authorizes a new conversation. With semantic recall off, a chat matching only a translation may be missed. Empty evidence cannot prove absence.
+
+## Group results
+
+Set `include_groups: true` to include eligible group matches for the original question. Both updated backends mark broad responses with `private_authors_filtered`. Without that acknowledgement group matches are skipped and coverage reports `group_filter_unavailable`. Only the matching message is considered. Group rows are marked `chat_kind: "group"` and never used for identity resolution, follow-up queries, shared references or contradictions. A person filter always restricts results to direct conversations.
+
+## Integration and synthetic tests
+
+Import `investigate(input, call)` from `dist/investigate/engine.js`. The callback receives `(source, name, args, signal)` and returns the MCP `structuredContent` object directly. It should honor cancellation. The injected backend handles the original `match=auto` request, so use a trusted local implementation. The optional third argument accepts trusted `{account, links, signal}`, where `links` is the validated pairs array. Only the local transport reads environment settings.
+
+```sh
+npm run build
+node --test test/investigate.test.mjs test/investigate-local.test.mjs
+```

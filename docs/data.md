@@ -151,6 +151,13 @@ its log.
   prune records older than 90 days. `meta.expired_removals_pruned_through` keeps the highest
   pruned change number; older nonzero cursors are refused with `CURSOR_EXPIRED`.
   Schema 11 includes these columns, the table and their triggers in one upgrade.
+- **Google Maps links** (schema 13, `map_text`) contribute a searchable
+  Google Maps label, places and coordinates found in the link, and matching
+  preview text already in the message. Opening an older archive rebuilds the
+  full-text index and checks visible link candidates locally. This keeps
+  existing embedding vectors and change numbers. Deletion removes the labels
+  with the message. [Map link lookup](map-links.md) explains how to check a
+  single short link explicitly.
 - **A schema upgrade copies the file first.** When a start finds a database an
   older wazap wrote, it writes `wazap.<old version>.pre-migration.sqlite` beside
   it — the file as it was, whole — and only then migrates. If the copy cannot be

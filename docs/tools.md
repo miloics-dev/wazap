@@ -46,7 +46,7 @@ for words. `limit` 1-200 (default 100). Expired messages carry only `key`,
 Clearing messages without an expiry is not reported.
 
 **`search_by_image`** (read, off by default): the stored photos that match a
-query image, `file_path` (a local session) or `data_base64` (up to 5 MB): copies
+query image from an indexed `message_id`, local `file_path` or `data_base64` (up to 5 MB): copies
 of it (resized, a thumbnail, rotated, mirrored) and, in `mode: "auto"` or
 `"similar"`, photos that look alike, with the conversation around each. It is not
 one of the 23: `wazap config visual local` lists it (see
@@ -434,6 +434,12 @@ never drawn for a preview (`get_media` draws it), and a photo that downloaded
 but made no preview is not downloaded again for an hour. The first
 call over a day of photos takes a few seconds; the next is instant.
 
+**Time zones.** `read_messages`, `search` and `search_by_image` accept an IANA
+`timezone` such as `Europe/Bucharest`. A bare `until` date includes its entire
+calendar day, even across a daylight saving transition. With an explicit zone
+the message timestamps include the local offset. An ISO timestamp with an
+offset identifies its own instant. The server zone is the default.
+
 **A window.** `read_messages` with `since` and `until` reads one stretch of
 a chat in one call: "what did Ana send yesterday" is `since` and `until` set
 to yesterday's date, and "the photos and documents she sent" adds
@@ -660,6 +666,19 @@ picture and of the most prominent animal in it, stored in the account's database
 (schema 12). Nothing leaves the machine. A deleted message's features go with
 its words. `get_status` shows the index: indexed, pending and how many local
 images there are.
+
+**Use an indexed example.** Pass a photo's `message_id` as the only source.
+The server reuses the saved features, skips the example itself in the results
+and never downloads the original. A private or muted example requires explicit
+scope including its chat. A saved feature has one hash, so use the original
+image for rotated or mirrored copies.
+
+`get_status` reports `capabilities.search_by_image.registered` for the
+session and lists the permitted inputs. If the server registered the tool
+and the client lacks it, refresh the tool list or use
+`search` with `query: "image:<message_id>"` in automatic mode, a limit of
+at most 30 and no cursor. This returns `mode: "image"` and applies the same
+filters. To find the literal string, choose `match: "words"`.
 
 **Asking.** `mode: "exact"` returns only copies of the query image; `"auto"`
 (default) copies first, then photos that look alike; `"similar"` reaches further,

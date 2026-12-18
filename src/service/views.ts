@@ -16,6 +16,12 @@ import type { TranscriptRecord } from "../transcribe/index.js";
 import type { ChatFilter, ChatSummary, ContactSummary, MessageType, MessageView } from "../wa-types.js";
 import { realName, type AccountIdentity } from "./identity.js";
 
+/** Attach derived labels only for search and get_message. Other readers (including webhooks) get no extra words. */
+export function withMapText(view: MessageView, source: StoredMessage): MessageView {
+  if (source.mapText) view.map_text = source.mapText;
+  return view;
+}
+
 /** The deleted or expired message's words no longer answer anything; the row is gone to readers. */
 export function missingMessage(messageId: string): WazapError {
   return new WazapError(

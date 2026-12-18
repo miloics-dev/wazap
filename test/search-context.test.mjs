@@ -85,7 +85,9 @@ test("final search refresh batches mark queries and keeps the final privacy snap
     if (/FROM (reactions|votes|receipts)\b/.test(sql)) markQueries++;
     return original(sql, ...args);
   };
-  t.after(() => { connection.all = original; });
+  t.after(() => {
+    connection.all = original;
+  });
   const fresh = f.svc.refreshSearch(sources, PEER, {}, "invoice");
   assert.equal(typeof fresh.then, "undefined");
   assert.equal(fresh.rows.length, 20);
@@ -99,7 +101,9 @@ test("final search refresh batches mark queries and keeps the final privacy snap
   const changed = f.svc.refreshSearch(sources, PEER, {}, "invoice");
   assert.equal(changed.rows.length, 18);
   assert.equal(changed.dropped, 2);
-  connection.all = () => { throw new Error("storage unavailable"); };
+  connection.all = () => {
+    throw new Error("storage unavailable");
+  };
   assert.throws(() => f.svc.refreshSearch(sources, PEER, {}, "invoice"), /storage unavailable/);
 });
 
@@ -182,12 +186,15 @@ test("private neighbours and their quotes never leak; a named private author aut
   f.svc.db.identity.updateFields(PEER, { addTags: ["private"] });
   f.svc.db.identity.updateFields(ME, { addTags: ["private"] });
   const broad = await f.call("search", { query: "ANCHOR", match: "words" });
+  assert.equal(broad.structuredContent.private_authors_filtered, true);
   assert.doesNotMatch(JSON.stringify(broad), /SECRET-ALPHA|SECRET-BETA/);
   const named = await f.call("search", { query: "SECRET-ALPHA", match: "words", from: PEER });
+  assert.equal(named.structuredContent.private_authors_filtered, undefined);
   assert.equal(named.structuredContent.messages[0].message_id, secret);
   assert.match(JSON.stringify(named.structuredContent.contexts), /SECRET-ALPHA/);
   assert.doesNotMatch(JSON.stringify(named), /SECRET-BETA/);
   const whole = await f.call("search", { query: "ANCHOR", match: "words", chat_id: GROUP });
+  assert.equal(whole.structuredContent.private_authors_filtered, undefined);
   assert.match(JSON.stringify(whole), /SECRET-BETA/);
 });
 
@@ -259,15 +266,21 @@ test("vague questions with several chats ask for clarification without pretendin
 
 test("quoted combining-mark queries agree between small-chat scans and global FTS", async (t) => {
   const f = await setup(t, false);
-  for (const text of ["câine", "ca\u0302ine", "ca\u0302inele", "cain\u0302", "cain\u0302ele", "ca\u0302", "ca\u0302l"]) f.arrive(PEER, text);
+  for (const text of ["câine", "ca\u0302ine", "ca\u0302inele", "cain\u0302", "cain\u0302ele", "ca\u0302", "ca\u0302l"])
+    f.arrive(PEER, text);
   for (const literal of ["câine", "ca\u0302ine", "cain\u0302", "ca\u0302"]) {
     const query = JSON.stringify(literal);
     const indexed = await f.call("search", { query });
     const scoped = await f.call("search", { query, chat_id: PEER });
     assert.equal(indexed.isError, undefined);
     assert.equal(scoped.isError, undefined);
-    assert.deepEqual(scoped.structuredContent.messages.map((m) => m.message_id), indexed.structuredContent.messages.map((m) => m.message_id), query);
-    if (literal === "ca\u0302") assert.equal(scoped.structuredContent.messages.length, 0, "two folded characters cannot form an FTS trigram");
+    assert.deepEqual(
+      scoped.structuredContent.messages.map((m) => m.message_id),
+      indexed.structuredContent.messages.map((m) => m.message_id),
+      query
+    );
+    if (literal === "ca\u0302")
+      assert.equal(scoped.structuredContent.messages.length, 0, "two folded characters cannot form an FTS trigram");
   }
 });
 
@@ -371,18 +384,194 @@ test("a plan changed two weeks on comes back under later, without the question's
   const f = await setup(t, false);
   const now = Math.floor(Date.now() / 1000);
   const day = 86_400;
-  const plan = f.arrive(PEER, "Pentru ziua mamei luăm tortul de la Patiseria Ana, îl comand eu.", { messageTimestamp: now - 20 * day });
+  const plan = f.arrive(PEER, "Pentru ziua mamei luăm tortul de la Patiseria Ana, îl comand eu.", {
+    messageTimestamp: now - 20 * day,
+  });
   f.arrive(PEER, "Ok, perfect.", { key: { fromMe: true }, messageTimestamp: now - 20 * day + 600 });
-  const change = f.arrive(PEER, "Schimbare: Patiseria Ana nu mai face torturi. Am comandat de la Cofetăria Dalia.", { messageTimestamp: now - 6 * day });
+  const change = f.arrive(PEER, "Schimbare: Patiseria Ana nu mai face torturi. Am comandat de la Cofetăria Dalia.", {
+    messageTimestamp: now - 6 * day,
+  });
   f.arrive(PEER, "Bună ziua, mulțumesc mâine!", { messageTimestamp: now - 5 * day });
   f.arrive(PEER, "Vii sâmbătă la meci?", { messageTimestamp: now - 2 * day });
   f.arrive(OTHER, "Patiseria Ana are torturi noi, am comandat unul.", { messageTimestamp: now - day });
 
   const result = await f.call("search", { query: "ziua mamei", match: "words" });
   const context = result.structuredContent.contexts.find((c) => c.anchor_id === plan);
-  assert.deepEqual(context.later.map((m) => m.message_id), [change], "only the same chat's message on the same subject");
+  assert.deepEqual(
+    context.later.map((m) => m.message_id),
+    [change],
+    "only the same chat's message on the same subject"
+  );
   assert.match(result.content[0].text, /Later in this chat, same subject[^\n]*\n- [^\n]*Cofetăria Dalia/);
 
-  const before = await f.call("search", { query: "ziua mamei", match: "words", until: new Date((now - 10 * day) * 1000).toISOString() });
-  assert.equal(before.structuredContent.contexts.find((c) => c.anchor_id === plan).later, undefined, "until bounds what came later");
+  const before = await f.call("search", {
+    query: "ziua mamei",
+    match: "words",
+    until: new Date((now - 10 * day) * 1000).toISOString(),
+  });
+  assert.equal(
+    before.structuredContent.contexts.find((c) => c.anchor_id === plan).later,
+    undefined,
+    "until bounds what came later"
+  );
+});
+
+test("lowercase homonyms keep separate chats, literal spans and topical words in a long question", async (t) => {
+  const { extractPersonBoost } = await import("../dist/service/search-context.js");
+  const f = await setup(t, false);
+  for (const [jid, name] of [
+    [PEER, "Mara Nord"],
+    [OTHER, "Mara Sud"],
+  ]) {
+    f.svc.db.identity.upsertContact({ jid, name });
+    f.arrive(jid, "atelier");
+  }
+  const boost = (query) => extractPersonBoost(f.svc.db, f.svc.identity, query, null);
+  const ro = boost(
+    "Poți să îmi cauți ce mi-a zis mara despre lanternele care nu merg în mai 2026 la Cluj cu AL-71 și „nu uita asta”?"
+  );
+  assert.deepEqual(new Set(ro?.chats), new Set([PEER, OTHER]));
+  assert.doesNotMatch(ro.strippedQuery, /cauți|zis|mara/u);
+  for (const part of ["lanternele", "nu merg", "mai 2026", "Cluj", "AL-71", "„nu uita asta”"]) {
+    assert.ok(ro.strippedQuery.includes(part), ro.strippedQuery);
+  }
+  const en = boost(
+    'Could you please find what mara told me about the batteries that did not arrive on 2025-03-07 for ZX/41 and "please find this"?'
+  );
+  assert.doesNotMatch(en.strippedQuery, /Could|told|mara/);
+  for (const part of ["batteries", "not arrive", "2025-03-07", "ZX/41", '"please find this"']) {
+    assert.ok(en.strippedQuery.includes(part), en.strippedQuery);
+  }
+  assert.equal(boost('find "mara nord" telescope'), null);
+  assert.equal(boost("mara-17 telescope"), null);
+});
+
+test("keyword fallback reaches older topic variants in both named chats and obeys the actual scope", async (t) => {
+  const f = await setup(t, false);
+  for (const [jid, name] of [
+    [PEER, "Mara Nord"],
+    [OTHER, "Mara Sud"],
+  ])
+    f.svc.db.identity.upsertContact({ jid, name });
+  const a = f.arrive(PEER, "O lanternă pentru tabără");
+  const b = f.arrive(OTHER, "Lanterna albastră");
+  for (let i = 0; i < 112; i++) f.arrive(GROUP, "Lanternele pentru depozit " + i);
+  const query = "Vezi te rog dacă poți să cauți ce îmi spusese odată mara despre lanternele de expediție pentru Oslo";
+  for (const tool of ["search", "search_messages"]) {
+    const result = await f.call(tool, { query, limit: 3 });
+    const data = result.structuredContent;
+    assert.equal(data.mode, "keyword_fallback");
+    assert.equal(data.recall_unavailable.code, "RECALL_UNAVAILABLE");
+    assert.deepEqual(new Set(data.messages.slice(0, 2).map((m) => m.message_id)), new Set([a, b]));
+    assert.equal(data.query, query);
+  }
+  f.svc.db.identity.updateFields(OTHER, { addTags: ["private"] });
+  const hidden = await f.call("search", { query });
+  assert.doesNotMatch(JSON.stringify(hidden), /albastră/);
+  assert.equal(hidden.structuredContent.messages[0].message_id, a);
+  const explicit = await f.call("search", { query: "lanternele", chat_id: OTHER, match: "words" });
+  assert.equal(explicit.structuredContent.count, 0);
+  const constrained = await f.call("search", { query, since: new Date().toISOString(), from: "me" });
+  assert.equal(constrained.structuredContent.count, 0);
+});
+
+test("a photo and its deictic explanation carry a later reminder past the newest chat page", async (t) => {
+  const f = await setup(t, false);
+  const day = 86400;
+  const start = Math.floor(Date.now() / 1000) - 48 * day;
+  const put = (body, offset) => f.arrive(PEER, body, { messageTimestamp: start + offset });
+  const header = put({ albumMessage: { expectedImageCount: 6 } }, 0);
+  const photos = Array.from({ length: 6 }, (_, i) => put({ imageMessage: { mimetype: "image/jpeg" } }, 1 + i));
+  assert.ok(f.svc.db.messages.setOcrText(photos[0], "Trepied carbon"));
+  const note = put("Din astea pentru observator", 9);
+  const reminder = put("Nu uita trepiedul!", 18 * day);
+  put("Trepiedul muzeului este verde", 19 * day);
+  f.arrive(OTHER, "Nu uita trepiedul străin", { messageTimestamp: start + 20 * day });
+  for (let i = 0; i < 220; i++) put("altceva " + i, 30 * day + i);
+  const search = async (args = {}) => {
+    const result = await f.call("search", { query: "observator", match: "words", ...args });
+    return result.structuredContent.contexts[0];
+  };
+  const ctx = await search();
+  assert.deepEqual(
+    ctx.messages.map((m) => m.message_id),
+    [header, ...photos, note]
+  );
+  assert.match(ctx.messages[1].text, /Trepied carbon/);
+  assert.deepEqual(
+    ctx.later?.map((m) => m.message_id),
+    [reminder]
+  );
+  const reverse = await search({ query: "Nu uita trepiedul", chat_id: PEER });
+  assert.ok(reverse.messages.some((m) => m.message_id === photos[0]));
+  const until = new Date((start + day) * 1000).toISOString();
+  assert.equal((await search({ until })).later, undefined);
+  const since = new Date((start + 4) * 1000).toISOString();
+  const cut = await search({ since });
+  assert.equal(cut.later, undefined);
+  assert.ok(!cut.messages.some((m) => m.message_id === photos[0]));
+  f.svc.db.messages.delete(photos[0]);
+  assert.equal((await search()).later, undefined);
+});
+
+test("a question surfaces its direct reply without widening sender, word or date filters", async (t) => {
+  const f = await setup(t, false);
+  const ts = Math.floor(Date.now() / 1000) - 300;
+  const query = "Care este codul dulapului de la recepție?";
+  const question = f.arrive(PEER, query, { key: { fromMe: true }, messageTimestamp: ts });
+  const reply = f.arrive(PEER, "Maro 7230.", { messageTimestamp: ts + 60 });
+  const ids = async (args) =>
+    (await f.call("search", { query, limit: 2, ...args })).structuredContent.messages.map((m) => m.message_id);
+  assert.deepEqual(await ids({}), [question, reply]);
+  assert.deepEqual(await ids({ from: "me" }), [question]);
+  assert.deepEqual(await ids({ match: "words" }), [question]);
+  assert.deepEqual(await ids({ until: new Date((ts + 30) * 1000).toISOString() }), [question]);
+});
+
+test("an album reference bridges a busy chat in both directions inside the requested dates", async (t) => {
+  const f = await setup(t, false);
+  const day = 86400;
+  const start = Math.floor(Date.now() / 1000) - 42 * day;
+  const add = (body, n) => f.arrive(PEER, body, { messageTimestamp: start + n });
+  const photo = add({ imageMessage: { mimetype: "image/jpeg" } }, 0);
+  assert.ok(f.svc.db.messages.setOcrText(photo, "Atelier florale"));
+  add("Astea le ducem la VXT", 10);
+  for (let n = 0; n < 480; n++) add("știre " + n, 60 + n);
+  const later = add("Nu uita plantele pentru VXT", 13 * day);
+  add("Nu uita cutiile pentru HJK", 14 * day);
+  for (let n = 0; n < 210; n++) add("știre " + n, 20 * day + n);
+  const find = async (query, filters = {}) =>
+    (await f.call("search", { query, match: "words", ...filters })).structuredContent.contexts[0];
+  const album = await find("Atelier florale");
+  assert.deepEqual(
+    album.later?.map((m) => m.message_id),
+    [later]
+  );
+  assert.ok((await find("Nu uita plantele")).messages.some((m) => m.message_id === photo));
+  assert.equal(
+    (await find("Atelier florale", { until: new Date((start + day) * 1000).toISOString() })).later,
+    undefined
+  );
+  assert.ok(
+    !(await find("Nu uita plantele", { since: new Date((start + day) * 1000).toISOString() })).messages.some(
+      (m) => m.message_id === photo
+    )
+  );
+});
+
+test("borrowed hyphenated expressions and first-person wording survive query planning", async () => {
+  const { simplifyQuestion } = await import("../dist/search-query.js");
+  assert.equal(simplifyQuestion("Când încheiem sign outul?"), "Când încheiem sign-out?");
+  assert.equal(simplifyQuestion('"check outul"'), '"check outul"');
+  assert.equal(simplifyQuestion("https://example.test/sign-inul"), "https://example.test/sign-inul");
+});
+
+test("the semantic model receives the complete question even when lexical planning drops framing", async (t) => {
+  const f = await setup(t);
+  f.arrive(PEER, "Am pus documentele în dulap.");
+  await f.svc.recallIdle();
+  const query = "Where can I find the documents?";
+  const answer = await f.call("search", { query });
+  assert.equal(answer.structuredContent.mode, "hybrid");
+  assert.ok(f.svc.recallIndex.queryVectors.has(query));
 });

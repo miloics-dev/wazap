@@ -233,6 +233,8 @@ export interface VisualSearchOptions extends SearchOptions {
 }
 
 export interface VisualSearchAnswer {
+  /** Internal visibility check for an indexed query after asynchronous sender lookups. */
+  verifyReference?: (rules: { private: PrivateRule; noCatchup: PrivateRule }) => void;
   mode: "auto" | "exact" | "similar";
   hits: VisualHit[];
   contexts?: SearchContext[];
@@ -407,6 +409,8 @@ export interface MessageView {
   ocr_text?: string;
   /** Text extracted from a kept/opened document when WAZAP_INDEX_DOCUMENTS=local is enabled. */
   doc_text?: string;
+  /** Derived, unverified Maps labels on a search result or individually opened message. */
+  map_text?: string;
   forwarded: boolean;
   /** One per person who reacted; `name` resolves `sender` the way a message's sender is. */
   reactions?: Array<{ emoji: string; sender: string; name: string }>;
@@ -655,7 +659,7 @@ export interface RecallHit {
   /** Raw cosine similarity to the query; null when only the words matched and the meaning did not rank it. */
   similarity: number | null;
   /** What found it: the query's words, its meaning, or both. */
-  matched: "words" | "meaning" | "both";
+  matched: "words" | "meaning" | "both" | "context";
   message: MessageView;
   /** The database holds the message only as text (from the earlier recall index): get_message and get_media cannot open it. */
   from_index: boolean;
@@ -696,7 +700,7 @@ export interface SearchRefresh {
   contexts?: SearchContext[];
   dropped: number;
 }
-export type SearchSource = Pick<MessageView, "message_id" | "text" | "transcript" | "ocr_text" | "doc_text">;
+export type SearchSource = Pick<MessageView, "message_id" | "text" | "transcript" | "ocr_text" | "doc_text" | "map_text">;
 
 export interface HandledResult {
   chat_id: string;
@@ -1227,7 +1231,7 @@ export interface WhatsAppApi {
   ): Promise<Synced<RecallAnswer>>;
   /** Visual image search over locally indexed photos; optional, so stand-ins need not implement it. */
   searchByImage?(
-    query: { filePath?: string; buffer?: Buffer; mime?: string },
+    query: { filePath?: string; buffer?: Buffer; mime?: string; messageId?: string },
     mode: "auto" | "exact" | "similar",
     chatId: string | undefined,
     limit: number,

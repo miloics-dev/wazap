@@ -1239,7 +1239,7 @@ export class WhatsAppService implements WhatsAppApi {
   }
 
   searchByImage(
-    query: { filePath?: string; buffer?: Buffer; mime?: string },
+    query: { filePath?: string; buffer?: Buffer; mime?: string; messageId?: string },
     mode: VisualSearchMode,
     chatId: string | undefined,
     limit: number,

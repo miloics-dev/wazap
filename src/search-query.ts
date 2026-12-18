@@ -1,16 +1,122 @@
 /** Planning uses only the caller's words: it never invents a person or a date. */
+import { requireTimeZone, resolveTime, serverTimeZone } from "./schedule-time.js";
 import { WazapError } from "./errors.js";
 import { foldText, hybridTokens } from "./db/index.js";
 import { QUERY_STOPWORDS } from "./db/vectors.js";
-import type { MessageView, SearchAssessment } from "./wa-types.js";
+import type { MessageView, RecallAnswer, SearchAssessment, SearchOptions } from "./wa-types.js";
+
+/** Only the search tool opts into a ranked lexical answer. Direct recall callers still get the model error. */
+export interface RankedSearchOptions extends SearchOptions {
+  lexicalFallback?: boolean;
+}
+export interface RankedSearchAnswer extends RecallAnswer {
+  unavailable?: WazapError;
+}
+export const MEANING_FAILURES: ReadonlySet<string> = new Set([
+  "RECALL_UNAVAILABLE",
+  "RECALL_FAILED",
+  "RECALL_BAD_INPUT",
+  "TIMEOUT",
+]);
+
+// Keep literal spans intact, including their punctuation. No name or request
+// verb is extracted from inside a quote, email, URL, date or identifier.
+const PART = /"[^"]+"|«[^»]+»|[„“][^”"]+[”"]|https?:\/\/\S+|[\p{L}\p{M}\p{N}]+(?:[-_@./:+'’][\p{L}\p{M}\p{N}]+)*/gu;
+const FRAMING = new Set(
+  "vezi verifica cauta cauti cautam gaseste gasesti poti rog arata arati spune spui zis zicea spus spusese zice zisese ceruse cerut intrebat trebuia aminte amintesti aminteste stii mesajul mesajele discutia conversatia vorbit scris scria odată ceva please find search check show tell told said asked remember remind recall mentioned about conversation messages message looking supposed"
+    .split(" ")
+    .map(foldText)
+);
+const KEEP = new Set(
+  "nu fara nici niciodata not no never without nor dupa pana inainte intre before after from until since between".split(
+    " "
+  )
+);
+
+export function questionParts(query: string): string[] {
+  return query.match(PART) ?? [];
+}
+
+/** Reduce conversational scaffolding only when there is a subject left.
+ * The original request still governs visibility, literal search and display. */
+export function simplifyQuestion(query: string, names?: ReadonlySet<string>, stripNames = false): string {
+  // Common borrowed expressions can carry a Romanian definite ending.
+  // Leave quoted literals, identifiers and URLs entirely alone.
+  if (!/["«»„“”@:]/.test(query)) query = query.replace(/\b(check|log|sign)[ -](in|out)(?:-?ul(?:ui)?)\b/gi, "$1-$2");
+  const parts = questionParts(query);
+  const framed = parts.some((part) => FRAMING.has(foldText(part)));
+  if (!stripNames && !framed) return query;
+  const kept = parts.filter((part) => {
+    const word = foldText(part);
+    if (names?.has(word)) return !stripNames;
+    if (KEEP.has(word) || /^\p{Lu}{2}/u.test(part)) return true;
+    if (word === "lui" && stripNames) return false;
+    return !framed || (!FRAMING.has(word) && !QUERY_STOPWORDS.has(word) && !/^(?:mi|ti|i|s|m)-a(?:u)?$/.test(word));
+  });
+  const reduced = kept.join(" ");
+  return stripNames || contentTokens(reduced).length > 0 ? reduced : query;
+}
 
 export type SearchMatch = "auto" | "hybrid" | "words";
 
-/** A bare until date includes the whole local day, shared by canonical and cached reads. */
-export function parseMoment(value: string | undefined, field: string, endOfDay = false): number | undefined {
+/** Validate even for a request with only offset timestamps or no bounds. */
+export function windowTimezone(value?: string): string | undefined {
   if (value === undefined) return undefined;
-  const bareDate = /^\d{4}-\d{2}-\d{2}$/.test(value.trim());
-  const ms = Date.parse(bareDate ? `${value.trim()}T${endOfDay ? "23:59:59.999" : "00:00:00"}` : value);
+  // Recent Intl versions also accept fixed numeric offsets.
+  if (/^[+-]/.test(value.trim()))
+    throw new WazapError("INVALID_TIME", "timezone must be an IANA zone.", "Pass an IANA name such as Europe/Paris");
+  return requireTimeZone(value);
+}
+
+/** Find the first (or last) instant bearing this date. Some zones even skip midnight. */
+function dayEdge(day: string, zone: string, end: boolean): number {
+  const utc = Date.parse(day + "T00:00:00Z");
+  if (!Number.isFinite(utc) || new Date(utc).toISOString().slice(0, 10) !== day) {
+    throw new WazapError("INVALID_TIME", `${day} is not a date.`, "Pass YYYY-MM-DD");
+  }
+  const calendar = new Intl.DateTimeFormat("en-CA", {
+    timeZone: zone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const dateAt = (ms: number) => {
+    const parts = calendar.formatToParts(ms);
+    const field = (name: string) => parts.find((p) => p.type === name)!.value;
+    return field("year").padStart(4, "0") + "-" + field("month") + "-" + field("day");
+  };
+  let lo = utc - 86_400_000;
+  let hi = utc + 2 * 86_400_000;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const date = dateAt(mid);
+    if (date < day || (end && date === day)) lo = mid + 1;
+    else hi = mid;
+  }
+  const at = end ? lo - 1 : lo;
+  if (dateAt(at) !== day)
+    throw new WazapError("INVALID_TIME", `${day} does not exist in ${zone}.`, "Check the date and timezone");
+  return at;
+}
+
+/** Inclusive bounds. A timestamp's explicit offset always wins over the calendar zone. */
+export function parseMoment(
+  value: string | undefined,
+  field: string,
+  endOfDay = false,
+  timezone?: string
+): number | undefined {
+  if (value === undefined) return undefined;
+  const text = value.trim();
+  const bareDate = /^\d{4}-\d{2}-\d{2}$/.test(text);
+  if (bareDate) return dayEdge(text, timezone ?? serverTimeZone(), endOfDay);
+  if (timezone !== undefined) {
+    // resolveTime checks skipped/repeated hours but schedules at second precision.
+    const fraction = /\.(\d{1,3})(?=Z?$|[+-]\d{2}:?\d{2}$)/i.exec(text);
+    const seconds = fraction ? text.replace(fraction[0], "") : text;
+    return resolveTime(seconds, timezone).at + Number((fraction?.[1] ?? "").padEnd(3, "0"));
+  }
+  const ms = Date.parse(value);
   if (Number.isNaN(ms))
     throw new WazapError(
       "INVALID_ID",

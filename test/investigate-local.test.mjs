@@ -1,0 +1,245 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { sqlite } from "../dist/db/sqlite.js";
+import { local } from "../dist/investigate/local.js";
+import { digest, endpoint, queryVector } from "../dist/investigate/embed.js";
+
+const entry = resolve("dist/investigate/index.js");
+function scratch(t) {
+  const dir = mkdtempSync(join(tmpdir(), "local-investigation-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return { dir, vars: { PATH: process.env.PATH, TMPDIR: dir, WAZAP_DATA_DIR: dir } };
+}
+
+test("single stdio read tool, no config parameters or secrets, same result as CLI", async (t) => {
+  const { vars } = scratch(t);
+  const c = new Client({ name: "synthetic", version: "1" });
+  t.after(() => c.close());
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [entry], env: vars }));
+  const { tools } = await c.listTools();
+  assert.deepEqual(
+    tools.map((tool) => tool.name),
+    ["investigate"]
+  );
+  assert.ok(tools[0].annotations.readOnlyHint && !tools[0].annotations.openWorldHint);
+  const input = { query: "synthetic" };
+  const result = await c.callTool({ name: "investigate", arguments: input });
+  assert.equal(result.structuredContent.partial, true);
+  const cli = spawnSync(process.execPath, [entry, "--json"], {
+    input: JSON.stringify(input),
+    env: vars,
+    encoding: "utf8",
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), result.structuredContent);
+  const bad = spawnSync(process.execPath, [entry, "--json"], {
+    input: '{"query":"secret","db":"no"}',
+    env: vars,
+    encoding: "utf8",
+  });
+  assert.equal(bad.status, 2);
+  assert.doesNotMatch(bad.stderr + bad.stdout, /secret/);
+});
+
+test("mock Wazap transport is confined to the daemon endpoint, never parses text or echoes errors", async (t) => {
+  const { dir } = scratch(t);
+  const env = process.env;
+  process.env = { WAZAP_DATA_DIR: dir };
+  t.after(() => {
+    process.env = env;
+  });
+  writeFileSync(
+    join(dir, "daemon.json"),
+    JSON.stringify({ pid: 42, version: "demo", port: 39999, token: "synthetic-token" })
+  );
+  const requests = [];
+  let structured = false;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({
+      target: String(url),
+      redirect: init.redirect,
+      auth: new Headers(init.headers).get("authorization"),
+    });
+    if (init.method === "GET") return new Response(null, { status: 405 });
+    const body = JSON.parse(init.body);
+    if (body.id === undefined) return new Response(null, { status: 202 });
+    const result =
+      body.method === "initialize"
+        ? {
+            protocolVersion: body.params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: "fake", version: "1" },
+          }
+        : structured
+          ? {
+              content: [],
+              structuredContent: {
+                account_id: "fixture",
+                mode: body.params.arguments.match,
+                messages: [
+                  {
+                    chat_id: "123@lid",
+                    chat_name: "Fiction",
+                    message_id: "demo",
+                    timestamp: "2025-01-03T00:00:00Z",
+                    text: "test",
+                  },
+                ],
+              },
+            }
+          : { content: [{ type: "text", text: '{"account_id":"a","messages":[{"text":"secret"}]}' }] };
+    return Response.json({ jsonrpc: "2.0", id: body.id, result });
+  });
+  const result = await local({ query: "test", sources: ["whatsapp"] });
+  assert.ok(requests.length >= 3);
+  assert.ok(
+    requests.every(
+      (r) => r.target === "http://127.0.0.1:39999/mcp" && r.redirect === "error" && r.auth === "Bearer synthetic-token"
+    )
+  );
+  assert.deepEqual(result.coverage[0].issues, ["structured_required"]);
+  assert.doesNotMatch(JSON.stringify(result), /secret|synthetic-token/);
+  structured = true;
+  const full = await local({ query: "test", sources: ["whatsapp"] });
+  assert.equal(full.timeline[0].chat_name, "Fiction");
+  assert.deepEqual(full.coverage[0].modes, ["words"]);
+  assert.doesNotMatch(JSON.stringify(full), /synthetic-token/);
+});
+
+const address = "http://127.0.0.1:39999/v1/embeddings";
+test("loopback embeddings accept the question only and reject redirects and malformed destinations", async () => {
+  for (const url of [
+    "https://127.0.0.1:80/v1/embeddings",
+    "http://localhost:3000/v1/embeddings",
+    "http://127.0.0.1:55@host/v1/embeddings",
+    address + "?q=x",
+    address + "#hi",
+    address.replace("39999", "65536"),
+  ]) {
+    assert.throws(() => endpoint(url, "demo"));
+  }
+  assert.throws(() => endpoint(address, ""));
+  const target = endpoint(address, "demo");
+  const calls = [];
+  function http(status) {
+    return (args, done) => {
+      const req = new EventEmitter();
+      req.end = (text) => {
+        calls.push({ args, text });
+        const res = Readable.from([JSON.stringify({ data: [{ index: 0, embedding: [0, 1] }] })]);
+        res.statusCode = status;
+        res.headers = { location: "https://example.invalid" };
+        done(res);
+      };
+      return req;
+    };
+  }
+  assert.throws(() => queryVector("archived text", target, digest("topic"), http(200)));
+  await assert.rejects(queryVector("topic", target, digest("topic"), http(307)));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(await queryVector("topic", target, digest("topic"), http(200)), [0, 1]);
+  assert.ok(
+    calls.every(
+      (c) =>
+        c.args.agent === false &&
+        c.args.hostname === "127.0.0.1" &&
+        c.args.path === "/v1/embeddings" &&
+        !c.args.headers.Authorization
+    )
+  );
+  assert.deepEqual(JSON.parse(calls[0].text), { model: "demo", input: ["topic"] });
+});
+
+test("Mezzenger uses the disposable copy including WAL, maps only the requested model and passes no live or proxy settings", (t) => {
+  const { dir, vars } = scratch(t);
+  const db = join(dir, "original.db");
+  const bin = join(dir, "synthetic.mjs");
+  const { DatabaseSync } = sqlite();
+  const writer = new DatabaseSync(db);
+  t.after(() => writer.close());
+  writer.exec(
+    "PRAGMA journal_mode=WAL;CREATE TABLE message_embeddings(model TEXT);INSERT INTO message_embeddings VALUES('http:demo@127.0.0.1:39999'),('other')"
+  );
+  const before = readFileSync(db);
+  const wal = readFileSync(db + "-wal");
+  writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+import {DatabaseSync} from 'node:sqlite';
+import {createInterface} from 'node:readline';
+const env=process.env;
+const [serve,mode,arg,path]=process.argv.slice(2);
+if(serve!=="serve" || mode!=="-archive-only" || arg!=="-db" || path===${JSON.stringify(db)} || env.MEZZENGER_ANSWER_FORMAT!=="full" || env.MEZZENGER_ALLOW_SEND!=="0" || env.MEZZENGER_EMBED_API_KEY || env.HTTPS_PROXY || env.MEZZENGER_EMBED_URL || env.MEZZENGER_WEBHOOK_URL) process.exit(1);
+const copy=new DatabaseSync(path);
+const models=copy.prepare('SELECT model FROM message_embeddings').all().map(row=>row.model);
+if(!env.MEZZENGER_EMBED_CMD || !models.includes("cmd:"+env.MEZZENGER_EMBED_CMD) || !models.includes("other")) process.exit(2);
+copy.exec("DROP TABLE message_embeddings");
+copy.close();
+console.error('suppressed synthetic detail');
+for await(const line of createInterface({input:process.stdin})) {
+ const {id,method,params}=JSON.parse(line);
+ if(id===undefined) continue;
+ const result=method==="initialize" ? {protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"mock",version:"1"}} :
+ {content:[],structuredContent:{mode:params.arguments.match==="auto"?"hybrid":"words",matches:[]}};
+ console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+}`,
+    { mode: 0o700 }
+  );
+  const env = {
+    ...vars,
+    INVESTIGATE_MEZZENGER_BIN: bin,
+    INVESTIGATE_MEZZENGER_DB: db,
+    INVESTIGATE_MEZZENGER_EMBED_URL: address,
+    INVESTIGATE_MEZZENGER_EMBED_MODEL: "demo",
+    MEZZENGER_WEBHOOK_URL: "invalid",
+    MEZZENGER_EMBED_API_KEY: "secret",
+    MEZZENGER_EMBED_URL: "invalid",
+    HTTPS_PROXY: "invalid",
+  };
+  const child = spawnSync(process.execPath, [entry, "--json", '{"query":"puzzle","sources":["mezzenger"]}'], {
+    env,
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.doesNotMatch(child.stdout + child.stderr, /secret|suppressed/);
+  assert.deepEqual(JSON.parse(child.stdout).coverage[0].modes, ["hybrid"]);
+  assert.deepEqual(readFileSync(db), before);
+  assert.deepEqual(readFileSync(db + "-wal"), wal);
+  assert.equal(writer.prepare("SELECT count(*) AS n FROM message_embeddings").get().n, 2);
+  assert.ok(!readdirSync(dir).some((f) => f.startsWith("investigate-")));
+});
+
+test("links are bound to an exact local archive and account before lookup", async (t) => {
+  const { dir } = scratch(t);
+  const file = join(dir, "links.json");
+  const env = process.env;
+  t.after(() => {
+    process.env = env;
+  });
+  const db = join(dir, "demo.db");
+  writeFileSync(
+    file,
+    JSON.stringify({ account_id: "demo", mezzenger_db: db, pairs: [{ whatsapp: "99@lid", mezzenger: "fixture" }] })
+  );
+  process.env = {
+    WAZAP_DATA_DIR: dir,
+    INVESTIGATE_LINKS: file,
+    INVESTIGATE_WAZAP_ACCOUNT: "other",
+    INVESTIGATE_MEZZENGER_DB: db,
+  };
+  await assert.rejects(local({ query: "test" }), /scope mismatch/);
+  process.env.INVESTIGATE_WAZAP_ACCOUNT = "demo";
+  process.env.INVESTIGATE_MEZZENGER_DB = db + ".other";
+  await assert.rejects(local({ query: "test" }), /scope mismatch/);
+  process.env.INVESTIGATE_MEZZENGER_DB = db;
+  assert.equal((await local({ query: "test" })).partial, true);
+});

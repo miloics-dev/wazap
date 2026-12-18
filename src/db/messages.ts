@@ -10,6 +10,7 @@
  *    tombstone so a replay without the ephemeral marker cannot revive it;
  * 4. an older version never overwrites a newer stored edit.
  */
+import { localMapText, type MapPreviewReader } from "../map-links.js";
 import { performance } from "node:perf_hooks";
 import { sqlLimit, type Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
@@ -164,21 +165,21 @@ const CHANGED_FROM = MESSAGE_FROM.replace("messages m ", "messages m INDEXED BY 
 const NEXT_STORED_SEQ = `(${STORED_SEQ_TOP} + 1)`;
 const INSERT_DIRECT_SQL = `
 INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, quoted_sid, quoted_from_me, quoted_key_id, status,
-  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, raw, content_hash, flags, stored_seq)
+  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, map_text, raw, content_hash, flags, stored_seq)
 VALUES (:id, :chat_id, :key_id, :from_me, :sender_id, :ts, :type, :quoted_sid, :quoted_from_me, :quoted_key_id, :status,
-  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :raw, :content_hash, :flags, :stored_seq)`;
+  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :map_text, :raw, :content_hash, :flags, :stored_seq)`;
 
 const INSERT_SINGLE_SQL = `
 INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, quoted_sid, quoted_from_me, quoted_key_id, status,
-  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, raw, content_hash, flags, stored_seq)
+  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, map_text, raw, content_hash, flags, stored_seq)
 VALUES (:id, :chat_id, :key_id, :from_me, :sender_id, :ts, :type, :quoted_sid, :quoted_from_me, :quoted_key_id, :status,
-  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :raw, :content_hash, :flags, ${NEXT_STORED_SEQ})`;
+  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :map_text, :raw, :content_hash, :flags, ${NEXT_STORED_SEQ})`;
 
 const UPSERT_SQL = `
 INSERT INTO messages(id, chat_id, key_id, from_me, sender_id, ts, type, quoted_sid, quoted_from_me, quoted_key_id, status,
-  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, raw, content_hash, flags, stored_seq)
+  edited_at, expires_at, observed_expires_at, text, transcript, transcript_info, map_text, raw, content_hash, flags, stored_seq)
 VALUES (:id, :chat_id, :key_id, :from_me, :sender_id, :ts, :type, :quoted_sid, :quoted_from_me, :quoted_key_id, :status,
-  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :raw, :content_hash, ${FLAGS_EXPR}, ${NEXT_STORED_SEQ})
+  :edited_at, :expires_at, :observed_expires_at, :text, :transcript, :transcript_info, :map_text, :raw, :content_hash, ${FLAGS_EXPR}, ${NEXT_STORED_SEQ})
 ON CONFLICT(chat_id, from_me, key_id) DO UPDATE SET
   flags = messages.flags | excluded.flags,
   -- A stub standing in for a message (one that could not be decrypted) replaced by it: the message reaches the account now.
@@ -186,6 +187,13 @@ ON CONFLICT(chat_id, from_me, key_id) DO UPDATE SET
     ELSE messages.stored_seq END,
   type = CASE WHEN ${FRESH} THEN excluded.type ELSE messages.type END,
   text = CASE WHEN ${FRESH} THEN coalesce(excluded.text, messages.text) ELSE messages.text END,
+  map_text = CASE
+    WHEN NOT ${FRESH} OR excluded.text IS NULL THEN messages.map_text
+    WHEN messages.text IS excluded.text AND messages.edited_at IS excluded.edited_at
+      AND (excluded.raw IS NULL OR messages.raw IS excluded.raw
+        OR (excluded.content_hash IS NOT NULL AND excluded.content_hash IS messages.content_hash))
+      THEN coalesce(messages.map_text, excluded.map_text)
+    ELSE excluded.map_text END,
   raw = CASE WHEN ${FRESH} THEN coalesce(excluded.raw, messages.raw) ELSE messages.raw END,
   content_hash = CASE WHEN ${FRESH} THEN coalesce(excluded.content_hash, messages.content_hash) ELSE messages.content_hash END,
   quoted_sid = CASE WHEN ${FRESH} THEN coalesce(excluded.quoted_sid, messages.quoted_sid) ELSE messages.quoted_sid END,
@@ -304,7 +312,8 @@ export class Messages {
     private readonly c: Connection,
     private readonly identity: Identity,
     private readonly scrubQuote: ScrubQuote | null = null,
-    private readonly hashContent: ContentHasher | null = null
+    private readonly hashContent: ContentHasher | null = null,
+    private readonly mapPreview?: MapPreviewReader
   ) {}
 
   /**
@@ -677,9 +686,34 @@ export class Messages {
     input: MessageInput,
     quote: { quoted_from_me: number | null; quoted_key_id: string | null },
     batch: UpsertBatch | null
-  ): { raw: Uint8Array | null; content_hash: string | null } {
+  ): { raw: Uint8Array | null; content_hash: string | null; map_text: string | null } {
     const raw = this.scrubbedRaw(input.raw ?? null, input.quotedSid ?? null, quote, batch);
-    return { raw, content_hash: raw === null ? null : (this.hashContent?.(raw) ?? null) };
+    const map_text = input.chatJid === "status@broadcast" ? null : localMapText(input.text ?? null, raw, this.mapPreview);
+    return { raw, content_hash: raw === null ? null : (this.hashContent?.(raw) ?? null), map_text };
+  }
+
+  /** One local pass over URL candidates after v13. No open FTS cursor during writes. */
+  backfillMapText(): void {
+    if (this.c.readOnly) return;
+    const state = this.c.get<{ value: string }>("SELECT value FROM meta WHERE key = 'map_backfill'")?.value;
+    if (!state || (state === "previews" && !this.mapPreview)) return;
+    this.c.write(() => {
+      const ids = this.c.all<{ id: number }>(
+        `SELECT rowid AS id FROM messages_fts WHERE messages_fts MATCH 'text : ("google." OR "goo.gl")'`
+      );
+      for (const { id } of ids) {
+        const row = this.c.get<{ text: string; raw: Uint8Array | null; map_text: string | null }>(
+          `SELECT m.text, m.raw, m.map_text FROM messages m JOIN chats c ON c.id = m.chat_id
+           WHERE m.id = ? AND c.kind <> 'status' AND ${VISIBLE}`,
+          id, this.c.now()
+        );
+        if (!row) continue;
+        const words = localMapText(row.text, row.raw, this.mapPreview);
+        if (words && words !== row.map_text) this.c.run("UPDATE messages SET map_text = ? WHERE id = ?", words, id);
+      }
+      if (this.mapPreview) this.c.run("DELETE FROM meta WHERE key = 'map_backfill'");
+      else this.c.run("UPDATE meta SET value = 'previews' WHERE key = 'map_backfill'");
+    });
   }
 
   /** Every live quote of `(keyId, fromMe)`, however its address was spelled, loses its embedded copy of it. */
@@ -712,7 +746,7 @@ export class Messages {
     ).map((r) => r[0]);
     if (paths.length > 0) this.c.run("DELETE FROM media WHERE message_id = ?+0", messageId);
     let target = this.c.get<{ chat_id: number; from_me: number; key_id: string }>(
-      `UPDATE messages SET deleted_at = ?, flags = flags & ~1, text = NULL, transcript = NULL, transcript_info = NULL, ocr_text = NULL, doc_text = NULL, raw = NULL, content_hash = NULL
+      `UPDATE messages SET deleted_at = ?, flags = flags & ~1, text = NULL, transcript = NULL, transcript_info = NULL, ocr_text = NULL, doc_text = NULL, map_text = NULL, raw = NULL, content_hash = NULL
        WHERE id = ?+0 AND deleted_at IS NULL RETURNING chat_id, from_me, key_id`,
       at,
       messageId
@@ -1711,7 +1745,7 @@ export class Messages {
            (CASE WHEN m.from_me = 1 THEN 'true' ELSE 'false' END) || '_' || c.jid || '_' || m.key_id AS sid,
            m.key_id, m.from_me, coalesce(sk.id, s.id) AS sender_id,
            coalesce(s.phone_jid, s.lid, sk.phone_jid, sk.lid) AS sender_jid, m.ts, m.type, m.quoted_sid, m.status, m.edited_at,
-           m.expires_at, m.deleted_at, m.text, m.transcript, m.transcript_info, m.ocr_text, m.doc_text, ${rawCol}, m.flags`;
+           m.expires_at, m.deleted_at, m.text, m.transcript, m.transcript_info, m.ocr_text, m.doc_text, m.map_text, ${rawCol}, m.flags`;
       const contactJoins = simpleContacts
         ? "LEFT JOIN contacts s ON s.id = m.sender_id"
         : "LEFT JOIN contacts s ON s.id = m.sender_id LEFT JOIN contacts sk ON sk.id = s.merged_into";

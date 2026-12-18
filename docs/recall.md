@@ -8,7 +8,7 @@ below). A match counts on its similarity alone; age only orders.
 It reaches every message the account keeps. For an exact string — an id, a
 phone number, a URL — pass `match: "words"`. When meaning search cannot run —
 recall off, the embedding server failing or refusing the query, or the sidecar
-still starting after 2.5 s — `search` matches the words only and says so
+still starting after 1.5 s — `search` matches the words only and says so
 (`mode: "keyword_fallback"`, with `recall_unavailable` naming the cause and, for
 recall off, the command that turns it on).
 
@@ -18,24 +18,31 @@ quoted literals use exact matching without starting the embedding model.
 `match: "hybrid"` and `match: "words"` remain explicit. A lexical cursor with
 `auto` continues by words; an explicit hybrid cursor is refused.
 
-By default the best five hits carry `contexts`: small chronological windows
-read from the existing conversation index, at most three neighbours on each
-side within 15 minutes, plus a visible direct reply target in the same chat.
-Explicit date limits still apply. Context may include other authors; a broad
-read still excludes private people unless the call names that author. Each
-source has its own message id and timestamp, with long text marked truncated.
-`include_context: false` skips these windows and their bounded coverage
-reranking. Context does not add an always-on index or a cached copy of message
-text; edits, retractions, expiry and private tags are read fresh. No history is
-fetched from the phone to fill a window.
+Natural questions can use ranked lexical search when the model is unavailable.
+The original wording still controls visibility and literal matching. A small
+offline vocabulary adds multilingual alternatives to multi-word topic searches.
+A lowercase name may suggest several direct chats. It grants no access to
+private messages and does not select a recipient.
 
-A window can also carry `later`: at most two newer messages of the same chat,
-past the window, that share two of the hit's subject words (cut to five
-letters, so "tortul" meets "torturi"; greetings and filler do not count). A
-plan changed two weeks on seldom repeats the question's words, but it repeats
-the plan's, so the hit and what replaced it arrive together. The same date
-limits and privacy rules apply, and only the newest 200 messages after the hit
-are read for it.
+By default the best five hits carry chronological `contexts` with up to three
+neighbors on each side within 15 minutes, plus visible quoted sources. A
+contiguous album can extend the window by up to 12 items per side from the same
+author within two minutes. If a question is the strongest result in a direct
+chat, its immediate answer can follow it with `matched: "context"`. This
+requires a question mark in both the query and the matching message. It is
+disabled for sender and tag filters. A neighboring message is a clue. Check
+its text before drawing conclusions.
+
+Each window can include up to two `later` updates with shared subject words.
+Ordinary updates use the newest 200 messages after the hit. For photos and
+captions, explicit reminders within 31 days can also match OCR or an exact
+uppercase reference in the same author's caption. The reader can check up to
+200 messages after the photo and 12 matches per reference for two references.
+In the reverse direction it can recover the earlier caption and up to eight
+photos or one matching OCR source. Explicit date and privacy bounds still
+apply. Each source keeps its own ID and timestamp. Use `include_context: false`
+to skip windows. The tool reads the existing local index and requests no
+additional history from the phone.
 
 Long context messages use a contiguous, query-relevant excerpt; `text_offset`
 locates it in the source and `text_truncated` says it is incomplete. Search

@@ -1061,6 +1061,19 @@ export function messageText(raw: WAMessage): string {
   return (a.text ??= textFrom(a));
 }
 
+/** A matching top-level WhatsApp link preview. Never recover words from a quote or a view-once wrapper. */
+export function mapPreviewOf(raw: Uint8Array, text: string) {
+  try {
+    const message = proto.WebMessageInfo.decode(raw) as WAMessage;
+    const a = analyze(message);
+    const preview = a.content?.extendedTextMessage;
+    if (a.key === "extendedTextMessage" && preview && !preview.viewOnce && preview.text?.trim() === text) return preview;
+  } catch {
+    // Older or damaged protobufs can still have a searchable URL in their stored text.
+  }
+  return undefined;
+}
+
 export function callInfo(raw: WAMessage): CallInfo | undefined {
   return analyze(raw).call;
 }

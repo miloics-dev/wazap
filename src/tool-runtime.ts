@@ -26,6 +26,8 @@ export interface ToolResult {
 export type ToolArgs = Record<string, unknown>;
 
 export interface ToolCtx {
+  /** Whether this session actually registered the opt-in visual tool. */
+  visualSearch?: boolean;
   /** Give remote connectors workflows that work with their cached read names. */
   legacyReads?: boolean;
   /**
@@ -275,6 +277,7 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
       return localClient(extra?._meta?.[CLIENT_META_KEY] ?? session?.getClientVersion?.()?.name);
     };
     const registered = selected(opts);
+    const visualSearch = registered.some((def) => def.name === "search_by_image");
     const text = opts.format === "text";
     const hasRealServer = (server as { server?: unknown }).server !== undefined;
     for (const def of registered) {
@@ -360,6 +363,7 @@ export function createToolRegistrar(defs: readonly ToolDef[]) {
             }
             const result = await def.handler(parsed, {
               legacyReads: opts.legacyReads === true,
+              visualSearch,
               format: opts.format ?? "full",
               localFiles: opts.allowLocalFiles !== false,
               ...(opts.allowLocalFiles === false && opts.mediaLinks !== undefined ? { mediaLinks: opts.mediaLinks } : {}),

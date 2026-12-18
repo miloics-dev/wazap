@@ -1,7 +1,8 @@
 /** Compatibility for remote connectors whose cached catalogue predates 1.0. */
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { assessSearch, parseMoment } from "./search-query.js";
+import { zonedContexts, zonedMessages } from "./tools-render.js";
+import { assessSearch, parseMoment, windowTimezone } from "./search-query.js";
 import { checkSearchSource, finalizeSearch, searchOwner, SEARCH_CHANGED } from "./search-finalize.js";
 import { resolveToolAccount } from "./account-resolve.js";
 import { chatByName } from "./chat-name.js";
@@ -178,6 +179,7 @@ export function legacyReadTools(current: readonly ToolDef[]): ToolDef[] {
     const chatId = named?.chatId ?? (args.chat_id as string | undefined);
     const asked = named === undefined ? args : { ...args, chat_id: chatId };
     const owners = bindings.map((b) => searchOwner(b.wa));
+    const zone = windowTimezone(args.timezone as string | undefined);
     if (args.before !== undefined && bindings.length > 1) throw new WazapError("INVALID_ID", "A search cursor belongs to one account.", "Pass account_id with before");
     const results = await Promise.all(bindings.map((binding) => canonical("search").handler(asked, { ...ctx, wa: binding.wa, accountId: binding.id, deferSearchFinalization: true })));
     for (const [i, found] of results.entries()) {
@@ -206,9 +208,9 @@ export function legacyReadTools(current: readonly ToolDef[]): ToolDef[] {
       const broad = chatId === undefined && accounts[i]!.from_resolved === undefined && args.tag === undefined;
       const final = finalizeSearch(binding.wa, messages.filter((m) => m.account_id === binding.id), contexts.filter((c) => c.account_id === binding.id),
         chatId, { includeContext: args.include_context !== false, private: rules[i]?.private, ...(broad && rules[i] !== undefined ? { noCatchup: rules[i]!.noCatchup } : {}), from: accounts[i]!.from_resolved,
-          sinceMs: parseMoment(args.since as string | undefined, "since"), untilMs: parseMoment(args.until as string | undefined, "until", true) }, args.query as string);
-      finalMessages.push(...final.messages);
-      finalContexts.push(...(final.contexts ?? []).map((c) => ({ ...c, account_id: binding.id })));
+          sinceMs: parseMoment(args.since as string | undefined, "since", false, zone), untilMs: parseMoment(args.until as string | undefined, "until", true, zone) }, args.query as string);
+      finalMessages.push(...zonedMessages(final.messages, zone));
+      finalContexts.push(...(zonedContexts(final.contexts, zone) ?? []).map((c) => ({ ...c, account_id: binding.id })));
       changed ||= final.changed;
     }
     messages = finalMessages;

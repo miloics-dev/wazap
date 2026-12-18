@@ -62,6 +62,7 @@
  *   family (families()), so a page after the first sees what the first saw
  *   while a lid chat folds.
  */
+import type { MapPreviewReader } from "../map-links.js";
 import { existsSync } from "node:fs";
 import { CatchupMarks } from "./catchup.js";
 import { Contacts, type LeftGroup } from "./contacts.js";
@@ -171,6 +172,8 @@ export interface AccountDbOptions extends ConnectionOptions {
   scrubQuote?: ScrubQuote;
   /** Hashes a protobuf's content for the change number (messages.content_hash); see ContentHasher. */
   contentHash?: ContentHasher;
+  /** Reads a matching link preview from the stored WhatsApp message, entirely offline. */
+  mapPreview?: MapPreviewReader;
   /** Tells a group the account left from its stored chat protobuf; see LeftGroup. */
   leftGroup?: LeftGroup;
   /** Reads the time a stored chat protobuf states, which list_chats orders by (v7); see ChatActivity. */
@@ -199,7 +202,7 @@ export class AccountDb {
 
   private constructor(private readonly connection: Connection, options: AccountDbOptions) {
     this.identity = new Identity(connection, options.chatActivity ?? null);
-    this.messages = new Messages(connection, this.identity, options.scrubQuote ?? null, options.contentHash ?? null);
+    this.messages = new Messages(connection, this.identity, options.scrubQuote ?? null, options.contentHash ?? null, options.mapPreview);
     this.search = new Search(connection, this.identity, this.messages);
     this.vectors = new Vectors(connection, this.identity, this.messages, this.search);
     this.visual = new VisualIndex(connection, this.messages, this.search);
@@ -219,6 +222,7 @@ export class AccountDb {
     try {
       // A file that held chat descriptions before v7 has their times read once, after the migration (and its copy).
       db.identity.backfillChatActivity();
+      db.messages.backfillMapText();
     } catch (err) {
       db.close();
       throw err;

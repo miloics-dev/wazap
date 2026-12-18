@@ -382,8 +382,8 @@ export class Search {
       const hintParts: string[] = [];
       const hintParams: string[] = [];
       for (const h of sqlHints) {
-        hintParts.push("instr(m.text, ?||'') > 0 OR instr(m.transcript, ?||'') > 0 OR instr(m.ocr_text, ?||'') > 0 OR instr(m.doc_text, ?||'') > 0");
-        hintParams.push(h, h, h, h);
+        hintParts.push("instr(m.text, ?||'') > 0 OR instr(m.transcript, ?||'') > 0 OR instr(m.ocr_text, ?||'') > 0 OR instr(m.doc_text, ?||'') > 0 OR instr(m.map_text, ?||'') > 0");
+        hintParams.push(h, h, h, h, h);
       }
       const prefilterSql = hintParts.join(" OR ");
       let cursor = upper;
@@ -402,21 +402,22 @@ export class Search {
         const chunkLower = bound !== undefined ? bound.id : filter.lower;
         const rows = this.c
           .arrayStmt(
-            `SELECT m.id, m.chat_id, m.text, m.transcript, m.ocr_text, m.doc_text
+            `SELECT m.id, m.chat_id, m.text, m.transcript, m.ocr_text, m.doc_text, m.map_text
              FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
              WHERE m.id < ?+0 AND m.id >= ?+0 AND ${filter.where} AND (${prefilterSql})
              ORDER BY m.id DESC`
           )
           .iterate(cursor, chunkLower, ...filter.params, ...hintParams) as IterableIterator<
-          [number, number, string | null, string | null, string | null, string | null]
+          [number, number, string | null, string | null, string | null, string | null, string | null]
         >;
         try {
           for (const row of rows) {
-            const [id, chatId, text, transcript, ocrText, docText] = row;
+            const [id, chatId, text, transcript, ocrText, docText, mapText] = row;
             if (
               (text !== null && matches(text)) ||
               (transcript !== null && matches(transcript)) ||
               (ocrText !== null && ocrText !== "" && matches(ocrText)) ||
+              (mapText !== null && matches(mapText)) ||
               (docText !== null && docText !== "" && matches(docText))
             ) {
               if (omit?.chatIds.has(chatId)) {
@@ -443,20 +444,21 @@ export class Search {
     let examined = 0;
     const rows = this.c
       .arrayStmt(
-        `SELECT m.id, m.chat_id, m.text, m.transcript, m.ocr_text, m.doc_text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
+        `SELECT m.id, m.chat_id, m.text, m.transcript, m.ocr_text, m.doc_text, m.map_text FROM messages m CROSS JOIN chats c ON c.id = m.chat_id
          WHERE m.id < ?+0 AND m.id >= ?+0 AND ${filter.where} ORDER BY m.id DESC`
       )
       .iterate(upper, filter.lower, ...filter.params) as IterableIterator<
-      [number, number, string | null, string | null, string | null, string | null]
+      [number, number, string | null, string | null, string | null, string | null, string | null]
     >;
     try {
       for (const row of rows) {
-        const [id, chatId, text, transcript, ocrText, docText] = row;
+        const [id, chatId, text, transcript, ocrText, docText, mapText] = row;
         examined++;
         if (
           (text !== null && matches(text)) ||
           (transcript !== null && matches(transcript)) ||
           (ocrText !== null && ocrText !== "" && matches(ocrText)) ||
+          (mapText !== null && matches(mapText)) ||
           (docText !== null && docText !== "" && matches(docText))
         ) {
           if (omit?.chatIds.has(chatId)) {

@@ -339,6 +339,9 @@ What the 1.x line promises not to break is in [docs/stability.md](docs/stability
 | [docs/tools.md](docs/tools.md) | The 23 tools in full, the workflows, every error code |
 | [docs/accounts.md](docs/accounts.md) | Several WhatsApp accounts, several MCP clients on one server |
 | [docs/voice.md](docs/voice.md) | Voice notes as text: whisper.cpp locally, or an OpenAI-compatible API |
+| [docs/investigate.md](docs/investigate.md) | Investigate a question across local WhatsApp and Messenger archives |
+| [docs/map-links.md](docs/map-links.md) | Search map previews and inspect a single short link explicitly |
+| [docs/shared-eval.md](docs/shared-eval.md) | Measure retrieval quality and privacy on two fictional archives |
 | [docs/recall.md](docs/recall.md) | Semantic search with a local embedding model |
 | [docs/data.md](docs/data.md) | The data directory, `wazap backup`, retention, deleted and disappearing messages |
 | [docs/send-rules.md](docs/send-rules.md) | Read-only mode, per-account send rules, rate limits |

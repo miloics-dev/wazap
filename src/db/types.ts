@@ -169,6 +169,8 @@ export interface StoredMessage {
   ocrText: string | null;
   /** Text extracted from a kept/opened document (v10): null = not indexed, "" = none/unsupported, non-empty = indexed. */
   docText: string | null;
+  /** Google Maps link labels for lexical search. Kept apart from the author's text. */
+  mapText: string | null;
   raw: Uint8Array | null;
   quotedSid: string | null;
   status: number | null;
