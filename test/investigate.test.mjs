@@ -676,3 +676,43 @@ test("one older WhatsApp page for document-heavy focused hits, never follow an u
     } else assert.equal(calls.length, 1);
   }
 });
+
+test("visible shared mentions are a concordance only and cannot establish events, identities or extra searches", async () => {
+  const input = { query: "Unde ajungea Corina?", include_groups: true };
+  let hidden = false;
+  const call = async (s, n) =>
+    n === "find_contact"
+      ? who(s)
+      : s === wa
+        ? wazap(
+            [
+              msg("w", "Corina la aeroport"),
+              msg("grp", "Corina", { chat_id: "1@g.us" }),
+              msg("noise", "Corinaa"),
+              msg("private", "Corina", { private: true }),
+              msg("other", "Altceva"),
+            ],
+            {
+              private_authors_filtered: true,
+              contexts: [{ bounded: true, anchor_id: "other", messages: [msg("near", "Corina")] }],
+            }
+          )
+        : archive([hit("m", "Confirm Corina", { private: hidden })]);
+  const result = await investigate(input, call);
+  assert.deepEqual(result.confirmed_links, []);
+  assert.equal(result.assessment, "separate_evidence");
+  assert.equal(result.shared_mentions.length, 1);
+  const [mention] = result.shared_mentions;
+  assert.equal(mention.term, "Corina");
+  assert.deepEqual(
+    mention.whatsapp.map((i) => result.timeline[i].message_id),
+    ["w"]
+  );
+  assert.deepEqual(
+    mention.mezzenger.map((i) => result.timeline[i].message_id),
+    ["m"]
+  );
+  assert.deepEqual((await investigate({ ...input, person: "Corina" }, call)).shared_mentions, []);
+  hidden = true;
+  assert.deepEqual((await investigate(input, call)).shared_mentions, []);
+});

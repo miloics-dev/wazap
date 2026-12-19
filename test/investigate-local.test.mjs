@@ -318,3 +318,23 @@ test("Romanian reader marks missing sources and strips controls from untrusted c
   assert.match(child.stdout, /sursă indisponibilă/);
   assert.doesNotMatch(child.stdout, /secret/);
 });
+
+test("the Romanian view identifies weak mentions by one-based citation numbers on each platform", async () => {
+  const result = await investigate({ query: "Unde era „Marina”?" }, async (s, n) => {
+    if (n === "find_contact") return s === "whatsapp" ? { account_id: "a", status: "not_found" } : { matches: [] };
+    const timestamp = "2025-03-30T09:30:00Z";
+    return s === "whatsapp"
+      ? { account_id: "a", messages: [{ chat_id: "1@lid", message_id: "x", timestamp, text: "Marina programare" }] }
+      : {
+          matches: [
+            {
+              chat_id: "a",
+              chat_kind: "individual",
+              message: { id: "m", chat_id: "a", time: "2025-03-29T10:00:00Z", text: "Marina document" },
+            },
+          ],
+        };
+  });
+  assert.match(display(result), /«Marina» · WhatsApp \[2\] · Messenger \[1\]/);
+  assert.equal(result.assessment, "separate_evidence");
+});

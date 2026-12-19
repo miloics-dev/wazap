@@ -54,6 +54,14 @@ export function display(result: Awaited<ReturnType<typeof investigate>>) {
     lines.push("Legăturile sunt posibile. Verifică mesajele originale înainte de a trage concluzii.");
   else lines.push("Nu am găsit o legătură suficient de clară între cele două aplicații.");
   if (result.uncertainties.includes("result_limit")) lines.push("Selecție limitată la cele mai relevante rezultate.");
+  if (result.shared_mentions.length) {
+    lines.push("", "Mențiuni de verificat separat. Pot fi persoane sau întâmplări diferite.");
+    const citations = (indices: number[]) => indices.map((i) => "[" + (i + 1) + "]").join(" ");
+    for (const m of result.shared_mentions)
+      lines.push(
+        "  «" + line(m.term) + "» · WhatsApp " + citations(m.whatsapp) + " · Messenger " + citations(m.mezzenger)
+      );
+  }
   for (const [n, e] of result.episodes.entries()) {
     const title =
       e.sources.length > 1

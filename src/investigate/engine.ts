@@ -436,6 +436,20 @@ export async function investigate(input: Input, call: Call, options: Options = {
         ? [{ reference, indices }]
         : []
     );
+    // A concordance of the user's own labels across otherwise separate
+    // results. Do not rank, expand, link identities or merge on this basis.
+    const shared_mentions = searchPlan.focus.flatMap((term, n) => {
+      if (code.test(term) || term.length < 3) return [];
+      const indices = (source: Source) =>
+        timeline.flatMap((item, i) =>
+          item.source === source && !item.anchor_id && !item.chat_kind && focus[n](body(item)) ? [i] : []
+        );
+      const whatsapp = indices("whatsapp");
+      const mezzenger = indices("mezzenger");
+      if (!whatsapp.length || !mezzenger.length) return [];
+      if (episodes.some((e) => [...whatsapp, ...mezzenger].every((i) => e.indices.includes(i)))) return [];
+      return [{ term, whatsapp, mezzenger }];
+    });
     const coverage = collected.map((c) => ({
       source: c.source,
       calls: c.calls,
@@ -461,6 +475,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
       people,
       confirmed_links,
       shared_references,
+      shared_mentions,
       contradictions: changes,
       coverage,
       calls: coverage.reduce((n, c) => n + c.calls, 0),

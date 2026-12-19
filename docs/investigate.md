@@ -81,6 +81,8 @@ Keep these pairs current when replacing an archive or relinking an account. No p
 
 `episodes` are ordered by relevance. Each lists zero-based `indices` into the chronological `timeline`, `sources`, the first and last cited timestamps and the reasons for association. `context_indices` identify neighbours or later replies attached only to their own visible anchor. These neighbours cannot establish a connection. `assessment` is one of `no_evidence`, `separate_evidence` or `possible_connection`. Inspect the primary messages before treating an episode as one event. Associations are hypotheses and never establish identity.
 
+When a label or quoted phrase from the question occurs across separate results, `shared_mentions` lists its exact occurrences by platform as zero-based timeline indices. These word matches do not establish that the messages concern the same person, location or event. They never affect ranking or trigger another search.
+
 The search gives priority to quoted phrases, place names and other terms from the question. A page dominated by documents or OCR can trigger one older WhatsApp page for that term within the same call budget. At most 64 admitted primary candidates per source enter cross-source ranking before the result cap. Shared references can span up to 45 days, substantial overlap up to a week and ordinary topical matches up to two days. Every pair of primary messages in an episode must qualify. A single shared name, date or price is insufficient. Repeated templates can still look related, and a conversation that changes language or subject may remain split.
 
 ## Group results
