@@ -1,3 +1,4 @@
+import { questionSignals } from "./question-signals.js";
 import { organize } from "./episodes.js";
 import { requireTimeZone, serverTimeZone } from "../schedule-time.js";
 import { z } from "zod";
@@ -18,7 +19,7 @@ import {
   body,
   contradictions,
 } from "./evidence.js";
-import { clues, code, plan, relevance } from "./plan.js";
+import { clues, code, plan, relevance, conceptGroups } from "./plan.js";
 
 const platforms = ["whatsapp", "mezzenger"] as const;
 const bound = z.union([z.iso.date(), instant]);
@@ -51,7 +52,7 @@ export const schema = z.strictObject({
   timeout_ms: z.number().int().min(50).max(60000).optional(),
 });
 export type Input = z.input<typeof schema>;
-export type Call = (source: Source, name: string, args: Row, signal: AbortSignal) => Promise<Row>;
+export type Call = (source: Source, name: string, args: Row, signal: AbortSignal, deadline: number) => Promise<Row>;
 
 // Trusted, local configuration. Never part of MCP or CLI input.
 export const linksSchema = z
@@ -63,7 +64,13 @@ export const linksSchema = z
   )
   .max(5000)
   .refine((pairs) => platforms.every((s) => new Set(pairs.map((p) => p[s])).size === pairs.length));
-type Options = { account?: string; links?: z.infer<typeof linksSchema>; signal?: AbortSignal };
+type Options = {
+  concepts?: Source[];
+  guard?: () => boolean;
+  account?: string;
+  links?: z.infer<typeof linksSchema>;
+  signal?: AbortSignal;
+};
 type Person = { status: "resolved" | "not_found" | "ambiguous" | "unavailable" | "restricted"; chat_id?: string };
 
 export class SourceError extends Error {
@@ -138,6 +145,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
   const account = identifier.optional().parse(options.account);
   if (links.length && !account) throw new Error("Links require a pinned account");
   const searchPlan = plan(request.query, request.person);
+  const groups = !searchPlan.exact && options.concepts?.length ? conceptGroups(request.query) : [];
   const exact = searchPlan.exact ? literalMatcher(searchPlan.originals[0]!) : undefined;
   const start = performance.now();
   const timeout = request.timeout_ms ?? 15000;
@@ -145,6 +153,13 @@ export async function investigate(input: Input, call: Call, options: Options = {
   const timer = setTimeout(() => controller.abort(), timeout);
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 
+  function authorized() {
+    try {
+      return !options.guard || options.guard();
+    } catch {
+      return false;
+    }
+  }
   async function collect(source: Source, index: number) {
     // Fair shares keep one fast source from consuming the other source's budget.
     const cap = Math.floor(budget / sources.length) + (index < budget % sources.length ? 1 : 0);
@@ -152,6 +167,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
     const issues = new Set<string>();
     const evidence = new Map<string, Evidence>();
     const ranks = new Map<Evidence, number>();
+    const localRank = new Map<string, number>();
     const admitted = new Set<string>();
     const denied = new Set<string>();
     let person: Person | undefined;
@@ -161,6 +177,13 @@ export async function investigate(input: Input, call: Call, options: Options = {
     const wa = source === "whatsapp";
     async function ask(name: "search" | "find_contact", args: Row) {
       if (stopped) return;
+      if (wa && !authorized()) {
+        stopped = true;
+        issues.add("account_mismatch");
+        evidence.clear();
+        person = undefined;
+        return;
+      }
       if (signal.aborted || performance.now() - start >= timeout) {
         issues.add(options.signal?.aborted ? "cancelled" : "timeout");
         return;
@@ -179,9 +202,21 @@ export async function investigate(input: Input, call: Call, options: Options = {
         signal.addEventListener("abort", abort, { once: true });
       });
       try {
-        const result = await Promise.race([call(source, name, args, signal), cancelled]);
+        const result = await Promise.race([call(source, name, args, signal, start + timeout), cancelled]);
+        if (performance.now() - start >= timeout) {
+          issues.add("timeout");
+          stopped = true;
+          return;
+        }
         if (!isRow(result) || result.error || result.isError) throw new SourceError("backend_error");
         if (wa) {
+          if (!authorized()) {
+            stopped = true;
+            issues.add("account_mismatch");
+            evidence.clear();
+            person = undefined;
+            return;
+          }
           if (
             !identifier.safeParse(result.account_id).success ||
             (scope.account && scope.account !== result.account_id)
@@ -217,7 +252,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
         return result;
       } catch (error) {
         issues.add(
-          signal.aborted
+          signal.aborted || performance.now() - start >= timeout
             ? options.signal?.aborted
               ? "cancelled"
               : "timeout"
@@ -233,16 +268,18 @@ export async function investigate(input: Input, call: Call, options: Options = {
 
     const searched = new Set<string>();
     async function search(term: string, match: Evidence["match"], onlyChat?: string, before?: string): Promise<void> {
+      const concept = match === "concept";
       const secondary = match === "clue" || match === "translation";
       const folded = foldText(term);
-      if (!before && searched.has(folded)) return;
+      if (!concept && !before && searched.has(folded)) return;
       searched.add(folded);
       // A focused label can have many incidental mentions in one thread.
-      const window = searchPlan.focus.includes(term) || match === "keyword" ? 50 : 25;
+      const window = concept || searchPlan.focus.includes(term) || match === "keyword" ? 50 : 25;
       const result = await ask("search", {
         query: term,
         match: match === "query" && !searchPlan.exact ? "auto" : "words",
-        include_context: !secondary,
+        include_context: !secondary && !concept,
+        ...(concept ? { concepts: groups } : {}),
         full_text: true,
         limit: window,
         ...(before ? { before } : {}),
@@ -283,17 +320,18 @@ export async function investigate(input: Input, call: Call, options: Options = {
         // A substring of a different reference cannot connect conversations.
         if (match === "clue" && code.test(term) && !clues(body(item)).includes(term)) continue;
         const key = keyOf(item);
+        if (concept) localRank.set(key, rank);
         const previous = evidence.get(key);
         if (!previous || previous.anchor_id) {
           evidence.set(key, item);
           ranks.set(item, rank);
         }
-        if (!secondary && !item.chat_kind) {
+        if (!concept && !secondary && !item.chat_kind) {
           admitted.add(item.chat_id);
           anchors.set(key, item);
         }
       }
-      if (secondary) return;
+      if (secondary || concept) return;
       // A repeated footer can fill the page. Follow at most one cursor
       // belonging to an admitted hit, under the same source and call cap.
       if (
@@ -362,10 +400,27 @@ export async function investigate(input: Input, call: Call, options: Options = {
       if (person.status !== "resolved") issues.add("person_" + person.status);
     }
     for (const term of searchPlan.originals.slice(1)) await search(term, "keyword");
+    // A native, strictly filtered lexical pass is independent of the broad
+    // keyword admission set. Never let it seed a translation or clue.
+    if (
+      !stopped &&
+      calls < cap &&
+      groups.length &&
+      options.concepts?.includes(source) &&
+      (!wa || (account && scope.account === account)) &&
+      !signal.aborted
+    )
+      await search(request.query, "concept");
     if (admitted.size && !searchPlan.exact) {
       const follow = new Map<string, string>();
       for (const hit of evidence.values()) {
-        if (hit.chat_kind || hit.anchor_id || (request.person && hit.chat_id !== person?.chat_id)) continue;
+        if (
+          hit.match === "concept" ||
+          hit.chat_kind ||
+          hit.anchor_id ||
+          (request.person && hit.chat_id !== person?.chat_id)
+        )
+          continue;
         for (const clue of clues(body(hit)))
           if (!searched.has(foldText(clue)) && !follow.has(clue)) follow.set(clue, hit.chat_id);
         if (follow.size >= 2) break;
@@ -378,12 +433,18 @@ export async function investigate(input: Input, call: Call, options: Options = {
         await search(clue, "clue", code.test(clue) && !request.person ? undefined : chat);
       for (const term of searchPlan.translated) await search(term, "translation");
     }
-    return { source, calls, issues, person, modes: [...modes], ranks, evidence: [...evidence.values()] };
+    return { source, calls, issues, person, modes: [...modes], ranks, localRank, evidence: [...evidence.values()] };
   }
 
   try {
     const collected = await Promise.all(sources.map(collect));
     const issues = new Set<string>();
+    const wa = collected.find((c) => c.source === "whatsapp");
+    if (wa && options.guard && (!authorized() || wa.issues.has("account_mismatch") || wa.issues.has("backend_error"))) {
+      wa.evidence = [];
+      wa.person = undefined;
+      if (!wa.issues.has("backend_error")) wa.issues.add("account_mismatch");
+    }
     const people = collected.flatMap((c) => (c.person ? [{ source: c.source, ...c.person }] : []));
     const resolved = people.filter((p) => p.status === "resolved");
     const linked = links.find((pair) => resolved.length && resolved.every((p) => pair[p.source] === p.chat_id));
@@ -394,6 +455,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
         foldText(request.query)
       );
     const focus = searchPlan.focus.map((term) => literalMatcher(term));
+    const intent = questionSignals(request.query, searchPlan.originals.slice(1));
     const ranked = collected
       .flatMap((c) => {
         const target = c.person?.chat_id ?? (c.person?.status === "not_found" ? linked?.[c.source] : undefined);
@@ -417,8 +479,18 @@ export async function investigate(input: Input, call: Call, options: Options = {
             (n, t) => n + Math.min(5, Math.log2((total + 1) / (df.get(t) ?? 1))),
             0
           );
+          const density =
+            matches[index].size && !mediaOnly
+              ? Math.min(7, 9 * Math.sqrt((matches[index].size * 10) / Math.max(1, text.length)))
+              : 0;
+          const rank = c.localRank.get(keyOf(item));
+          const native = rank === undefined ? 0 : 9 / (1 + rank / 4);
           const score =
-            { query: 4, keyword: 3, clue: 3, translation: 3, context: 0, later: 2 }[item.match] +
+            intent(item, matches[index].size) +
+            native +
+            density -
+            (text.length > 400 ? Math.min(11, text.length / 75) : 0) +
+            { query: 4, concept: 3, keyword: 3, clue: 3, translation: 3, context: 0, later: 2 }[item.match] +
             Math.min(5, matches[index].size) * 5 +
             Math.min(weight, 18) -
             (mediaOnly && !wantsMedia ? 9 : 0) +

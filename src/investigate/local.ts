@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
 import { readDaemon } from "../daemon.js";
+import { searchDirect, verifyOwner } from "./direct.js";
 import { archive } from "./archive.js";
 import { identifier, isRow, type Source } from "./evidence.js";
 import { investigate, linksSchema, SourceError, type Call, type Input } from "./engine.js";
@@ -100,7 +101,13 @@ export async function local(input: Input, signal?: AbortSignal) {
     return client;
   }
   // One sequential stream per backend per investigation. Never expose a proxy.
-  const call: Call = async (source, name, args, abort) => {
+  const concepts: Source[] = [];
+  const pin = process.env.INVESTIGATE_WAZAP_OWNER_SHA256;
+  if (account && pin) concepts.push("whatsapp");
+  if (readOnly && process.env.INVESTIGATE_MEZZENGER_CONCEPTS === "1") concepts.push("mezzenger");
+  const root = process.env.WAZAP_DATA_DIR ?? join(homedir(), ".wazap");
+  const guard = pin ? () => !!account && verifyOwner(root, account, pin) : undefined;
+  const call: Call = async (source, name, args, abort, deadline) => {
     if (name !== "search" && name !== "find_contact") throw new SourceError("backend_error");
     const client = clients.get(source) ?? (await connect(source, abort));
     abort.throwIfAborted();
@@ -112,13 +119,26 @@ export async function local(input: Input, signal?: AbortSignal) {
         : !readOnly && !process.env.INVESTIGATE_MEZZENGER_EMBED_URL)
     )
       args.match = "words";
+    if (args.concepts && source === "whatsapp") {
+      if (!pin || !account || args.account_id !== account) throw new SourceError("backend_error");
+      return searchDirect(
+        root,
+        account,
+        pin,
+        args.concepts as string[][],
+        args.since ? Date.parse(String(args.since)) : 0,
+        args.until ? Date.parse(String(args.until)) : Number.MAX_SAFE_INTEGER,
+        abort,
+        Math.min(deadline, performance.now() + 1500)
+      );
+    }
     const response = await client.callTool({ name, arguments: args }, undefined, { signal: abort });
     if (response.isError) throw new SourceError("backend_error");
     if (!isRow(response.structuredContent)) throw new SourceError("structured_required");
     return response.structuredContent;
   };
   try {
-    return await investigate(input, call, { account, links: config?.pairs, signal });
+    return await investigate(input, call, { account, links: config?.pairs, signal, concepts, guard });
   } finally {
     await http?.terminateSession().catch(() => {});
     await Promise.allSettled([...clients.values()].map((client) => client.close()));

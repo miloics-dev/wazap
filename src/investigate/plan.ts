@@ -109,6 +109,9 @@ export function plan(query: string, person?: string) {
           /^(?:a |mi-|said |told |hat )/i.test(query.slice(term.length).trimStart()))
     );
   const topics = keywords.filter((term) => term !== name);
+  // A number introducing a choice is not a discriminative term. Save
+  // a probe for the object of the request, in the same source.
+  const choice = /\b(?:care dintre|which of)\b/u.test(foldText(query));
   const generic =
     /^(?:accept|cerere|ajuns|trimis|cautare|dau|gasit|transport|caine|confirmat|primit|incepe|aduc|luna|saptamana|numar|scos|promis|ora|cursa|program|plecare|lasat|plecam|plata|lire)$/u;
   const priority = (t: string) => Number(generic.test(foldText(family(t)?.[0] ?? t)));
@@ -136,11 +139,11 @@ export function plan(query: string, person?: string) {
         topics[0],
         keywords.filter((t) => !platform.includes(t)).at(-1),
         keywords[0],
-        ...topics,
+        ...topics.filter((t) => !choice || !/^(doi|doua|trei|four|two|three)$/u.test(foldText(t))),
         ...(!person && name && keywords.includes(name) ? [name] : []),
       ].filter((term): term is string => !!term && (term !== person || term === query))
     ),
-  ].slice(0, 7);
+  ].slice(0, choice ? 6 : 7);
   const used = new Set(originals.map(foldText));
   // For a long question, concrete nouns are more useful follow-ups than
   // common action verbs or the first name inferred from the opening word.
@@ -150,9 +153,10 @@ export function plan(query: string, person?: string) {
     .map(family)
     .filter((forms) => forms !== undefined)
     .map(([first, second, third, ...others]) =>
-      [second!, third!, first!, ...others].filter((form) => !used.has(foldText(form)))
+      [second, third, first, ...others].filter((form): form is string => !!form && !used.has(foldText(form)))
     );
   const translated = new Set<string>();
+  if (choice && /\b(?:poza|foto|fotografie)\b/u.test(foldText(query))) translated.add("picture");
   for (const word of keywords) {
     if (/^\p{Ll}{3,}-(?:ul|ului|urile|urilor)$/u.test(word)) translated.add(word.split("-")[0]);
   }
@@ -180,11 +184,65 @@ export function clues(text: string) {
   return [ref, name].filter((term): term is string => !!term);
 }
 
+// A bounded, single lexical pass for local readers which enforce unconditional
+// tag exclusions in one snapshot. Never derive tokens from source material.
+export function conceptGroups(query: string) {
+  const clean = query.replace(/(\d)\.(?=\d{3}\b)/gu, "$1").replace(/\S*(?:@|https?:|www\.)\S*/giu, " ");
+  const tokens = keywordsFor(clean);
+  const normalized = foldText(clean);
+  if (/\brepros\w*\b/u.test(normalized)) tokens.push("repros");
+  if (/\b(?:fac eu|face ea|face el|roluri)\b/u.test(normalized)) tokens.push("doing");
+  if (
+    /\b(?:trei|doi|doua|patru|cinci) (?:caini|animale|dogs)\b/u.test(normalized) &&
+    !/\b(?:dintre|care din)\b/u.test(normalized)
+  ) {
+    const numbers = new Map([
+      ["trei", "3"],
+      ["doi", "2"],
+      ["doua", "2"],
+      ["patru", "4"],
+      ["cinci", "5"],
+    ]);
+    for (const word of normalized.split(/\s+/u)) if (numbers.has(word)) tokens.push(numbers.get(word)!);
+  }
+
+  if (/\b(?:cursa|curse|transport)\b/u.test(normalized) && /\b(?:cat de des|frecventa)\b/u.test(normalized))
+    tokens.push("lunar");
+  if (/\b(?:o |prima )?mie (?:de )?(?:euro|lei|lire)\b/u.test(foldText(clean))) tokens.push("1000");
+
+  for (const key of terms(clean))
+    if (
+      /^(?:decembrie|iunie|aprilie|ianuarie|martie|februarie|august|octombrie|noiembrie|septembrie|iulie|inainte|bro|nou)$/u.test(
+        foldText(key)
+      )
+    )
+      tokens.push(key);
+  const groups: string[][] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    const bare = token.replace(/-(?:ul|ului|urile|urilor)$/iu, "");
+    const word = foldText(bare);
+    if (seen.has(word)) continue;
+    const forms = [word, ...(family(bare) ?? []).map(foldText)];
+    if (word === "mie" && tokens.includes("1000")) forms.push("1000");
+    if (title.test(bare)) forms.push(nameBase(bare), word + "s");
+    const part = [...new Set(forms)].filter((x) => /^[\p{L}\p{N}]{1,40}$/u.test(x) && !seen.has(x)).slice(0, 16);
+    if (part.length) groups.push(part);
+    for (const f of part) seen.add(f);
+    if (groups.length === 18) break;
+  }
+  return groups;
+}
+
 // Score independent details. Frequent matches (a signature, a widely
 // mentioned name) should not crowd out the other half of a question.
 export function relevance(query: string) {
   const keys = keywordsFor(query.replace(/(\d)\.(?=\d{3}\b)/gu, "$1"));
   const wanted = new Set<string | string[]>();
+  const extra = new Map<string, string>();
+  for (const [first, ...rest] of conceptGroups(query)) {
+    for (const word of [first, ...rest]) extra.set(word, first);
+  }
   // A case ending or a missing apostrophe can change the spelling of a
   // requested name. Use variants only for scoring, never identity resolution.
   const inflected = new Map<string, string>();
@@ -201,12 +259,14 @@ export function relevance(query: string) {
   const short = keys.some((t) => t.length === 2);
   return (text: string) => {
     const matches = new Set<string | string[]>();
-    const tokens = terms(text);
+    const tokens = terms(text.replace(/-(?:o|l|le|i)\b/gu, " "));
+    for (const n of text.match(/\b\d{1,2}\b/gu) ?? []) if (extra.has(n)) tokens.push(n);
     if (short) tokens.push(...(text.match(/(?<![\p{L}\p{N}])\p{L}{2}(?![\p{L}\p{N}])/gu) ?? []));
     for (const t of tokens) {
       const word = t.replace(/-(?:ul|ului|urile|urilor)$/iu, "");
       const k = family(word) ?? inflected.get(foldText(word)) ?? foldText(word);
       if (wanted.has(k)) matches.add(k);
+      else if (extra.has(foldText(word))) matches.add(extra.get(foldText(word))!);
     }
     return matches;
   };

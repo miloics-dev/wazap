@@ -1,3 +1,4 @@
+import { relatedDetails } from "./related.js";
 import { eventLinks } from "./event-links.js";
 import { eventDetails, repeatedAddress } from "./event-details.js";
 import { foldText } from "../db/fold.js";
@@ -45,8 +46,10 @@ function anchorKey(item: Evidence) {
 export function organize(ranked: Hit[], query: string, links: Pair[], limit: number) {
   const { words: topics, refs: requested } = concepts(query);
   const linksInText = eventLinks(query);
+  const relatedPair = relatedDetails(query);
   const related = relevance(query);
-  const detailed = related(query).size >= 3;
+  const depth = related(query).size;
+  const detailed = depth >= 3;
   const details = new Map<Evidence, ReturnType<typeof related>>();
   function relevant(item: Evidence) {
     if (!details.has(item)) details.set(item, related(body(item)));
@@ -112,6 +115,8 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
       new Set([...relevant(a), ...relevant(b)]).size < 2
     )
       return;
+    const contextual = relatedPair(a, b, delta);
+    if (contextual) return contextual;
     const association = linksInText(a, b, delta);
     if (association === false) return sameCode ? "shared_reference" : undefined;
     if (association) return association;
@@ -127,9 +132,15 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     // Generic word overlap cannot substitute a third subject into a
     // comparison of two named ones. A lone topic and unrelated shared words
     // (for example a form heading) are weak evidence on a detailed query.
-    if (detailed && a.source !== b.source && !linked && !subjects.some((t) => x.raw.has(t) && y.raw.has(t))) {
-      if (new Set(subjects).size >= 2 && subjects.some((t) => x.raw.has(t) || y.raw.has(t))) return;
-      if ([...relevant(a)].filter((t) => relevant(b).has(t)).length < 2) return;
+    if (detailed && a.source !== b.source && !linked) {
+      const both = subjects.filter((t) => x.raw.has(t) && y.raw.has(t));
+      const requestedName = subjects.some(
+        (t) => t.length >= 4 && t !== foldText(query.split(/\s+/u)[0]) && !/^(whatsapp|messenger)$/u.test(t)
+      );
+      const overlap = [...relevant(a)].filter((t) => relevant(b).has(t)).length;
+      // In an unlinked chat even two broad topics can be boilerplate.
+      // Prefer a missed association to joining messages about other people.
+      if (!both.some((t) => t.length >= 4) && (overlap < (depth >= 4 ? 3 : 2) || requestedName)) return;
     }
     const shared = [...x.words].filter(
       (w) =>
@@ -183,9 +194,14 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
               a.score +
               b.score +
               bonus(why) +
+              (relatedPair(a.item, b.item, Math.abs(Date.parse(a.item.timestamp) - Date.parse(b.item.timestamp)))
+                ? 30
+                : 0) -
+              (a.item.text && a.item.text === b.item.text && a.item.text.length > 140 ? 38 : 0) +
               // Prefer near-simultaneous corroboration over a later copy
               // when the underlying evidence is otherwise comparable.
-              3 / (1 + Math.abs(Date.parse(a.item.timestamp) - Date.parse(b.item.timestamp)) / hour) +
+              (why === "named_roster" ? 14 : 3) /
+                (1 + Math.abs(Date.parse(a.item.timestamp) - Date.parse(b.item.timestamp)) / hour) +
               (why !== "shared_reference" && matchingReference(describe(a.item), describe(b.item)) ? 12 : 0),
           });
       }
@@ -195,10 +211,16 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   );
   const chosen = new Map<string, Evidence>();
   const counts = new Map<string, number>();
-  function add(item: Evidence) {
+  const repeated = new Set<string>();
+  function add(item: Evidence, pair = false) {
     const key = keyOf(item),
       bucket = JSON.stringify([item.source, item.chat_id]);
     if (chosen.has(key) || chosen.size >= limit) return;
+    const copy = JSON.stringify([bucket, item.text]);
+    if (item.text && !item.anchor_id && !item.doc_text && !item.ocr_text && !item.transcript && !item.map_text) {
+      if (repeated.has(copy) && !pair) return;
+      repeated.add(copy);
+    }
     const n = counts.get(bucket) ?? 0;
     if (multiple && n >= Math.max(3, Math.ceil(limit / 2))) return;
     chosen.set(key, item);
@@ -210,8 +232,8 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   const units: Evidence[][] = [];
   for (const { a, b } of pairs) {
     if (chosen.has(keyOf(a.item)) || chosen.has(keyOf(b.item))) continue;
-    add(a.item);
-    add(b.item);
+    add(a.item, true);
+    add(b.item, true);
     units.push([a.item, b.item]);
     if (chosen.size + 2 > Math.floor(limit / 2)) break;
   }
@@ -248,8 +270,13 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   // episodes. Neighbours are attached only after all primary decisions.
   const groups: Evidence[][] = [];
   for (const item of selected.slice(units.length * 2)) if (!item.anchor_id) units.push([item]);
+  const comparison = (items: Evidence[]) =>
+    items.length === 2 &&
+    relatedPair(items[0], items[1], Math.abs(Date.parse(items[0].timestamp) - Date.parse(items[1].timestamp)));
   for (const unit of units) {
-    const group = groups.find((g) => unit.every((item) => g.every((other) => reason(item, other))));
+    const group = comparison(unit)
+      ? undefined
+      : groups.find((g) => !comparison(g) && unit.every((item) => g.every((other) => reason(item, other))));
     if (group) group.push(...unit);
     else groups.push(unit);
   }
@@ -259,18 +286,22 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     const indices = timeline.flatMap((item, i) => (keys.has(anchorKey(item)) ? [i] : []));
     const sources = [...new Set(group.map((item) => item.source))];
     const reasons = [...new Set(group.slice(1).map((item) => reason(group[0], item)!))];
+    const comparisonReason = comparison(group);
     return {
       indices,
       sources,
       reasons,
       context_indices: indices.filter((i) => timeline[i].anchor_id),
-      association: reasons.includes("repeated_address")
-        ? "shared_location"
-        : sources.length > 1
-          ? "possible_cross_source"
-          : group.length > 1
-            ? "possible"
-            : "single",
+      association:
+        comparisonReason && comparisonReason === reasons[0]
+          ? "related_details"
+          : reasons.includes("repeated_address")
+            ? "shared_location"
+            : sources.length > 1
+              ? "possible_cross_source"
+              : group.length > 1
+                ? "possible"
+                : "single",
       from: timeline[indices[0]].timestamp,
       until: timeline[indices.at(-1)!].timestamp,
     };

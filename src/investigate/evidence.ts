@@ -52,7 +52,7 @@ export type Evidence = Partial<Record<Field, string>> & {
   message_id: string;
   timestamp: string;
   from_me?: boolean;
-  match: "query" | "keyword" | "translation" | "clue" | "context" | "later";
+  match: "query" | "concept" | "keyword" | "translation" | "clue" | "context" | "later";
   anchor_id?: string;
   truncated?: true;
 };

@@ -164,6 +164,19 @@ export function eventLinks(query: string) {
     if (delta > 14 * day) return;
     // Unnamed expenses and result updates cannot establish a relationship
     // when the question names a subject absent from the supporting texts.
+    // Two independently named correspondents can ask different sides of
+    // the same expense question. Check both roles and the payment action.
+    if (
+      delta <= hour &&
+      train.test(q.text) &&
+      expense.test(q.text) &&
+      a.from_me === false &&
+      b.from_me === false &&
+      [a, b].every((i) => terms(i.chat_name ?? "").some((t) => q.words.has(foldText(t)))) &&
+      [x, y].every((p) => p.clauses.some((s) => train.test(s) && expense.test(s))) &&
+      [x, y].some((p) => /\b(?:reimburse\w*|refund\w*|decont\w*)\b/u.test(p.text))
+    )
+      return "travel_expense";
     const subjectMatches = q.labels.size === 0 || named.length > 0;
     const competing = x.labels.size > 0 && y.labels.size > 0 && !shared.length;
     if (

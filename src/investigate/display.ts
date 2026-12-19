@@ -12,6 +12,23 @@ const reasons = {
   test_followup: "rezultatul retestării și solicitarea unei explicații",
   requested_photo: "același nume în cererea de fotografie și căutarea testului",
   departure_issue: "același motiv de amânare pentru același nume",
+  vehicle_drop: "intenția de a lăsa un vehicul și confirmarea ulterioară, obiectul este subînțeles",
+  role_split: "posibilă preluare și împărțire a responsabilităților",
+  regular_trip: "frecvență propusă și posibilă schimbare de colaborare",
+  post_response: "menționare publică și reproș apropiat în timp, destinatar neconfirmat",
+  company_registration: "deschidere și înregistrare în aceeași țară, firma nu e identificată complet",
+  dispatch_counts: "totalul corespunde numeric, lotul trebuie verificat",
+  delivery_terms: "întrebare și condiții pentru livrare, posibil în situații diferite",
+  clarification: "nelămurire și întrebare apropiate în timp, cu același prenume",
+  approval_question: "întrebare despre acte și aprobare în așteptare, verifică dosarul",
+  alternative_trip: "căutarea unui transport și propunerea unei alternative, traseu neconfirmat",
+  itemized_cost: "tarif și poziție în calcul, beneficiarul trebuie verificat",
+  work_schedule: "observații diferite despre programul de lucru",
+  reached_contact: "încercarea de contact și răspunsul ulterior",
+  kennel_wait: "ședere înainte de plecare, verifică dacă este aceeași cursă",
+  collection_count: "număr și nume compatibile, verifică lista",
+  roster_change: "număr anunțat și posibilă actualizare a listei",
+  date_acceptance: "aceeași zi din lună, verifică luna și grupul vizat",
   named_handoff: "același nume complet apare în legătură cu preluarea",
   return_schedule: "deplasarea și programul întoarcerii menționează același loc",
   handoff_plan: "primirea și schimbul menționează același nume",
@@ -88,13 +105,15 @@ export function display(result: Awaited<ReturnType<typeof investigate>>) {
   }
   for (const [n, e] of result.episodes.entries()) {
     const title =
-      e.association === "shared_location"
-        ? "Adresă repetată"
-        : e.sources.length > 1
-          ? "Posibil episod comun"
-          : e.association === "single"
-            ? "Rezultat separat"
-            : "Posibil episod";
+      e.association === "related_details"
+        ? "Detalii de comparat"
+        : e.association === "shared_location"
+          ? "Adresă repetată"
+          : e.sources.length > 1
+            ? "Posibil episod comun"
+            : e.association === "single"
+              ? "Rezultat separat"
+              : "Posibil episod";
     lines.push(
       "",
       String(n + 1) + ". " + title + (e.reasons.length ? " · " + e.reasons.map((r) => reasons[r]).join(", ") : "")
