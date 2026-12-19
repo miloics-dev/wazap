@@ -3,6 +3,20 @@ import type { Source } from "./evidence.js";
 
 const platforms: Record<Source, string> = { whatsapp: "WhatsApp", mezzenger: "Messenger" };
 const reasons = {
+  pickup_destination: "preluarea și destinația au repere și cod poștal comune",
+  forwarded_contact: "aceeași fișă de contact primită și apoi trimisă",
+  named_roster: "mai multe nume cerute apar împreună",
+  roster_result: "un nume din listă apare și lângă rezultatul testului",
+  scheduled_destination: "același nume în program și în fișa de adresă",
+  travel_expense: "cereri apropiate despre plata trenului",
+  test_followup: "rezultatul retestării și solicitarea unei explicații",
+  requested_photo: "același nume în cererea de fotografie și căutarea testului",
+  departure_issue: "același motiv de amânare pentru același nume",
+  named_handoff: "același nume complet apare în legătură cu preluarea",
+  return_schedule: "deplasarea și programul întoarcerii menționează același loc",
+  handoff_plan: "primirea și schimbul menționează același nume",
+  delivery_schedule: "estimarea și discuția despre predare menționează același nume",
+  fee_followup: "mesaje despre restituirea taxei pentru același nume",
   date_options: "aceleași variante de dată în ambele mesaje",
   incident_detail: "semnalarea unei probleme și explicația apropiată în timp",
   repeated_address: "aceeași adresă poștală, posibil în situații diferite",

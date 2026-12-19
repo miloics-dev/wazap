@@ -1,7 +1,8 @@
 import { inflectionForms, isFirstName } from "../db/names.js";
 import { foldText } from "../db/fold.js";
-
-import { family } from "../search-vocabulary.js";
+import { QUERY_STOPWORDS } from "../db/vectors.js";
+import { family as contactFamily } from "../search-vocabulary.js";
+import { recallFamily as family } from "./vocabulary.js";
 
 const ignore = new Set(
   "aia ala cui intamplat cuvantul expresia mesajul mesajele discutii discutia discutam vorba s-a mi-au ziua aceea dintr-o odata parca atunci mi-a mi-ai mi-ati ti-a intr-o despre zis zicea zisese spunea scris spusese scria amintesti amintesc aminte conversatia vorbit discutat caut stii facut trebuia vreau gasesti care cand cum unde cat cine despre zis spus fost este era sunt lui cea cele din am avut pentru intr mai sau prin ce pana aici unde asta ceva ala mi te rog cauta gaseste stii putea poti ultimele what when where why who did tell said told the and was about with have for that from find search please were how which this you your der die das wann wer hat mit und von wie pour les une est que quand".split(
@@ -40,6 +41,44 @@ export function dateOptions(query: string) {
   return dates.length >= 2 && dates.length <= 4 ? dates : [];
 }
 
+// Distinguish question framing from the details the user is trying to recall.
+// Keep the full question as the first search even if there are no useful terms.
+const framing = new Set(
+  "cineva altcineva cumva unul una ambele prima primele ultimele doua apoi aici acolo alte acele acelasi aceeasi eram aveam avea avem erau erai vorbeam spuneam spuneau scriam explicam explicasem intrebam intrebat intrebau aparut aparea discutie discutia discutiile discutam discutiilor mesajele legatura dintre minte aminteam amintesc reusit putea propunea incercat deja faptul vorbit s-a tot mai iar dupa doar chiar despre astea atat urma inca spune scrie scris face facut ziceam trebuia candva carei pe atunci nevoie ceva prin pare legat refera referea vazut referit zile inceput inceputul sfarsit sfarsitul mijlocul ianuarie februarie martie aprilie iunie iulie august septembrie octombrie noiembrie decembrie imi iti isi ati cati cate abia era n-am m-am mi-a m-au i-am l-au s-au m-a pot fac vad ies noi are ale lor voia vorbea voiam unde spun lui cea cei ceilalti iesit intre discutii facuse acea cel ala semnalat reprosat spusesem".split(
+    " "
+  )
+);
+function useful(word: string) {
+  const t = foldText(word);
+  return !framing.has(t) && !QUERY_STOPWORDS.has(t);
+}
+function keywordsFor(text: string) {
+  const raw = terms(text);
+  // Short initials and abbreviations can carry the only distinctive detail.
+  const short = text.match(/(?<![\p{L}\p{N}])\p{Lu}\p{L}(?![\p{L}\p{N}])/gu) ?? [];
+  const alternatives = /\b(?:sau|ori|versus|vs|intre|or)\b/u.test(foldText(text));
+  const month =
+    /^(?:ianuarie|februarie|martie|aprilie|mai|iunie|iulie|august|septembrie|octombrie|noiembrie|decembrie)$/u;
+  // A single platform can be the topic, e.g. a group or account setup.
+  const scoped =
+    /\b(?:pe|din|on|in|via) (?:whatsapp|messenger)\b/iu.test(text) &&
+    ((text.match(/\b(?:whatsapp|messenger)\b/giu)?.length ?? 0) > 1 ||
+      !/\b(?:grup|cont|cod|aplicati\w*|apel|chat|mesaje|grupuri|conect\w*|group|account|call|message|urmar\w*)\b/u.test(
+        foldText(text)
+      ));
+  return [...new Set([...raw, ...short])].filter(
+    (w) =>
+      (useful(w) || (alternatives && month.test(foldText(w)))) &&
+      !(scoped && /^(?:whatsapp|messenger)$/iu.test(w)) &&
+      !/^0+$/u.test(w)
+  );
+}
+function nameBase(t: string) {
+  const lower = foldText(t);
+  return inflectionForms(lower).find(isFirstName) ?? lower;
+}
+const label = (t: string) => /^\p{Lu}/u.test(t) || code.test(t) || /^\d{3,}$/u.test(t);
+
 export function plan(query: string, person?: string) {
   const quoted = /^(?:"([^"]+)"|“([^”]+)”|„([^“”]+)[“”]|«([^»]+)»)$/u.exec(query);
   if (quoted || /^(?:https?:\/\/\S+|\S+@\S+|(?=\S*\d)\S+)$/iu.test(query)) {
@@ -51,47 +90,79 @@ export function plan(query: string, person?: string) {
       exact: true,
     };
   }
-  const keywords = [...new Set(terms(query))];
+  const keywords = keywordsFor(query);
+  const platform: string[] = query.match(/\b(?:whatsapp|messenger)\b/giu) ?? [];
+  // Keep the contact guard independent of keyword filtering, new vocabulary
+  // and title case. Voice transcription frequently lowercases names.
+  const contactWords = [...new Set(terms(query))];
   const cue = /(?:^|\s)(?:zis|spus|zicea|spunea|scris|cu|lui|from|with|by)\s+(\p{L}{3,30})\b/iu.exec(query)?.[1];
   const name =
     person ??
-    keywords.find((term) => !family(term) && inflectionForms(foldText(term)).some(isFirstName)) ??
-    keywords.find((term) => term === cue && !family(term)) ??
-    keywords.find(
+    contactWords.find((term) => !contactFamily(term) && inflectionForms(foldText(term)).some(isFirstName)) ??
+    contactWords.find((term) => term === cue && !contactFamily(term)) ??
+    contactWords.find(
       (term) =>
         title.test(term) &&
-        !family(term) &&
+        !contactFamily(term) &&
         (!query.startsWith(term) ||
-          keywords.length === 1 ||
+          contactWords.length === 1 ||
           /^(?:a |mi-|said |told |hat )/i.test(query.slice(term.length).trimStart()))
     );
   const topics = keywords.filter((term) => term !== name);
+  const generic =
+    /^(?:accept|cerere|ajuns|trimis|cautare|dau|gasit|transport|caine|confirmat|primit|incepe|aduc|luna|saptamana|numar|scos|promis|ora|cursa|program|plecare|lasat|plecam|plata|lire)$/u;
+  const priority = (t: string) => Number(generic.test(foldText(family(t)?.[0] ?? t)));
   topics.sort(
     (a, b) =>
-      Number(code.test(b)) - Number(code.test(a)) || Number(!!family(b)) - Number(!!family(a)) || b.length - a.length
+      Number(code.test(b)) - Number(code.test(a)) ||
+      Number(!!family(b)) - Number(!!family(a)) ||
+      priority(a) - priority(b) ||
+      a.length - b.length
   );
   // Keep the user's quoted phrase, proper nouns (including place names
   // mistaken for people) and last keyword ahead of generic question words.
   const quotedPart = /["„“«]([^"“”»]{1,100})["“”»]/u.exec(query)?.[1]?.trim();
   const labels = [
     ...dateOptions(query),
-    ...keywords.filter((t) => t !== person && (/^\p{Lu}/u.test(t) || code.test(t))),
+
+    ...keywords.filter((t) => t !== person && label(t) && (!query.startsWith(t) || !family(t))),
   ];
   const originals = [
     ...new Set(
-      [query, quotedPart, ...labels, topics[0], keywords.at(-1), ...topics, ...(!person ? [name] : [])].filter(
-        (term): term is string => !!term && (term !== person || term === query)
-      )
+      [
+        query,
+        quotedPart,
+        ...labels,
+        topics[0],
+        keywords.filter((t) => !platform.includes(t)).at(-1),
+        keywords[0],
+        ...topics,
+        ...(!person && name && keywords.includes(name) ? [name] : []),
+      ].filter((term): term is string => !!term && (term !== person || term === query))
     ),
   ].slice(0, 7);
   const used = new Set(originals.map(foldText));
-  const alternatives = topics
+  // For a long question, concrete nouns are more useful follow-ups than
+  // common action verbs or the first name inferred from the opening word.
+  const order = (t: string) => priority(t) + Number(label(t));
+  const alternatives = [...topics]
+    .sort((a, b) => order(a) - order(b))
     .map(family)
     .filter((forms) => forms !== undefined)
     .map(([first, second, third, ...others]) =>
       [second!, third!, first!, ...others].filter((form) => !used.has(foldText(form)))
     );
   const translated = new Set<string>();
+  for (const word of keywords) {
+    if (/^\p{Ll}{3,}-(?:ul|ului|urile|urilor)$/u.test(word)) translated.add(word.split("-")[0]);
+  }
+  // Grouped prices and case-inflected names are secondary spellings,
+  // never new broad queries.
+  for (const n of query.match(/(?<![\d.])\d{1,3}(?:\.\d{3})+(?![\d.])/gu) ?? []) translated.add(n.replaceAll(".", ""));
+  for (const t of labels) {
+    const base = nameBase(t);
+    if (base !== foldText(t) && !used.has(base)) translated.add(base);
+  }
   for (let i = 0; i < 4; i++) for (const forms of alternatives) if (forms[i]) translated.add(forms[i]);
   const focus = originals.filter((term) => term === quotedPart || labels.includes(term));
   return { originals, translated: [...translated].slice(0, 4), focus, name, exact: false };
@@ -109,11 +180,34 @@ export function clues(text: string) {
   return [ref, name].filter((term): term is string => !!term);
 }
 
-// Count a concept once even when several synonyms occur together.
+// Score independent details. Frequent matches (a signature, a widely
+// mentioned name) should not crowd out the other half of a question.
 export function relevance(query: string) {
-  const concepts = [...new Set(terms(query).map((term) => family(term) ?? foldText(term)))];
+  const keys = keywordsFor(query.replace(/(\d)\.(?=\d{3}\b)/gu, "$1"));
+  const wanted = new Set<string | string[]>();
+  // A case ending or a missing apostrophe can change the spelling of a
+  // requested name. Use variants only for scoring, never identity resolution.
+  const inflected = new Map<string, string>();
+  for (const term of keys) {
+    const t = term.replace(/-(?:ul|ului|urile|urilor)$/iu, "");
+    const word = foldText(t);
+    const concept = family(t) ?? (label(t) ? nameBase(t) : word);
+    wanted.add(concept);
+    if (label(t) && typeof concept === "string") {
+      inflected.set(word, concept);
+      if (title.test(t) && t.length >= 4) inflected.set(word + "s", concept);
+    }
+  }
+  const short = keys.some((t) => t.length === 2);
   return (text: string) => {
-    const words = new Set(terms(text).map((term) => family(term) ?? foldText(term)));
-    return concepts.filter((c) => words.has(c)).length;
+    const matches = new Set<string | string[]>();
+    const tokens = terms(text);
+    if (short) tokens.push(...(text.match(/(?<![\p{L}\p{N}])\p{L}{2}(?![\p{L}\p{N}])/gu) ?? []));
+    for (const t of tokens) {
+      const word = t.replace(/-(?:ul|ului|urile|urilor)$/iu, "");
+      const k = family(word) ?? inflected.get(foldText(word)) ?? foldText(word);
+      if (wanted.has(k)) matches.add(k);
+    }
+    return matches;
   };
 }

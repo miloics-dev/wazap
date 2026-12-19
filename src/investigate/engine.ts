@@ -238,7 +238,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
       if (!before && searched.has(folded)) return;
       searched.add(folded);
       // A focused label can have many incidental mentions in one thread.
-      const window = searchPlan.focus.includes(term) ? 50 : 25;
+      const window = searchPlan.focus.includes(term) || match === "keyword" ? 50 : 25;
       const result = await ask("search", {
         query: term,
         match: match === "query" && !searchPlan.exact ? "auto" : "words",
@@ -298,6 +298,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
       // belonging to an admitted hit, under the same source and call cap.
       if (
         wa &&
+        searchPlan.focus.includes(term) &&
         !before &&
         window === 50 &&
         hits.length === window &&
@@ -369,6 +370,10 @@ export async function investigate(input: Input, call: Call, options: Options = {
           if (!searched.has(foldText(clue)) && !follow.has(clue)) follow.set(clue, hit.chat_id);
         if (follow.size >= 2) break;
       }
+      // Do not let incidental names from long answers exhaust the entire
+      // follow-up budget before checking a translation of the question.
+      const firstTranslation = searchPlan.translated[0];
+      if (firstTranslation) await search(firstTranslation, "translation");
       for (const [clue, chat] of [...follow].slice(0, 2))
         await search(clue, "clue", code.test(clue) && !request.person ? undefined : chat);
       for (const term of searchPlan.translated) await search(term, "translation");
@@ -384,27 +389,49 @@ export async function investigate(input: Input, call: Call, options: Options = {
     const linked = links.find((pair) => resolved.length && resolved.every((p) => pair[p.source] === p.chat_id));
     if (resolved.length > 1 && !linked) issues.add("unconfirmed_identity");
     const scoreTerms = relevance(request.query);
+    const wantsMedia =
+      /\b(?:poze|poza|imagini|imagine|fotografi\w*|document\w*|factur\w*|acte\w*|scan\w*|pdf|captur\w*|photo\w*|picture\w*|image\w*|invoice\w*|screenshot\w*)\b/u.test(
+        foldText(request.query)
+      );
     const focus = searchPlan.focus.map((term) => literalMatcher(term));
     const ranked = collected
       .flatMap((c) => {
         const target = c.person?.chat_id ?? (c.person?.status === "not_found" ? linked?.[c.source] : undefined);
-        return c.evidence
-          .filter((item) => !request.person || (item.chat_id === target && !issues.has("unconfirmed_identity")))
-          .map((item) => {
-            const text = body(item);
-            const score =
-              { query: 7, keyword: 3, clue: 4, translation: 3, context: 0, later: 4 }[item.match] +
-              Math.min(3, scoreTerms(text)) * 5 +
-              (!item.anchor_id && focus.some((matches) => matches(text))
-                ? focus.some((matches) => matches([item.text, item.transcript].join("\n")))
-                  ? 18
-                  : 12
-                : 0) +
-              (item.match === "query" && (c.ranks.get(item) ?? 25) < 3 && limit >= 6 ? 9 : 0) +
-              (!item.chat_kind && item.chat_id === target ? 9 : 0) +
-              2 / (1 + (c.ranks.get(item) ?? 25));
-            return { item, score };
-          });
+        const eligible = c.evidence.filter(
+          (item) => !request.person || (item.chat_id === target && !issues.has("unconfirmed_identity"))
+        );
+        const matches = eligible.map((item) => scoreTerms(body(item)));
+        const df = new Map<string | string[], number>();
+        let total = 0;
+        for (const [index, item] of eligible.entries()) {
+          if (item.anchor_id) continue;
+          total++;
+          for (const t of matches[index]) df.set(t, (df.get(t) ?? 0) + 1);
+        }
+        return eligible.map((item, index) => {
+          const text = body(item);
+          const significant = focus.filter((matches) => matches(text));
+          const mediaOnly =
+            (item.doc_text || item.ocr_text) && !scoreTerms([item.text, item.transcript].join(" ")).size;
+          const weight = [...matches[index]].reduce(
+            (n, t) => n + Math.min(5, Math.log2((total + 1) / (df.get(t) ?? 1))),
+            0
+          );
+          const score =
+            { query: 4, keyword: 3, clue: 3, translation: 3, context: 0, later: 2 }[item.match] +
+            Math.min(5, matches[index].size) * 5 +
+            Math.min(weight, 18) -
+            (mediaOnly && !wantsMedia ? 9 : 0) +
+            (!item.anchor_id && significant.length
+              ? significant.some((matches) => matches([item.text, item.transcript].join("\n")))
+                ? 10
+                : 6
+              : 0) +
+            (item.match === "query" && (c.ranks.get(item) ?? 25) < 3 && limit >= 6 ? 4 : 0) +
+            (!item.chat_kind && item.chat_id === target ? 6 : 0) +
+            2 / (1 + (c.ranks.get(item) ?? 25));
+          return { item, score };
+        });
       })
       .sort((a, b) => b.score - a.score || b.item.timestamp.localeCompare(a.item.timestamp));
 

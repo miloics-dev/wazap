@@ -37,39 +37,63 @@ export function repeatedAddress(query: string) {
   const q = clean(query);
   if (
     !/\b(?:adresa|adrese|address|addresses)\b/u.test(q) ||
-    !/\b(?:aceeasi|adresa comuna|repet\w*|(?:doua|2) ori|same|repeated|twice)\b/u.test(q)
+    !/\b(?:aceeasi adresa|adresa (?:comuna|(?:e |este |era )?aceeasi)|repet\w*|(?:doua|2) ori|same (?:postal )?address|address (?:is |was )?the same|repeated|twice)\b/u.test(
+      q
+    )
   )
     return;
+  const street = /\b(?:street|st|road|rd|lane|avenue|drive|crescent|close|calea|strada|str|bulevardul|aleea)\b/u;
   const labels = terms(query)
-    .filter(
-      (t) => /^\p{Lu}\p{Ll}{2,}$/u.test(t) && !/^(?:adrese|adresa|aceeasi|same|address|addresses|which)$/iu.test(t)
-    )
-    .map(foldText);
+    .filter((t) => /^\p{Lu}\p{Ll}{2,}$/u.test(t))
+    .map(foldText)
+    .filter((t) => !street.test(t) && !/^(?:adrese|adresa|aceeasi|same|address|addresses|which|repeated)$/u.test(t));
+  const requestedStreet = q.split(" ").find((w, i, words) => labels.includes(w) && street.test(words[i + 1] ?? ""));
+  const unit = /^(?:unit|flat|apt|apartment|suite|ap|apartament|bloc|scara)\b/u;
+  const postcode = /\b([a-z]{1,2}\d[a-z\d]?\s*\d[a-z]{2}|\d{6})$/u;
   function block(item: Evidence) {
-    const lines = (item.text ?? "").split(/\r?\n/u).map(clean).filter(Boolean);
-    const start = lines.findIndex(
-      (line) =>
-        /\d/u.test(line) &&
-        /\b(?:street|st|road|rd|lane|avenue|drive|crescent|close|calea|strada|str|bulevardul|aleea)\b/u.test(line)
-    );
-    if (start === -1) return;
-    // A unit on its own line is part of the address, even before the street.
-    const unit = /^(?:unit|flat|apt|apartment|suite|ap|apartament|bloc|scara)\b/u;
-    let first = start;
-    while (first > 0 && unit.test(lines[first - 1])) first--;
-    const tail = lines.slice(first, start + 6);
-    const end = tail.findIndex((line) => /\b(?:[a-z]{1,2}\d[a-z\d]?\s*\d[a-z]{2}|\d{6})$/u.test(line));
-    if (end === -1) return;
-    const value = tail.slice(0, end + 1).join(" ");
-    if (labels.length && !labels.some((t) => terms(value).includes(t))) return;
-    return value;
+    const lines = (item.text ?? "").split(/\r?\n/u).map((s) => clean(s).replace(/^(?:adresa|address)\s*:\s*/u, ""));
+    let found: { value: string; county?: string } | undefined;
+    for (let start = 0; start < lines.length; start++) {
+      if (!street.test(lines[start]) || !/\d/u.test(lines[start].replace(postcode, ""))) continue;
+      if (requestedStreet && !terms(lines[start]).includes(requestedStreet)) continue;
+      let first = start;
+      while (first > 0 && (!lines[first - 1] || unit.test(lines[first - 1]))) first--;
+      // Do not borrow the locality or postcode of the next entry in a list.
+      const tail = lines.slice(start, start + 6);
+      const offset = tail.findIndex((s) => postcode.test(s));
+      if (offset === -1 || tail.slice(1, offset + 1).some((s) => !s || street.test(s))) continue;
+      const end = start + offset;
+      // A unit after a postcode might belong to either entry.
+      if (unit.test(lines[end + 1] ?? "")) continue;
+      const code = postcode.exec(lines[end])![1];
+      const parts = lines
+        .slice(first, end + 1)
+        .join(", ")
+        .slice(0, -code.length)
+        .split(/\s*,\s*/u)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      // Only a labelled county may be absent. Keep all other components,
+      // including unit numbers and unlabelled districts, in the exact key.
+      const county = /^county [a-z'-]+(?: [a-z'-]+){0,2}$/u.test(parts.at(-1) ?? "") ? parts.pop() : undefined;
+      const value = parts.join(" ") + " " + code.replace(/\s/gu, "");
+      const words = terms(value);
+      if (labels.length && !labels.some((t) => words.includes(t))) continue;
+      if (found && (found.value !== value || found.county !== county)) return;
+      found = { value, county };
+    }
+    return found;
   }
-  const cache = new Map<Evidence, string | undefined>();
+  const cache = new Map<Evidence, ReturnType<typeof block>>();
   function key(item: Evidence) {
     if (!cache.has(item)) cache.set(item, block(item));
     return cache.get(item);
   }
-  return (a: Evidence, b: Evidence) => !!key(a) && key(a) === key(b);
+  return (a: Evidence, b: Evidence) => {
+    const x = key(a),
+      y = key(b);
+    return !!x && !!y && x.value === y.value && (!x.county || !y.county || x.county === y.county);
+  };
 }
 
 export function eventDetails(query: string, candidates: Evidence[]) {

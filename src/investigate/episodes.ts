@@ -1,10 +1,11 @@
+import { eventLinks } from "./event-links.js";
 import { eventDetails, repeatedAddress } from "./event-details.js";
 import { foldText } from "../db/fold.js";
 import { isFirstName } from "../db/names.js";
 import { QUERY_STOPWORDS } from "../db/vectors.js";
 import { family } from "../search-vocabulary.js";
 import { body, keyOf, type Evidence, type Source } from "./evidence.js";
-import { code, terms, dateOptions, numericDates } from "./plan.js";
+import { code, terms, dateOptions, numericDates, relevance } from "./plan.js";
 
 type Pair = Record<Source, string>;
 type Hit = { item: Evidence; score: number };
@@ -43,6 +44,14 @@ function anchorKey(item: Evidence) {
 // with evidence from a different conversation or infer a contact mapping.
 export function organize(ranked: Hit[], query: string, links: Pair[], limit: number) {
   const { words: topics, refs: requested } = concepts(query);
+  const linksInText = eventLinks(query);
+  const related = relevance(query);
+  const detailed = related(query).size >= 3;
+  const details = new Map<Evidence, ReturnType<typeof related>>();
+  function relevant(item: Evidence) {
+    if (!details.has(item)) details.set(item, related(body(item)));
+    return details.get(item)!;
+  }
   const compareAddress = repeatedAddress(query);
   const dates = dateOptions(query);
   const calendars = new Map<Evidence, Set<string>>();
@@ -92,6 +101,20 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
       if (delta <= 48 * hour && dates.every((d) => calendar(a).has(d) && calendar(b).has(d))) return "date_options";
       return;
     }
+    // Repeated documents can share a form code and a heading unrelated to
+    // the question. For detailed inquiries require a second requested clue
+    // across the pair, unless the user specifically asked about that code.
+    if (
+      detailed &&
+      a.source !== b.source &&
+      (a.doc_text || a.ocr_text || b.doc_text || b.ocr_text) &&
+      !(sameCode && [...requested].some((ref) => x.refs.has(ref))) &&
+      new Set([...relevant(a), ...relevant(b)]).size < 2
+    )
+      return;
+    const association = linksInText(a, b, delta);
+    if (association === false) return sameCode ? "shared_reference" : undefined;
+    if (association) return association;
     const detail = complementary?.(a, b, delta);
     if (detail) return detail;
     if (sameCode) return "shared_reference";
@@ -100,7 +123,21 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     const linked =
       a.source !== b.source &&
       (a.source === "whatsapp" ? pinned.get(a.chat_id) === b.chat_id : pinned.get(b.chat_id) === a.chat_id);
-    const shared = [...x.words].filter((w) => y.words.has(w));
+    // Timing and the act of sending are boilerplate, not the thing sent.
+    // Generic word overlap cannot substitute a third subject into a
+    // comparison of two named ones. A lone topic and unrelated shared words
+    // (for example a form heading) are weak evidence on a detailed query.
+    if (detailed && a.source !== b.source && !linked && !subjects.some((t) => x.raw.has(t) && y.raw.has(t))) {
+      if (new Set(subjects).size >= 2 && subjects.some((t) => x.raw.has(t) || y.raw.has(t))) return;
+      if ([...relevant(a)].filter((t) => relevant(b).has(t)).length < 2) return;
+    }
+    const shared = [...x.words].filter(
+      (w) =>
+        y.words.has(w) &&
+        (same ||
+          linked ||
+          !/^(?:trimit|trimite|trimitem|trimis|send|sending|sent|imediat|immediately|shortly)$/u.test(w))
+    );
     const mentioned = shared.filter((w) => topics.has(w)).length;
     if (!mentioned) return;
     if (shared.length >= 4 && (mentioned >= 2 || delta <= 24 * hour)) return "distinctive_overlap";
@@ -146,6 +183,9 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
               a.score +
               b.score +
               bonus(why) +
+              // Prefer near-simultaneous corroboration over a later copy
+              // when the underlying evidence is otherwise comparable.
+              3 / (1 + Math.abs(Date.parse(a.item.timestamp) - Date.parse(b.item.timestamp)) / hour) +
               (why !== "shared_reference" && matchingReference(describe(a.item), describe(b.item)) ? 12 : 0),
           });
       }
@@ -174,6 +214,29 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     add(b.item);
     units.push([a.item, b.item]);
     if (chosen.size + 2 > Math.floor(limit / 2)) break;
+  }
+  // Protect strong primary hits on both sides before filling the remaining
+  // slots. A dense archive should not displace a rarer answer from the other.
+  if (limit >= 6) {
+    const share = Math.floor((limit - 2) / 2);
+    const reserved = new Set<Evidence>();
+    for (const list of Object.values(pools)) {
+      const top = list.slice(0, share);
+      // A repeated template can occupy every slot with the same clue.
+      // Let one comparable alternative cover a different part of a long
+      // question. This never changes the scores used to establish a pair.
+      if (detailed && top.length === share && share >= 3) {
+        const last = top[share - 1];
+        const seen = new Set(top.slice(0, -1).flatMap((hit) => [...relevant(hit.item)]));
+        const novel = (hit: Hit) => [...relevant(hit.item)].some((t) => !seen.has(t));
+        if (!novel(last)) {
+          const alt = list.slice(share).find((hit) => hit.score >= Math.max(8, last.score - 5) && novel(hit));
+          if (alt) top[share - 1] = alt;
+        }
+      }
+      for (const hit of top) if (hit.score >= 8) reserved.add(hit.item);
+    }
+    for (const { item } of ranked) if (reserved.has(item)) add(item);
   }
   for (const { item } of ranked) {
     if (!item.anchor_id || chosen.has(anchorKey(item))) add(item);

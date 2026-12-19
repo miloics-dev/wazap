@@ -83,7 +83,9 @@ Keep these pairs current when replacing an archive or relinking an account. No p
 
 When a label or quoted phrase from the question occurs across separate results, `shared_mentions` lists its exact occurrences by platform as zero-based timeline indices. These word matches do not establish that the messages concern the same person, location or event. They never affect ranking or trigger another search.
 
-The search gives priority to quoted phrases, place names and other terms from the question. A page dominated by documents or OCR can trigger one older WhatsApp page for that term within the same call budget. At most 64 admitted primary candidates per source enter cross-source ranking before the result cap. Shared references can span up to 45 days, substantial overlap up to a week and ordinary topical matches up to two days. When the question contains several reference codes, the pair must contain all of them. A repeated header or identifier in a form needs a common subject if the question names one.
+The first search uses the question as written. Limited follow-up probes prioritize quoted phrases, codes, amounts, names and topic words. Source names used as framing, introductory phrases and calendar words usually have low priority. Translations, normalized amounts, name variants and words stripped of Romanian hyphenated articles can only corroborate an already admitted chat. Vocabulary expansion is local to this tool. It does not update either index. Keyword probes read up to 50 candidates. A page dominated by documents or OCR can trigger one older WhatsApp page for a focused term within the same call budget.
+
+Relevance counts independent concepts and gives extra weight to terms that occur in fewer candidates from that source. With a limit of at least six, a portion of the selection is reserved for sufficiently relevant primary hits from each platform. At most 64 admitted primary candidates per source enter cross-source ranking before the result cap. Shorter time gaps help break ties. Shared references can span up to 45 days, substantial overlap up to a week and ordinary topical matches up to two days. When the question contains several reference codes, the pair must contain all of them. A repeated header or identifier in a form needs a common subject if the question names one.
 
 Some questions ask for details that naturally occur in different messages. The following rules match complementary evidence across platforms. They apply only to admitted direct hits and never use neighbouring context as a bridge. The time windows measure the gap between messages, not the date of the event.
 
@@ -99,6 +101,20 @@ Some questions ask for details that naturally occur in different messages. The f
 | `date_options` | Both messages mention all numeric dates requested for a trip or booking | 48 hours |
 | `incident_detail` | A short alert and an explanation referring to the same subject and an additional term in the question | 15 minutes |
 | `requested_references` | Every requested code occurs independently on both sides | 45 days |
+| `forwarded_contact` | Identical standalone contact details, first received then sent | 5 minutes |
+| `named_roster` | Multiple requested names in a roster and another message | 45 days |
+| `roster_result` | A listed name appears with a test result in a travel question | 14 days |
+| `scheduled_destination` | A named schedule row and a destination entry headed by that name | 21 days |
+| `pickup_destination` | Pickup and destination share two requested labels and a full UK postcode | 45 days |
+| `travel_expense` | Both statements concern the cost of a train journey | 1 hour |
+| `test_followup` | An inconclusive retest and a request for an explanation | 48 hours |
+| `requested_photo` | A common subject in a missing test report and a photo request | 7 days |
+| `departure_issue` | The same named subject and a matching reason for a delayed departure | 1 hour |
+| `named_handoff` | A multiword name with a delivery role and a coordinator role | 24 hours |
+| `return_schedule` | A destination and a timed plan for the return from there | 48 hours |
+| `handoff_plan` | A named subject being received and an exchange involving that subject | 14 days |
+| `delivery_schedule` | An email about the ETA and discussion of a delivery time for the same name | 14 days |
+| `fee_followup` | Messages about reimbursing adoption fees with a common subject | 14 days |
 
 A corroborated pair is considered as a unit during grouping. Every pair of primary messages in an episode must qualify. A single shared name, date or price is insufficient. These language rules use Romanian and English wording and can miss paraphrases or confuse similar events. Check the original citations before concluding that a particular address, recipient or date is correct.
 
