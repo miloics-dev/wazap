@@ -203,3 +203,29 @@ console.log(JSON.stringify({rows:[],capped:false}));`,
   };
   await assert.rejects(local({ query: "fleet office", sources: ["mezzenger"], max_calls: 4 }), /backend_error/);
 });
+
+test("Cutting a window never leaves half of a supplementary character in the JSON", async () => {
+  const { readHit } = await import("../dist/investigate/evidence.js");
+  const scope = { source: "whatsapp", account: "default", since: 0, until: Infinity };
+  const valid = (s) => assert.doesNotMatch(s, /\p{Cs}/u);
+  const end = readHit(
+    scope,
+    { ...anchor, chat_name: "a".repeat(119) + "🐾", text: "van" + "x".repeat(796) + "🐾x" },
+    "keyword",
+    "van"
+  );
+  valid(end.text);
+  valid(end.chat_name);
+  const start = readHit(
+    scope,
+    { ...anchor, text: "a".repeat(99) + "🐾" + " ".repeat(219) + "van " + "x".repeat(850) },
+    "keyword",
+    "van"
+  );
+  valid(start.text);
+  assert.ok(start.text.includes("van"));
+  const seq = new Sequences("duba");
+  seq.extend("whatsapp", { messages: [] }, [anchor, wa("extra", 1, "a".repeat(479) + "🐾z")], groups);
+  const adjacent = seq.details([anchor], anchor);
+  valid(adjacent.context[0].text);
+});

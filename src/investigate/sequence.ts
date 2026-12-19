@@ -1,5 +1,5 @@
 import { foldText } from "../db/fold.js";
-import { body, keyOf, isRow, type Source, type Row, type Evidence } from "./evidence.js";
+import { body, clip, keyOf, isRow, type Source, type Row, type Evidence } from "./evidence.js";
 import type { Memory } from "./memory-index.js";
 import { entityQuery } from "./entity-signals.js";
 import { timeSignals } from "./question-signals.js";
@@ -172,7 +172,7 @@ export class Sequences {
             message_id: item.message_id,
             timestamp: item.timestamp,
             from_me: item.from_me,
-            text: text.slice(0, 480),
+            text: clip(text, 480),
             truncated: text.length > 480,
           },
         ];

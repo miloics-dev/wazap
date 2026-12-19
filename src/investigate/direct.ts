@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { sqlite, type DatabaseSync } from "../db/sqlite.js";
 import { foldText } from "../db/fold.js";
-import { direct, type Row, type Evidence } from "./evidence.js";
+import { clip, direct, type Row, type Evidence } from "./evidence.js";
 
 // Optional, local-only lexical pass. Require a live, pinned account at the
 // caller as well. This reader deliberately supports only one account:
@@ -181,7 +181,7 @@ export function searchDirect(
             ...row,
             chat_id: row.chat_id,
             text: row.text,
-            chat_name: typeof row.chat_name === "string" ? row.chat_name.slice(0, 120) : undefined,
+            chat_name: typeof row.chat_name === "string" ? clip(row.chat_name, 120) : undefined,
             source: "whatsapp",
             account_id: account,
             match: "concept",

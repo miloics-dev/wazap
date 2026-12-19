@@ -1,5 +1,5 @@
 import type { investigate } from "./engine.js";
-import type { Source } from "./evidence.js";
+import { clip, type Source } from "./evidence.js";
 
 const platforms: Record<Source, string> = { whatsapp: "WhatsApp", mezzenger: "Messenger" };
 const reasons = {
@@ -161,7 +161,7 @@ export function display(
           "      " +
             (label ? label + " · " : "") +
             "«" +
-            text.slice(0, 320) +
+            clip(text, 320) +
             (text.length > 320 || row.truncated ? "…" : "") +
             "»"
         );

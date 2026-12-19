@@ -81,6 +81,14 @@ function timestamp(msg: Row): number {
   return msg.ts_ms;
 }
 
+// Both offsets are UTF-16 indices. Keep a contiguous substring without
+// exporting a lone surrogate to MCP clients with strict UTF-8 decoders.
+export function clip(text: string, max: number, at = 0) {
+  const end = at + max;
+  if (at > 0 && /[\uDC00-\uDFFF]/u.test(text.charAt(at))) at++;
+  return text.slice(at, end).replace(/[\uD800-\uDBFF]$/u, "");
+}
+
 function excerpt(raw: string, term: string, groups?: string[][]) {
   // A local search term is the full question. Select one contiguous window
   // with the most distinct matched concepts. Keep offsets in the original.
@@ -109,11 +117,11 @@ function excerpt(raw: string, term: string, groups?: string[][]) {
         start = Math.max(0, hits[left].at - 180, end - 800);
       }
     }
-    if (best) return raw.slice(start, start + 800);
+    if (best) return clip(raw, 800, start);
   }
   const at = foldText(raw.slice(0, 100_000)).indexOf(foldText(term));
   const start = Math.max(0, at - 220);
-  return raw.slice(start, start + 800);
+  return clip(raw, 800, start);
 }
 
 // Whitelist fields. In particular don't copy attachments, paths, quoted messages,
@@ -153,7 +161,7 @@ export function readHit(
     ...(account ? { account_id: account } : {}),
     chat_id: chat,
     ...(group ? { chat_kind: "group" as const } : {}),
-    ...(typeof hit.chat_name === "string" ? { chat_name: hit.chat_name.slice(0, 120) } : {}),
+    ...(typeof hit.chat_name === "string" ? { chat_name: clip(hit.chat_name, 120) } : {}),
     message_id: String(id),
     timestamp: new Date(time).toISOString(),
     match,
