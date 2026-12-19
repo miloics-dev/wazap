@@ -1,5 +1,7 @@
+import { checkAuthors } from "./turns.js";
 import { adaptiveGroups, adaptivePlan, adaptiveRank, calendarHint } from "./adaptive.js";
 import { questionSignals, timeSignals } from "./question-signals.js";
+import { evidencePage, leadOrder, type Continuation } from "./continuation.js";
 import { organize } from "./episodes.js";
 import { requireTimeZone, serverTimeZone } from "../schedule-time.js";
 import { z } from "zod";
@@ -66,6 +68,7 @@ export const linksSchema = z
   .max(5000)
   .refine((pairs) => platforms.every((s) => new Set(pairs.map((p) => p[s])).size === pairs.length));
 type Options = {
+  continuation?: Continuation;
   concepts?: Source[];
   adaptive?: Source[];
   boost?: (item: Evidence) => number;
@@ -629,7 +632,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
       })
       .sort((a, b) => b.score - a.score || b.item.timestamp.localeCompare(a.item.timestamp));
 
-    const { timeline, episodes } = organize(
+    const first = organize(
       ranked,
       request.query,
       links,
@@ -639,6 +642,28 @@ export async function investigate(input: Input, call: Call, options: Options = {
         : undefined,
       request.timezone
     );
+    // A follow-up is a list of independent leads. Removing stronger matches
+    // must not promote a previously unsupported pair into a shared episode.
+    const extra = options.continuation
+      ? evidencePage(
+          options.continuation.cursor ? leadOrder(ranked, request.query, request.timezone) : ranked.map((h) => h.item),
+          first.timeline,
+          limit,
+          options.continuation
+        )
+      : undefined;
+    const timeline = extra?.items ?? first.timeline;
+    const episodes = extra?.items
+      ? timeline.map((item, index) => ({
+          indices: [index],
+          sources: [item.source],
+          reasons: [],
+          context_indices: [],
+          association: "single",
+          from: item.timestamp,
+          until: item.timestamp,
+        }))
+      : first.episodes;
     if (timeline.length < ranked.length) issues.add("result_limit");
     if (!timeline.length) issues.add("no_evidence");
     if (timeline.some((item) => item.truncated)) issues.add("truncated");
@@ -696,8 +721,17 @@ export async function investigate(input: Input, call: Call, options: Options = {
         : {}),
     }));
     return {
-      timeline,
+      timeline: checkAuthors(request.query, timeline),
       episodes,
+      ...(extra && (extra.next_cursor || extra.items)
+        ? {
+            investigation: {
+              page: extra.page,
+              ...(extra.next_cursor ? { next_cursor: extra.next_cursor } : {}),
+              ...(extra.items ? { independent_leads: true } : {}),
+            },
+          }
+        : {}),
       assessment: !timeline.length
         ? "no_evidence"
         : episodes.some((e) => e.sources.length > 1)

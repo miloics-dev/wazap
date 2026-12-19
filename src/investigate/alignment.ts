@@ -1,3 +1,4 @@
+import { timingModifier } from "./grouping-intent.js";
 import { foldText } from "../db/fold.js";
 import { adaptiveGroups, calendarHint } from "./adaptive.js";
 import type { Evidence } from "./evidence.js";
@@ -31,7 +32,7 @@ export function alignment(query: string, timezone?: string) {
   const capitals = new Set((query.match(/\p{Lu}\p{L}{2,}/gu) ?? []).map(foldText));
   const names = new Map<string, string>();
   for (const [label, ...forms] of adaptiveGroups(query)) {
-    if (skip.test(label) || !/^\p{L}{3,}$/u.test(label)) continue;
+    if (skip.test(label) || timingModifier.test(label) || !/^\p{L}{3,}$/u.test(label)) continue;
     for (const word of [label, ...forms]) lookup.set(word, label);
     // Do not infer named subjects from arbitrary synonyms. Accept only
     // whole forms from the same group with a common stem.

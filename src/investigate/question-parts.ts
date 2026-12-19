@@ -1,5 +1,5 @@
 import { foldText } from "../db/fold.js";
-import { groupingIntent } from "./grouping-intent.js";
+import { groupingIntent, timingModifier } from "./grouping-intent.js";
 import { adaptiveGroups, calendarHint } from "./adaptive.js";
 import type { Evidence } from "./evidence.js";
 import { localForms } from "./variants.js";
@@ -70,7 +70,7 @@ export function questionParts(query: string, timezone?: string) {
   const proper = new Set((query.match(/\p{Lu}\p{Ll}{2,}/gu) ?? []).map(foldText));
   const named = new Set<number>();
   groups.forEach((g, i) => {
-    if (filler.test(g[0]) || g[0].length < 3 || /^\d+$/u.test(g[0])) return;
+    if (filler.test(g[0]) || timingModifier.test(g[0]) || g[0].length < 3 || /^\d+$/u.test(g[0])) return;
     if (proper.has(g[0])) named.add(i);
     for (const w of g) if (!ids.has(w)) ids.set(w, i);
   });

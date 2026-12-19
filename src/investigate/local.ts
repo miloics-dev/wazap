@@ -45,6 +45,20 @@ function whatsapp() {
 const configSchema = z.strictObject({ account_id: identifier, mezzenger_db: z.string().min(1), pairs: linksSchema });
 
 export const localSchema = schema.extend({
+  cursor: z
+    .string()
+    .regex(/^[1-9]\d{0,5}\.[a-f0-9]{64}$/u)
+    .optional()
+    .describe("Copy investigation.next_cursor and repeat the same local search to see other independent primary hits."),
+  focus: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .optional()
+    .describe(
+      "With the first cursor, narrow remaining hits by whole words in their visible text or chat label. Repeat the same focus on later pages."
+    ),
   context_for: z
     .strictObject({ source: z.enum(["whatsapp", "mezzenger"]), chat_id: identifier, message_id: identifier })
     .optional()
@@ -53,7 +67,7 @@ export const localSchema = schema.extend({
     ),
 });
 export async function local(request: z.input<typeof localSchema>, signal?: AbortSignal, preview = false) {
-  const { context_for, ...input } = localSchema.parse(request);
+  const { context_for, cursor, focus, ...input } = localSchema.parse(request);
   const {
     INVESTIGATE_WAZAP_ACCOUNT: account,
     INVESTIGATE_MEZZENGER_BIN: bin,
@@ -147,6 +161,8 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
   const guard = pin ? () => !!account && verifyOwner(root, account, pin) : undefined;
   const settings = !input.person && !input.include_groups && !plan(input.query).exact ? memorySettings() : undefined;
   const seq = settings ? new Sequences(input.query, openMemory(settings, input.query), input.timezone) : undefined;
+  if ((cursor && !seq) || (focus && !cursor))
+    throw new Error("Continuation requires a local direct search and a cursor");
   const range = searchRange(input);
   const call: Call = async (source, name, args, abort, deadline) => {
     if (name !== "search" && name !== "find_contact") throw new SourceError("backend_error");
@@ -217,7 +233,18 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
       signal,
       concepts,
       guard,
-      ...(seq ? { adaptive: concepts, boost: seq.boost.bind(seq), related: seq.memory?.related } : {}),
+      ...(seq
+        ? {
+            continuation: {
+              scope: JSON.stringify([input, account, db, root, range.since, range.until]),
+              cursor,
+              focus,
+            },
+            adaptive: concepts,
+            boost: seq.boost.bind(seq),
+            related: seq.memory?.related,
+          }
+        : {}),
     });
     // Never combine results from a replaced archive, even if each reader
     // internally completed its own consistent snapshot.
@@ -228,7 +255,8 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
       memory: seq?.details(
         result.timeline,
         context_for,
-        preview ? result.episodes.flatMap((e) => e.indices) : false
+        cursor ? false : result.episodes.flatMap((e) => e.indices),
+        cursor ? "manual" : preview ? "preview" : "automatic"
       ) ?? {
         indexed: false,
         anchor_found: false,

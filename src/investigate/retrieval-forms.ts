@@ -143,6 +143,9 @@ function inflections(word: string) {
     forms.push(word + "ul", word + "ului");
   const plural = /^([a-z]{4,})(uri|e|i)(?:le|lor)$/u.exec(word);
   if (plural) forms.push(plural[1] + plural[2]);
+  // Regular neuter plurals, with or without the definite article.
+  const neutral = /^([a-z]{4,}[bcdfghjklmnpqrstvxz])(?:uri|urile|urilor|ele|elor)$/u.exec(word);
+  if (neutral) forms.push(neutral[1], neutral[1] + "ul");
   const past = /^([a-z]{3,})([aiu])se(?:m|si|ra|ram|rati)?$/u.exec(word);
   if (past) forms.push(past[1] + past[2] + "t");
   const irregular = /^([a-z]{3,}s)ese(?:m|si|ra|ram|rati)?$/u.exec(word);

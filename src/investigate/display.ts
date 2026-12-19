@@ -69,6 +69,9 @@ function line(text: string) {
     .trim();
 }
 
+function direction(fromMe: boolean | undefined) {
+  return fromMe === true ? "trimis de tine" : fromMe === false ? "primit" : "autor necunoscut";
+}
 export function display(
   result: Awaited<ReturnType<typeof investigate>> & {
     memory?: ReturnType<import("./sequence.js").Sequences["details"]>;
@@ -145,7 +148,9 @@ export function display(
           platforms[row.source] +
           " · " +
           where +
-          (row.from_me ? " · eu" : "") +
+          " · " +
+          direction(row.from_me) +
+          (row.author_check ? " · verifică autorul presupus în întrebare" : "") +
           note
       );
       for (const [label, value] of [
@@ -167,12 +172,40 @@ export function display(
         );
       }
       lines.push("      ID " + line(row.message_id));
-      for (const near of result.memory?.context ?? []) {
+      const turn = result.memory?.follow_ups?.find((x) => x.index === i);
+      if (turn) {
+        const seconds = turn.elapsed_seconds;
+        const wait =
+          seconds < 60
+            ? seconds + " s"
+            : (seconds >= 3600 ? Math.floor(seconds / 3600) + " h " : "") + Math.floor((seconds % 3600) / 60) + " min";
+        const ref =
+          turn.timeline_index !== undefined
+            ? "în fragmentul [" + (turn.timeline_index + 1) + "]"
+            : "în context [" + (turn.context_index! + 1) + "]";
+        lines.push(
+          "      " +
+            (turn.relation === "same_sender" ? "Același autor" : "Posibil răspuns") +
+            " după " +
+            wait +
+            " " +
+            ref +
+            ". Verifică dacă se referă la aceeași întrebare."
+        );
+      }
+      for (const pair of result.memory?.possible_replies ?? []) {
+        if (pair.index === i && !turn)
+          lines.push("      Posibil răspuns în fragmentul [" + String(pair.reply + 1) + "]. Verifică legătura.");
+      }
+      for (const [j, near] of (result.memory?.context ?? []).entries()) {
         if (near.index !== i) continue;
         lines.push(
-          "      Context · " +
+          "      Context [" +
+            (j + 1) +
+            "] · " +
             format.format(Date.parse(near.timestamp)) +
-            (near.from_me ? " · eu" : "") +
+            " · " +
+            direction(near.from_me) +
             " · «" +
             line(near.text) +
             (near.truncated ? "…" : "") +

@@ -60,7 +60,7 @@ export type Evidence = Partial<Record<Field, string>> & {
 export function body(item: Evidence) {
   return fields.map((key) => item[key] ?? "").join("\n");
 }
-export function keyOf(item: Evidence) {
+export function keyOf(item: Pick<Evidence, "source" | "account_id" | "chat_id" | "message_id">) {
   return JSON.stringify([item.source, item.account_id, item.chat_id, item.message_id]);
 }
 

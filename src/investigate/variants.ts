@@ -14,6 +14,22 @@ for (const line of [
   "planificare planning planned plan planul",
   "responsabil responsible responsibility responsabilitate",
   "aproape near nearby",
+  "comision comisioane comisionul comisionului comisioanele commission commissions commision",
+  "buget bugetul bugetului budget budgets budgeting",
+  "trafic traficul traficului traffic congestion jam",
+  "comandă comanda comandat comandasem comenzile order ordered ordering orders",
+  "traducere traducerea traduce traduc traducea traducător translate translated translating translator traduction",
+  "piese piesa piesele pieselor parts pieces",
+  "reparație reparații reparat reparăm repare repair repairs repaired fix fixing fixed",
+  "blocaj blocat blocați blocarea stuck blocked blockage",
+  "urgență urgențe urgente urgent emergency emergencies",
+  "expediere expediția shipment shipping expedition dispatch",
+  "filmare filmarea filmările filmat video videos filming",
+  "răbdare răbdarea patience patient",
+  "adăpost adăposturi adăpostul adăposturile shelter shelters",
+  "mostră mostre probe probele probelor samples sample",
+  "recoltare recoltarea recoltat recoltăm prelevare sampling drawn",
+  "vaccin vaccinuri vaccinurile vaccinare vaccinat vaccine vaccines vaccination vaccinated",
   "adresă address addresses adresei adresa adrese",
   "semnat signed semnate semnată semnătura signature",
   "reducere discount discounts reduceri reducerile",
@@ -121,7 +137,7 @@ export function localForms(token: string) {
   const key = foldText(token);
   if (/^\p{Lu}{2,8}(-(?:uri|urile|urilor|ul|ului))?$/u.test(token)) {
     const [base] = key.split("-");
-    return [base, ...["uri", "urile", "urilor", "ul", "ului"].map((end) => base + end)];
+    return [base, ...["uri", "urile", "urilor", "ul", "ului", "u"].map((end) => base + end)];
   }
   let stem = key;
   if (!local.has(key) && !recallFamily(key)) {

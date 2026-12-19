@@ -1,3 +1,4 @@
+import { chronology, followUp } from "./follow-up.js";
 import { alignment } from "./alignment.js";
 import { groupingIntent } from "./grouping-intent.js";
 import { questionParts } from "./question-parts.js";
@@ -61,10 +62,12 @@ export function organize(
   const compare = comparisons(query);
   const viable = new Set<Evidence>();
   const fit = relation ? alignment(query, timezone) : undefined;
+  const compatibleTime = relation ? chronology(query, timezone) : undefined;
   const policy = relation ? groupingIntent(query) : undefined;
+  const follow = policy ? followUp(query, ranked, policy.contrast) : undefined;
   if (fit)
     ranked = ranked
-      .map(({ item, score }) => ({ item, score: score + fit.score(item) }))
+      .map(({ item, score }) => ({ item, score: score + fit.score(item) + (follow?.boost(item) ?? 0) }))
       .sort((a, b) => b.score - a.score);
   const parts = relation ? questionParts(query, timezone) : undefined;
   const relatedPair = (a: Evidence, b: Evidence, delta: number) => specific(a, b, delta) ?? compare(a, b, delta);
@@ -109,10 +112,15 @@ export function organize(
   function candidateReason(a: Evidence, b: Evidence) {
     if (a.anchor_id || b.anchor_id || a.chat_kind || b.chat_kind) return;
     const delta = Math.abs(Date.parse(a.timestamp) - Date.parse(b.timestamp));
+    if ((compatibleTime && !compatibleTime(a, b)) || (follow && !follow.fitsParticipants(a, b))) return;
     if (policy && a.source !== b.source && !policy.compatible(a, b)) return;
     if (compareAddress) return compareAddress(a, b) ? "repeated_address" : undefined;
     const partsReason =
-      viable.has(a) && viable.has(b) ? (parts?.(a, b, delta) ?? fit?.comparison(a, b, delta)) : undefined;
+      viable.has(a) && viable.has(b)
+        ? (parts?.(a, b, delta) ??
+          fit?.comparison(a, b, delta) ??
+          (follow?.comparison(a, b, delta) ? "two_clauses" : undefined))
+        : undefined;
     if (delta > 45 * 24 * hour && (partsReason === "repeated_address" || partsReason === "postal_comparison"))
       return partsReason;
     if (delta > 45 * 24 * hour && !partsReason) return;

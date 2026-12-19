@@ -2,13 +2,20 @@ import { foldText } from "../db/fold.js";
 import { QUERY_STOPWORDS } from "../db/vectors.js";
 import type { Evidence } from "./evidence.js";
 
+// Relative timing can order evidence, but is not a shared subject.
+export const timingModifier = /^(?:devreme|tarziu|early|earlier|late|later|soon)$/u;
+
 const filler = new Set(
   "buna ziua seara salut mersi multumesc pentru dupa daca este sunt asta eram nimic face avem fost acum atunci acolo deja cand care azi maine ieri astazi vorbit spus vezi nevoie trimis please thanks thank hello sorry about have were will would could should tomorrow today yesterday tonight morning evening afternoon after there with that this they their them when what need more from only going good very send sent".split(
     " "
   )
 );
 function words(text: string) {
-  return new Set((text.match(/\p{L}{3,}/gu) ?? []).filter((t) => !QUERY_STOPWORDS.has(t) && !filler.has(t)));
+  return new Set(
+    (text.match(/\p{L}{3,}/gu) ?? []).filter(
+      (t) => !QUERY_STOPWORDS.has(t) && !filler.has(t) && !timingModifier.test(t)
+    )
+  );
 }
 
 // Contrasts and homonyms often contain two very strong lexical matches.
