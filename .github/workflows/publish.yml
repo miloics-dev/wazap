@@ -31,7 +31,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           registry-url: https://registry.npmjs.org
 
@@ -57,9 +57,9 @@ jobs:
       - run: npm run typecheck
 
       # prepublishOnly runs `npm run build && npm test`.
-      # Needs an NPM_TOKEN repository secret (npm granular access token with
-      # publish rights on wazap-mcp). --provenance links the npm page to this
-      # run and commit; it needs the id-token permission above.
+      # Node 24 ships npm 11 with trusted publishing support. npm exchanges
+      # the GitHub identity when publish.yml is trusted for wazap-mcp.
+      # Keep the existing token fallback during the transition.
       - run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
