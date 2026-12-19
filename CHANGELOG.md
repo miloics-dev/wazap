@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.12.0
+
+- **Search across local archives.** Run the optional [investigation tool](https://github.com/razvangirgiz/wazap/blob/v1.12.0/docs/investigate.md) to compare authorized WhatsApp and Messenger evidence. The timeline cites individual messages and marks possible connections separately. Check the original messages before treating a connection as fact.
+- **Optional local memory.** Refresh a private index of keyed signals for eligible direct conversations. Each search reads the source messages again under current visibility rules. This mode works without a new model or external AI service.
+- **Multilingual and media search.** More queries can use translated terms, nearby messages, indexed photos and place labels extracted from map links. Search respects date boundaries when it expands an album and rechecks quoted messages before display.
+- **Upgrade.** Database schema 13 adds local map labels. Wazap makes a pre-migration copy before upgrading an existing database. Keep that copy for rollback. The optional cross-platform tool requires a separate Mezzenger installation.
+
 ## 1.11.1
 
 - **Faster semantic search with WASM SIMD vector prefiltering.** A zero-dependency WebAssembly SIMD (`i32x4.dot_i16x8_s`) prefilter with exact error bounds accelerates vector worker scans by 4.4x at median (7.5x p95 on 100k x 3072 vectors) while keeping bit-exact Float64 parity, and pairs broad-query person-boost embeddings in a single round-trip.
