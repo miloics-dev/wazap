@@ -3,6 +3,11 @@ import type { Source } from "./evidence.js";
 
 const platforms: Record<Source, string> = { whatsapp: "WhatsApp", mezzenger: "Messenger" };
 const reasons = {
+  requested_subject: "același nume cerut apare alături de indicii suplimentare, verifică identitatea",
+  two_clauses: "indicii diferite pentru fiecare parte a întrebării, verifică interlocutorii",
+  indexed_details: "repere comune în textele celor două conversații",
+  same_sequence: "același subiect într-o serie de mesaje apropiate",
+  postal_comparison: "același cod poștal, verifică separat adresa și apartamentul",
   matching_text: "același text în cele două conversații, verifică destinatarii",
   subject_details: "același nume și detalii complementare, identitatea trebuie verificată",
   named_updates: "detalii din discuțiile cu interlocutorii menționați, legătura trebuie verificată",
@@ -64,7 +69,11 @@ function line(text: string) {
     .trim();
 }
 
-export function display(result: Awaited<ReturnType<typeof investigate>>) {
+export function display(
+  result: Awaited<ReturnType<typeof investigate>> & {
+    memory?: ReturnType<import("./sequence.js").Sequences["details"]>;
+  }
+) {
   const format = new Intl.DateTimeFormat("ro-RO", { dateStyle: "medium", timeStyle: "short" });
   const lines = [
     "Memorie locală · " + format.resolvedOptions().timeZone,
@@ -158,6 +167,19 @@ export function display(result: Awaited<ReturnType<typeof investigate>>) {
         );
       }
       lines.push("      ID " + line(row.message_id));
+      for (const near of result.memory?.context ?? []) {
+        if (near.index !== i) continue;
+        lines.push(
+          "      Context · " +
+            format.format(Date.parse(near.timestamp)) +
+            (near.from_me ? " · eu" : "") +
+            " · «" +
+            line(near.text) +
+            (near.truncated ? "…" : "") +
+            "»",
+          "      ID " + line(near.message_id)
+        );
+      }
     }
   }
   for (const change of result.contradictions)

@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { sqlite, type DatabaseSync } from "../db/sqlite.js";
 import { foldText } from "../db/fold.js";
-import { direct, type Row } from "./evidence.js";
+import { direct, type Row, type Evidence } from "./evidence.js";
 
 // Optional, local-only lexical pass. Require a live, pinned account at the
 // caller as well. This reader deliberately supports only one account:
@@ -51,7 +51,8 @@ function select(
   since: number,
   until: number,
   signal: AbortSignal,
-  deadline: number
+  deadline: number,
+  capture?: Row[]
 ) {
   const forms = new Map<string, number>();
   groups.forEach((g, i) =>
@@ -77,6 +78,8 @@ function select(
       capped = true;
       continue;
     }
+    if (capture) capture.push(row);
+    if (!groups.length) continue;
     const keys = new Set<number>();
     for (const word of foldText(text).match(/[\p{L}\p{N}]+/gu) ?? []) {
       const id = forms.get(word);
@@ -110,14 +113,17 @@ function select(
   return {
     scan_capped: capped,
     has_more: hits.length > 50,
-    messages: [...first, ...rest].slice(0, 50).map((r) => ({
-      chat_id: r.jid,
-      chat_name: r.name,
-      from_me: r.from_me === 1,
-      message_id: String(r.from_me === 1) + "_" + r.jid + "_" + r.key_id,
-      timestamp: new Date(Number(r.ts)).toISOString(),
-      text: r.text,
-    })),
+    messages: [...first, ...rest].slice(0, 50).map(message),
+  };
+}
+function message(r: Row) {
+  return {
+    chat_id: r.jid,
+    chat_name: r.name,
+    from_me: r.from_me === 1,
+    message_id: String(r.from_me === 1) + "_" + r.jid + "_" + r.key_id,
+    timestamp: new Date(Number(r.ts)).toISOString(),
+    text: r.text,
   };
 }
 
@@ -158,9 +164,30 @@ export function searchDirect(
   since: number,
   until: number,
   signal: AbortSignal,
-  deadline: number
+  deadline: number,
+  consume?: (rows: Evidence[]) => void
 ) {
-  const result = readArchive(root, account, pin, (db) => select(db, groups, since, until, signal, deadline));
+  const capture = consume ? ([] as Row[]) : undefined;
+  const result = readArchive(root, account, pin, (db) => select(db, groups, since, until, signal, deadline, capture));
   if (signal.aborted || performance.now() > deadline) throw new Error("Local search timed out");
+  // Do not hand out any rows before the account and snapshot checks finish.
+  if (capture && consume)
+    consume(
+      capture.flatMap((raw) => {
+        const row = message(raw);
+        if (!direct("whatsapp", row.chat_id) || typeof row.text !== "string" || !row.text.trim()) return [];
+        return [
+          {
+            ...row,
+            chat_id: row.chat_id,
+            text: row.text,
+            chat_name: typeof row.chat_name === "string" ? row.chat_name.slice(0, 120) : undefined,
+            source: "whatsapp",
+            account_id: account,
+            match: "concept",
+          },
+        ];
+      })
+    );
   return { account_id: account, mode: "words", ...result };
 }

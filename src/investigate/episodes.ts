@@ -1,3 +1,4 @@
+import { questionParts } from "./question-parts.js";
 import { comparisons } from "./comparisons.js";
 import { relatedDetails } from "./related.js";
 import { eventLinks } from "./event-links.js";
@@ -44,11 +45,20 @@ function anchorKey(item: Evidence) {
 
 // Operate exclusively on admitted, redacted excerpts. Never issue a lookup
 // with evidence from a different conversation or infer a contact mapping.
-export function organize(ranked: Hit[], query: string, links: Pair[], limit: number) {
+export function organize(
+  ranked: Hit[],
+  query: string,
+  links: Pair[],
+  limit: number,
+  relation?: (a: Evidence, b: Evidence) => "same_burst" | "shared_entities" | undefined,
+  timezone?: string
+) {
   const { words: topics, refs: requested } = concepts(query);
   const linksInText = eventLinks(query);
   const specific = relatedDetails(query);
   const compare = comparisons(query);
+  const viable = new Set<Evidence>();
+  const parts = relation ? questionParts(query, timezone) : undefined;
   const relatedPair = (a: Evidence, b: Evidence, delta: number) => specific(a, b, delta) ?? compare(a, b, delta);
   const related = relevance(query);
   const depth = related(query).size;
@@ -87,7 +97,9 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     if (a.anchor_id || b.anchor_id || a.chat_kind || b.chat_kind) return;
     const delta = Math.abs(Date.parse(a.timestamp) - Date.parse(b.timestamp));
     if (compareAddress) return compareAddress(a, b) ? "repeated_address" : undefined;
-    if (delta > 45 * 24 * hour) return;
+    const partsReason = viable.has(a) && viable.has(b) ? parts?.(a, b, delta) : undefined;
+    if (delta > 45 * 24 * hour)
+      return partsReason === "repeated_address" || partsReason === "postal_comparison" ? partsReason : undefined;
     const x = describe(a),
       y = describe(b);
     if (requested.size >= 2) {
@@ -102,7 +114,7 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     )
       return;
     const sameCode = matchingReference(x, y);
-    if (x.refs.size && y.refs.size && !sameCode) return;
+    if (x.refs.size && y.refs.size && !sameCode) return partsReason === "postal_comparison" ? partsReason : undefined;
     if (dates.length) {
       if (delta <= 48 * hour && dates.every((d) => calendar(a).has(d) && calendar(b).has(d))) return "date_options";
       return;
@@ -125,6 +137,18 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     if (association) return association;
     const detail = complementary?.(a, b, delta);
     if (detail) return detail;
+    if (partsReason) return partsReason;
+    if (
+      relation &&
+      a.source !== b.source &&
+      delta <= 7 * 24 * hour &&
+      relevant(a).size &&
+      relevant(b).size &&
+      !a.truncated &&
+      !b.truncated &&
+      relation(a, b) === "shared_entities"
+    )
+      return "indexed_details";
     if (sameCode) {
       // A repeated postcode on an unrelated booking is not enough when
       // the question explicitly identifies a subject.
@@ -171,6 +195,7 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     if (mentioned >= 2 && delta <= 48 * hour && shared.filter((w) => topics.has(w) && w.length >= 4).length >= 2)
       return "topic_and_time";
     if (delta > 24 * hour) return;
+    if (same && relation && delta <= hour / 2 && relation(a, b) === "same_burst") return "same_sequence";
     if (same && delta <= 6 * hour) return "same_chat_and_topic";
     if (linked) return "confirmed_pair_and_topic";
     if (
@@ -187,9 +212,19 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     const list = pools[hit.item.source];
     if (!hit.item.anchor_id && !hit.item.chat_kind && list.length < 64) list.push(hit);
   }
+  // Secondary comparison rules must not rescue weak matches far down
+  // a crowded list. An independent, structured reference can still do so.
+  if (parts)
+    for (const pool of Object.values(pools)) {
+      for (const hit of pool.slice(0, 8)) if (hit.score >= Math.max(20, pool[0].score - 25)) viable.add(hit.item);
+    }
   // Prioritize pairs answering both parts of the question over incidental
   // duplicated templates or nearby mentions of a code.
   function bonus(why: NonNullable<ReturnType<typeof reason>>) {
+    // A generic comparison should rank below a specific corroborated
+    // handoff, schedule or document match on otherwise similar scores.
+    if (why === "two_clauses" || why === "requested_subject") return 15;
+    if (why === "postal_comparison") return 38;
     if (why === "matching_text") return 48;
     // A reference the user did not ask for should not outrank a pair
     // answering a question about several named subjects.
@@ -197,6 +232,36 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     if (why === "distinctive_overlap") return 10;
     if (why === "topic_and_time" || why === "same_chat_and_topic" || why === "confirmed_pair_and_topic") return 0;
     return 24;
+  }
+  const intent = foldText(query);
+  const ownUpdates = /\b(?:i-am|le-am|am) (?:confirmat|zis|spus|scris|verificat|cerut|promis|trimis|explicat)\b/u.test(
+    intent
+  );
+  const ordinal =
+    /\b(?:pe|din|on) (\d{1,2})\b(?! (?:ianuarie|februarie|martie|aprilie|mai|iunie|iulie|august|septembrie|octombrie|noiembrie|decembrie))/u.exec(
+      intent
+    )?.[1];
+  const repeatedText = /\b(?:aceeasi|acelasi|identic\w*|same)\b/u.test(intent);
+  const temporal = /\b(?:imediat|minute|shortly|immediately|minutes)\b/u.test(foldText(query));
+  const nextDay = /\b(?:a doua zi|next day)\b/u.test(foldText(query));
+  function pairing(a: Evidence, b: Evidence, why: string) {
+    if (!relation) return 0;
+    const gap = Math.abs(Date.parse(a.timestamp) - Date.parse(b.timestamp)) / hour;
+    const compare = why === "requested_subject" || why === "two_clauses" || why === "postal_comparison";
+    let score = 0;
+    // Prefer the sender requested by the question when several replies
+    // use the same terminology. Never treat direction as a link.
+    if (ownUpdates && a.from_me && b.from_me) score += 5;
+    if (ordinal && new RegExp("\\b" + ordinal + "(?:th|st|nd|rd)\\b", "iu").test((a.text ?? "") + " " + (b.text ?? "")))
+      score += 5;
+    if (repeatedText && a.text && a.text === b.text && !a.truncated && !b.truncated && a.text.length >= 40) score += 48;
+    if (compare) {
+      if (temporal) score += 28 / (1 + gap * 30);
+      if (nextDay) score += gap >= 5 && gap <= 40 ? 18 : -12;
+      if (a.truncated || b.truncated) score -= 7;
+      if (gap <= 12) score += 6 / (1 + gap);
+    }
+    return score;
   }
   const pairs = [];
   if (limit >= 2)
@@ -211,6 +276,7 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
               a.score +
               b.score +
               bonus(why) +
+              pairing(a.item, b.item, why) +
               (relatedPair(a.item, b.item, Math.abs(Date.parse(a.item.timestamp) - Date.parse(b.item.timestamp)))
                 ? 30
                 : 0) -
@@ -291,7 +357,15 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   for (const item of selected.slice(units.length * 2)) if (!item.anchor_id) units.push([item]);
   const comparison = (items: Evidence[]) =>
     items.length === 2 &&
-    relatedPair(items[0], items[1], Math.abs(Date.parse(items[0].timestamp) - Date.parse(items[1].timestamp)));
+    (() => {
+      const why = reason(items[0], items[1]);
+      return why === "two_clauses" ||
+        why === "requested_subject" ||
+        why === "postal_comparison" ||
+        why === "indexed_details"
+        ? why
+        : relatedPair(items[0], items[1], Math.abs(Date.parse(items[0].timestamp) - Date.parse(items[1].timestamp)));
+    })();
   for (const unit of units) {
     const group = comparison(unit)
       ? undefined

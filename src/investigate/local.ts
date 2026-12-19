@@ -8,8 +8,12 @@ import { z } from "zod";
 import { readDaemon } from "../daemon.js";
 import { searchDirect, verifyOwner } from "./direct.js";
 import { archive } from "./archive.js";
-import { identifier, isRow, type Source } from "./evidence.js";
-import { investigate, linksSchema, SourceError, type Call, type Input } from "./engine.js";
+import { identifier, isRow, type Source, type Evidence } from "./evidence.js";
+import { memorySettings, messengerRows } from "./refresh.js";
+import { openMemory } from "./memory-index.js";
+import { Sequences } from "./sequence.js";
+import { plan } from "./plan.js";
+import { investigate, linksSchema, SourceError, schema, searchRange, type Call } from "./engine.js";
 
 function whatsapp() {
   const data = process.env.WAZAP_DATA_DIR ?? join(homedir(), ".wazap");
@@ -39,7 +43,16 @@ function whatsapp() {
 
 const configSchema = z.strictObject({ account_id: identifier, mezzenger_db: z.string().min(1), pairs: linksSchema });
 
-export async function local(input: Input, signal?: AbortSignal) {
+export const localSchema = schema.extend({
+  context_for: z
+    .strictObject({ source: z.enum(["whatsapp", "mezzenger"]), chat_id: identifier, message_id: identifier })
+    .optional()
+    .describe(
+      "Repeat the same search with one primary citation to request its adjacent messages. Requires a fresh authorized match; not a chat reader."
+    ),
+});
+export async function local(request: z.input<typeof localSchema>, signal?: AbortSignal, preview = false) {
+  const { context_for, ...input } = localSchema.parse(request);
   const {
     INVESTIGATE_WAZAP_ACCOUNT: account,
     INVESTIGATE_MEZZENGER_BIN: bin,
@@ -52,6 +65,21 @@ export async function local(input: Input, signal?: AbortSignal) {
   const readOnly = process.env.INVESTIGATE_MEZZENGER_READ_ONLY === "1";
   let dir: string | undefined;
   let opening: Promise<unknown> | undefined;
+  let pinnedFile: string | undefined;
+  let replaced = false;
+  async function archiveIdentity() {
+    const file = await lstat(db!, { bigint: true });
+    if (!file.isFile()) throw new SourceError("backend_error");
+    return file.dev + "/" + file.ino;
+  }
+  async function assertArchive() {
+    if (pinnedFile === undefined) return;
+    const current = await archiveIdentity().catch(() => undefined);
+    if (replaced || current !== pinnedFile) {
+      replaced = true;
+      throw new SourceError("backend_error");
+    }
+  }
   let http: StreamableHTTPClientTransport | undefined;
   const clients = new Map<Source, Client>();
   async function connect(source: Source, abort: AbortSignal) {
@@ -80,6 +108,7 @@ export async function local(input: Input, signal?: AbortSignal) {
         )
           throw new SourceError("backend_error");
         abort.throwIfAborted();
+        if (settings) pinnedFile = await archiveIdentity();
         const reader = new StdioClientTransport({
           command: bin,
           args: ["serve", "-archive-only", "-read-only", "-db", db],
@@ -107,6 +136,9 @@ export async function local(input: Input, signal?: AbortSignal) {
   if (readOnly && process.env.INVESTIGATE_MEZZENGER_CONCEPTS === "1") concepts.push("mezzenger");
   const root = process.env.WAZAP_DATA_DIR ?? join(homedir(), ".wazap");
   const guard = pin ? () => !!account && verifyOwner(root, account, pin) : undefined;
+  const settings = !input.person && !input.include_groups && !plan(input.query).exact ? memorySettings() : undefined;
+  const seq = settings ? new Sequences(input.query, openMemory(settings, input.query), input.timezone) : undefined;
+  const range = searchRange(input);
   const call: Call = async (source, name, args, abort, deadline) => {
     if (name !== "search" && name !== "find_contact") throw new SourceError("backend_error");
     const client = clients.get(source) ?? (await connect(source, abort));
@@ -121,7 +153,8 @@ export async function local(input: Input, signal?: AbortSignal) {
       args.match = "words";
     if (args.concepts && source === "whatsapp") {
       if (!pin || !account || args.account_id !== account) throw new SourceError("backend_error");
-      return searchDirect(
+      let direct: Evidence[] = [];
+      const result = searchDirect(
         root,
         account,
         pin,
@@ -129,16 +162,73 @@ export async function local(input: Input, signal?: AbortSignal) {
         args.since ? Date.parse(String(args.since)) : 0,
         args.until ? Date.parse(String(args.until)) : Number.MAX_SAFE_INTEGER,
         abort,
-        Math.min(deadline, performance.now() + 1500)
+        Math.min(deadline, performance.now() + 1500),
+        seq
+          ? (rows) => {
+              direct = rows;
+            }
+          : undefined
       );
+      return seq ? seq.extend(source, result, direct, args.concepts as string[][]) : result;
     }
     const response = await client.callTool({ name, arguments: args }, undefined, { signal: abort });
     if (response.isError) throw new SourceError("backend_error");
     if (!isRow(response.structuredContent)) throw new SourceError("structured_required");
+    if (
+      seq &&
+      settings &&
+      args.concepts &&
+      source === "mezzenger" &&
+      !response.structuredContent.error &&
+      !response.structuredContent.isError
+    ) {
+      try {
+        await assertArchive();
+        const { entries, capped } = await messengerRows(settings, range.since, range.until, abort);
+        await assertArchive();
+        abort.throwIfAborted();
+        return seq.extend(
+          source,
+          capped ? { ...response.structuredContent, scan_capped: true } : response.structuredContent,
+          entries,
+          args.concepts as string[][]
+        );
+      } catch {
+        abort.throwIfAborted();
+        // The authorized native pass remains usable without local context.
+        return { ...response.structuredContent, scan_capped: true };
+      }
+    }
     return response.structuredContent;
   };
   try {
-    return await investigate(input, call, { account, links: config?.pairs, signal, concepts, guard });
+    const result = await investigate(input, call, {
+      account,
+      links: config?.pairs,
+      signal,
+      concepts,
+      guard,
+      ...(seq ? { adaptive: concepts, boost: seq.boost.bind(seq), related: seq.memory?.related } : {}),
+    });
+    // Never combine results from a replaced archive, even if each reader
+    // internally completed its own consistent snapshot.
+    await assertArchive();
+    if (!seq && !context_for) return result;
+    return {
+      ...result,
+      memory: seq?.details(
+        result.timeline,
+        context_for,
+        preview ? result.episodes.flatMap((e) => e.indices) : false
+      ) ?? {
+        indexed: false,
+        anchor_found: false,
+        hints: [],
+        context: [],
+        sources: [],
+        guidance: "Context unavailable for this search.",
+      },
+    };
   } finally {
     await http?.terminateSession().catch(() => {});
     await Promise.allSettled([...clients.values()].map((client) => client.close()));

@@ -244,11 +244,11 @@ export function conceptGroups(query: string) {
 
 // Score independent details. Frequent matches (a signature, a widely
 // mentioned name) should not crowd out the other half of a question.
-export function relevance(query: string) {
+export function relevance(query: string, groups = conceptGroups(query)) {
   const keys = keywordsFor(query.replace(/(\d)\.(?=\d{3}\b)/gu, "$1"));
   const wanted = new Set<string | string[]>();
   const extra = new Map<string, string | string[]>();
-  for (const [first, ...rest] of conceptGroups(query)) {
+  for (const [first, ...rest] of groups) {
     const representative = family(first) ?? first;
     for (const word of [first, ...rest]) extra.set(word, representative);
   }
