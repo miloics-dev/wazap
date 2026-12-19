@@ -96,7 +96,9 @@ Some questions ask for details that naturally occur in different messages. The f
 | `roster_details` | An entry in a short list and a request for details about that entry | 14 days |
 | `departure_date` | Travel in the requested month for the same subject, with a specific day in at least one message | 24 hours |
 | `repeated_address` | When explicitly comparing addresses, the same written street, building and locality through the postcode. The `shared_location` association makes no claim about trips or people. | 45 days |
-| `date_options` | Both messages mention all numeric dates requested for a trip or booking | 48 hours |\n| `incident_detail` | A short alert and an explanation referring to the same subject and an additional term in the question | 15 minutes |\n| `requested_references` | Every requested code occurs independently on both sides | 45 days |
+| `date_options` | Both messages mention all numeric dates requested for a trip or booking | 48 hours |
+| `incident_detail` | A short alert and an explanation referring to the same subject and an additional term in the question | 15 minutes |
+| `requested_references` | Every requested code occurs independently on both sides | 45 days |
 
 A corroborated pair is considered as a unit during grouping. Every pair of primary messages in an episode must qualify. A single shared name, date or price is insufficient. These language rules use Romanian and English wording and can miss paraphrases or confuse similar events. Check the original citations before concluding that a particular address, recipient or date is correct.
 
