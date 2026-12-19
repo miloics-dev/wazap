@@ -71,15 +71,17 @@ export function eventLinks(query: string) {
     if (!cache.has(item)) cache.set(item, parts(item.text ?? ""));
     return cache.get(item)!;
   }
-  function evidence(a: Evidence, b: Evidence, delta: number) {
+  function evidence(a: Evidence, b: Evidence, delta: number, complementary = false) {
     if (a.source === b.source || !a.text || !b.text || a.anchor_id || b.anchor_id || a.chat_kind || b.chat_kind) return;
     const x = get(a),
       y = get(b);
     const labels = new Set([...x.labels, ...y.labels]);
     const requested = [...labels].filter((n) => q.words.has(n));
     // Two separately named subjects with boilerplate in common are not
-    // corroborating evidence for either one.
+    // corroborating evidence for either one. An explicit two-clause
+    // comparison can have independently supported subjects on each side.
     if (
+      !complementary &&
       requested.some((n) => x.labels.has(n) && !y.words.has(n)) &&
       requested.some((n) => y.labels.has(n) && !x.words.has(n)) &&
       !requested.some((n) => x.words.has(n) && y.words.has(n))

@@ -1,5 +1,6 @@
 import { foldText } from "../db/fold.js";
 import { body, type Evidence } from "./evidence.js";
+import { restrictedForms } from "./retrieval-forms.js";
 import { conceptGroups, type plan } from "./plan.js";
 
 // Only for retrieval in the restricted reader. These are search hints, not
@@ -84,7 +85,7 @@ for (const line of [
   "durată durează dura duratei duration time times timings timing takes",
   "maro brun brown",
   "plic plicul plicuri envelope envelopes",
-  "cutie cutia cutii box boxes",
+  "cutie cutia cutiei cutii box boxes",
   "lucruri lucrurile things items stuff",
   "tutun tobacco tabac",
   "țigări țigările cigarettes cigarette",
@@ -137,6 +138,7 @@ export function adaptiveGroups(query: string, standard = conceptGroups(query)) {
         "england",
         "anglia"
       );
+    candidates.push(...restrictedForms(group[0], q));
     for (const token of candidates) {
       if (group.length === 16) break;
       if (!seen.has(token)) {
@@ -193,6 +195,16 @@ export function adaptiveRank(query: string, groups: string[][], eligible: Eviden
   const postal = /\b(?:postale?|postcode|adresa|adresei|adrese|oras\w*|sedi\w*|street|address)\b/u.test(q);
   const pricing = /\b(?:suma|cat|cost\w*|pret\w*|tarif\w*|how much)\b/u.test(q);
   const hours = /\b(?:ore|ora|minute|pauza|durata|hours|time|minutes)\b/u.test(q);
+  const exactWords = new Set(words(query));
+  // A requested language helps distinguish parallel translations. Use only
+  // a cluster of function words in the visible text, never names or locales.
+  const language = /\b(?:in franceza|in french)\b/u.test(q)
+    ? /\b(?:bonjour|merci|vous|nous|je|avec|les|des|pour|une|dans|votre|notre|sont|est)\b/gu
+    : /\b(?:in engleza|in english)\b/u.test(q)
+      ? /\b(?:hello|thanks|you|will|can|the|with|for|your|are|that|this)\b/gu
+      : /\b(?:in romana|in romanian)\b/u.test(q)
+        ? /\b(?:buna|multumesc|este|pentru|sunt|avem|care|mai|daca|inca|sa|dar)\b/gu
+        : undefined;
   const humour = /\b(?:glum\w*|amuzant\w*|joke|funny)\b/u.test(q);
   const grammaticalGender = /\bmasculin\b/u.test(q)
     ? /\b(?:el|lui|he|his|him)\b/u
@@ -203,26 +215,46 @@ export function adaptiveRank(query: string, groups: string[][], eligible: Eviden
   const names = new Set((query.match(/\p{Lu}\p{Ll}{2,}/gu) ?? []).map(foldText));
   const named = new Set(groups.flatMap(([label], i) => (names.has(label) ? [i] : [])));
   const counts = groups.map(() => 0);
-  const signals = new Map<Evidence, { ids: Set<number>; paired: boolean }>();
+  const signals = new Map<Evidence, { ids: Set<number>; paired: boolean; phrase: boolean }>();
   const generic =
     /^(?:iunie|iulie|august|septembrie|octombrie|noiembrie|decembrie|ianuarie|februarie|martie|aprilie|doi|trei|patru|cinci|data|date|datele|ultima|primul|prima|foarte|pentru|inainte|dupa|avea|acum)$/u;
+  const schedule = /\b(?:cand|data|datele|luna|program\w*|rezerv\w*|calendar|date|when|month|booking\w*)\b/u.test(q);
+  const months = /^(?:ianuarie|februarie|martie|aprilie|iunie|iulie|august|septembrie|octombrie|noiembrie|decembrie)$/u;
+  const monthKeys = new Set(groups.flatMap(([label], i) => (months.test(label) ? [i] : [])));
   const genericKeys = new Set(groups.flatMap(([word], i) => (generic.test(word) ? [i] : [])));
+  // A short phrase in the query is a stronger signal than any two
+  // nearby words. Translation may reverse the noun and adjective.
+  const pairs = new Set<number>();
+  const pair = (a: number, b: number) => Math.min(a, b) * groups.length + Math.max(a, b);
+  for (const part of q.split(/[,;.!?]|\b(?:si|sau|iar|apoi|dar|and|or|but|then)\b/u)) {
+    let previous = -1;
+    let at = -10;
+    for (const [index, word] of words(part).entries()) {
+      const id = lookup.get(word);
+      if (id === undefined || genericKeys.has(id)) continue;
+      if (index - at <= 2 && previous !== id) pairs.add(pair(previous, id));
+      previous = id;
+      at = index;
+    }
+  }
   for (const item of eligible) {
     if (item.chat_kind || item.anchor_id || !item.text) continue;
     const ids = new Set<number>();
     let paired = false;
+    let phrase = false;
     let last = -1;
     let at = -10;
     for (const [index, word] of words(item.text).entries()) {
       const id = lookup.get(word);
       if (id === undefined || genericKeys.has(id)) continue;
       if (index - at <= 6 && id !== last) paired = true;
+      if (index - at <= 2 && pairs.has(pair(last, id))) phrase = true;
       at = index;
       last = id;
       ids.add(id);
     }
     for (const id of ids) counts[id]++;
-    signals.set(item, { ids, paired });
+    signals.set(item, { ids, paired, phrase });
   }
   return (item: Evidence) => {
     const s = signals.get(item);
@@ -234,12 +266,34 @@ export function adaptiveRank(query: string, groups: string[][], eligible: Eviden
     // Ordinals alone are generic. Next to a postcode they can identify
     // the requested stop on a numbered itinerary.
     const numbered = location && words(text).some((t) => /^\d{1,2}$/u.test(t) && lookup.has(t));
-    if (!s.ids.size && !numbered) return 0;
     const contact = words(item.chat_name ?? "").some((t) => {
       const id = lookup.get(t);
       return id !== undefined && named.has(id) && !s.ids.has(id);
     });
+    // A month alone is generic. If the question explicitly asks for a
+    // date and names this chat, a written month can itself be the answer.
+    // The original chat label alone remains insufficient.
+    const dated =
+      schedule && contact && monthKeys.size > 0 && words(text).some((t) => monthKeys.has(lookup.get(t) ?? -1));
+    if (!s.ids.size && !numbered && !dated) return 0;
     let score = contact ? 7 : 0;
+    if (dated) {
+      score += s.ids.size ? 3 : 10;
+      if (
+        /\b(?:\d{1,2}(?:st|nd|rd|th)|need|please|cancel\w*|reschedul\w*|first|prim\w*|aman\w*|anulat\w*)\b/u.test(text)
+      )
+        score += 6;
+    }
+    if (language && new Set(text.match(language) ?? []).size >= 3) score += 25;
+    // A held key often duplicates the final vowel in chat. Score only an
+    // exact correction of a long query word beside another independent hit.
+    if (
+      s.ids.size &&
+      words(text).some(
+        (w) => w.length >= 7 && /([a-z])\1$/u.test(w) && !lookup.has(w) && exactWords.has(w.slice(0, -1))
+      )
+    )
+      score += 16;
     if (location) score += 8;
     if (numbered) score += 8;
     if (humour && /(?:😂|🤣|😆|\b(?:haha\w*|lol|glum\w*|jok\w*)\b)/u.test(text)) score += 8;
@@ -251,8 +305,9 @@ export function adaptiveRank(query: string, groups: string[][], eligible: Eviden
       score += 4;
     if (hours && /\b\d{1,2}\s*(?:hr|h|hrs|hours?|ore|mins?|minute?s?)\b/u.test(text)) score += 6;
     if (countsAsked && /\b\d{1,2} \p{L}{3,}\b/u.test(text)) score += 3;
-    if (s.paired) score += 3;
+    if (s.paired) score += s.phrase ? 8 : 3;
     const rarest = Math.min(signals.size, ...[...s.ids].map((id) => counts[id]));
+    if (contact && s.ids.size === 1 && rarest <= Math.max(2, signals.size * 0.1)) score += 6;
     score += Math.min(9, 1.6 * Math.log2((signals.size + 1) / (rarest + 1)));
     return score;
   };

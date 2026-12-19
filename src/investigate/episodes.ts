@@ -1,3 +1,5 @@
+import { alignment } from "./alignment.js";
+import { groupingIntent } from "./grouping-intent.js";
 import { questionParts } from "./question-parts.js";
 import { comparisons } from "./comparisons.js";
 import { relatedDetails } from "./related.js";
@@ -58,6 +60,12 @@ export function organize(
   const specific = relatedDetails(query);
   const compare = comparisons(query);
   const viable = new Set<Evidence>();
+  const fit = relation ? alignment(query, timezone) : undefined;
+  const policy = relation ? groupingIntent(query) : undefined;
+  if (fit)
+    ranked = ranked
+      .map(({ item, score }) => ({ item, score: score + fit.score(item) }))
+      .sort((a, b) => b.score - a.score);
   const parts = relation ? questionParts(query, timezone) : undefined;
   const relatedPair = (a: Evidence, b: Evidence, delta: number) => specific(a, b, delta) ?? compare(a, b, delta);
   const related = relevance(query);
@@ -94,15 +102,24 @@ export function organize(
     return x.refs.size === 1 && y.refs.size === 1 && [...x.refs].some((ref) => y.refs.has(ref));
   }
   function reason(a: Evidence, b: Evidence) {
+    const why = candidateReason(a, b);
+    if (fit && (why === "requested_subject" || why === "subject_details") && !fit.supportsSubject(a, b)) return;
+    return why;
+  }
+  function candidateReason(a: Evidence, b: Evidence) {
     if (a.anchor_id || b.anchor_id || a.chat_kind || b.chat_kind) return;
     const delta = Math.abs(Date.parse(a.timestamp) - Date.parse(b.timestamp));
+    if (policy && a.source !== b.source && !policy.compatible(a, b)) return;
     if (compareAddress) return compareAddress(a, b) ? "repeated_address" : undefined;
-    const partsReason = viable.has(a) && viable.has(b) ? parts?.(a, b, delta) : undefined;
-    if (delta > 45 * 24 * hour)
-      return partsReason === "repeated_address" || partsReason === "postal_comparison" ? partsReason : undefined;
+    const partsReason =
+      viable.has(a) && viable.has(b) ? (parts?.(a, b, delta) ?? fit?.comparison(a, b, delta)) : undefined;
+    if (delta > 45 * 24 * hour && (partsReason === "repeated_address" || partsReason === "postal_comparison"))
+      return partsReason;
+    if (delta > 45 * 24 * hour && !partsReason) return;
     const x = describe(a),
       y = describe(b);
     if (requested.size >= 2) {
+      if (delta > 45 * 24 * hour) return;
       if ([...requested].every((ref) => x.refs.has(ref) && y.refs.has(ref))) return "requested_references";
       return;
     }
@@ -130,9 +147,10 @@ export function organize(
       new Set([...relevant(a), ...relevant(b)]).size < 2
     )
       return;
+    if (delta > 45 * 24 * hour) return partsReason;
     const contextual = relatedPair(a, b, delta);
     if (contextual) return contextual;
-    const association = linksInText(a, b, delta);
+    const association = linksInText(a, b, delta, partsReason === "two_clauses" && fit?.complementary(a, b));
     if (association === false) return sameCode ? "shared_reference" : undefined;
     if (association) return association;
     const detail = complementary?.(a, b, delta);
@@ -214,9 +232,10 @@ export function organize(
   }
   // Secondary comparison rules must not rescue weak matches far down
   // a crowded list. An independent, structured reference can still do so.
-  if (parts)
+  if (parts || fit)
     for (const pool of Object.values(pools)) {
-      for (const hit of pool.slice(0, 8)) if (hit.score >= Math.max(20, pool[0].score - 25)) viable.add(hit.item);
+      for (const hit of pool.slice(0, 10))
+        if (hit.score >= Math.max(20, pool[0].score - (fit ? 45 : 25))) viable.add(hit.item);
     }
   // Prioritize pairs answering both parts of the question over incidental
   // duplicated templates or nearby mentions of a code.
@@ -248,16 +267,19 @@ export function organize(
     if (!relation) return 0;
     const gap = Math.abs(Date.parse(a.timestamp) - Date.parse(b.timestamp)) / hour;
     const compare = why === "requested_subject" || why === "two_clauses" || why === "postal_comparison";
-    let score = 0;
+    let score = compare ? (fit?.bonus(a, b, gap * hour) ?? 0) : 0;
+    if (fit && (why === "travel_expense" || why === "test_followup" || why === "fee_followup"))
+      score += Math.min(24, fit.bonus(a, b, gap * hour) + 12);
     // Prefer the sender requested by the question when several replies
     // use the same terminology. Never treat direction as a link.
     if (ownUpdates && a.from_me && b.from_me) score += 5;
     if (ordinal && new RegExp("\\b" + ordinal + "(?:th|st|nd|rd)\\b", "iu").test((a.text ?? "") + " " + (b.text ?? "")))
       score += 5;
+    if (fit && !repeatedText && a.text && a.text === b.text && a.text.length > 140) score -= 20;
     if (repeatedText && a.text && a.text === b.text && !a.truncated && !b.truncated && a.text.length >= 40) score += 48;
     if (compare) {
       if (temporal) score += 28 / (1 + gap * 30);
-      if (nextDay) score += gap >= 5 && gap <= 40 ? 18 : -12;
+      if (nextDay && !fit) score += gap >= 5 && gap <= 40 ? 18 : -12;
       if (a.truncated || b.truncated) score -= 7;
       if (gap <= 12) score += 6 / (1 + gap);
     }
@@ -287,7 +309,11 @@ export function organize(
               // when the underlying evidence is otherwise comparable.
               (why === "named_roster" ? 14 : 3) /
                 (1 + Math.abs(Date.parse(a.item.timestamp) - Date.parse(b.item.timestamp)) / hour) +
-              (why !== "shared_reference" && matchingReference(describe(a.item), describe(b.item)) ? 12 : 0),
+              (why !== "shared_reference" &&
+              (!fit || requested.size || subjects.length < 2) &&
+              matchingReference(describe(a.item), describe(b.item))
+                ? 12
+                : 0),
           });
       }
   pairs.sort((a, b) => b.score - a.score);

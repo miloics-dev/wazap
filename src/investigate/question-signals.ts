@@ -82,15 +82,26 @@ const numberWords = new Map(
     opt: 8,
     noua: 9,
     zece: 10,
+    cincisprezece: 15,
+    douazeci: 20,
+    treizeci: 30,
+    one: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    ten: 10,
+    fifteen: 15,
+    thirty: 30,
   })
 );
 const units = new Map<string, string>();
 for (const group of [
-  "ora ore hour hours hrs",
+  "ora ore hour hours hrs hr h",
   "zi zile day days",
   "luna luni month months",
   "saptamana saptamani week weeks",
-  "minute minut min minutes",
+  "minute minut min mins minutes",
   "kg kilograme kilos",
 ]) {
   const [first, ...rest] = group.split(" ");
@@ -98,12 +109,35 @@ for (const group of [
 }
 function quantities(s: string) {
   const out = new Set<string>();
-  for (const match of s.matchAll(/\b([a-z]+|\d+)\s+(?=([a-z]+)\b)/gu)) {
-    const unit = units.get(match[2]);
-    const n = numberWords.get(match[1]) ?? Number(match[1]);
-    if (unit && n > 0) out.add(n + unit);
+  for (const match of s.matchAll(/(?<!\d[.,:])\b(?:(\d+)\s*|([a-z]+)\s+)(?:de )?(?=([a-z]+)\b)/gu)) {
+    const unit = units.get(match[3]);
+    const n = numberWords.get(match[2]) ?? Number(match[1]);
+    if (unit && n > 0 && n < 100000) out.add(unit === "ora" ? n * 60 + "minute" : n + unit);
   }
+  if (/\b(?:sfert de ora|quarter (?:of )?(?:an )?hour)\b/u.test(s)) out.add("15minute");
+  if (/\b(?:jumatate de ora|half (?:an )?hour)\b/u.test(s)) out.add("30minute");
   return out;
+}
+const monthNumber = new Map<string, number>();
+for (const list of [
+  months,
+  "january february march april may june july august september october november december".split(" "),
+  "jan feb mar apr may jun jul aug sep oct nov dec".split(" "),
+  "ian feb mar apr mai iun iul aug sept oct nov dec".split(" "),
+])
+  list.forEach((name, i) => monthNumber.set(name, i + 1));
+
+// A day and a spelled month in the text may answer a calendar question.
+// Keep this distinct from the original message timestamp and search range.
+function writtenDate(text: string, requested: Set<number>) {
+  for (const match of text.matchAll(
+    /\b(?=(?:(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,})|([a-z]{3,})\s+(\d{1,2})(?:st|nd|rd|th)?)\b)/gu
+  )) {
+    const day = Number(match[1] ?? match[4]);
+    const month = monthNumber.get(match[2] ?? match[3]);
+    if (day > 0 && day <= 31 && month && (!requested.size || requested.has(month))) return true;
+  }
+  return false;
 }
 export function timeSignals(query: string, timezone: string) {
   const q = foldText(query);
@@ -113,21 +147,31 @@ export function timeSignals(query: string, timezone: string) {
   const hints = [...q.matchAll(/\b(?:(\d{1,2}|inceput\w*|mijloc\w*|sfarsit\w*) (?:de |lui )?)?([a-z]+)\b/gu)].flatMap(
     (m) => {
       const month = months.indexOf(m[2]) + 1;
-      if (!month || (month === 5 && !m[1] && !/\bin mai\b/u.test(q))) return [];
+      if (!month || (month === 5 && !m[1] && !/\b(?:in|din|luna|lui) mai\b(?! (?:mult|putin))/u.test(q))) return [];
       return [{ month, when: m[1] }];
     }
   );
+  // Carry a spelled month over a coordinated pair of explicit days, but
+  // never infer it from unrelated numbers, message timestamps or wall time.
+  for (const match of q.matchAll(/\bpe (\d{1,2}) (?:si|sau) (?:pe )?(\d{1,2}) ([a-z]+)\b/gu)) {
+    const month = months.indexOf(match[3]) + 1;
+    if (month && [Number(match[1]), Number(match[2])].every((n) => n >= 1 && n <= 31))
+      hints.push({ month, when: match[1] });
+  }
   const unqualified = days.filter((n) => !hints.some((h) => Number(h.when) === n));
   const dates = /\b(?:datele|date|interval|dates)\b/u.test(q);
+  const written = /\b(?:ce (?:data|zi)|datele|intre ce date|what date|which day)\b/u.test(q);
+  const requested = new Set(hints.map((h) => h.month));
   const date = hints.length
     ? new Intl.DateTimeFormat("en", { timeZone: timezone, day: "numeric", month: "numeric" })
     : undefined;
   return (item: Evidence, contributions: number) => {
     if (item.anchor_id || !item.text || !contributions) return 0;
     let score = 0;
-    if (numbers.size || hyphens.length || unqualified.length || dates) {
+    if (numbers.size || hyphens.length || unqualified.length || dates || written) {
       const text = foldText(item.text);
-      if (numbers.size && [...quantities(text)].some((n) => numbers.has(n))) score += 11;
+      if (numbers.size && [...quantities(text)].some((n) => numbers.has(n))) score += 15;
+      if (written && writtenDate(text, requested)) score += 7;
       if (hyphens.some((p) => text.includes(p))) score += 10;
       if (dates && /\b\d{1,2}(?:st|nd|rd|th)\s*[-/]\s*\d{1,2}(?:st|nd|rd|th)\b/u.test(text)) score += 12;
       if (unqualified.some((n) => new RegExp("\\b" + n + "(?:st|nd|rd|th)\\b", "u").test(text))) score += 13;

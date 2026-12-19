@@ -1,5 +1,6 @@
 import { foldText } from "../db/fold.js";
 import type { Evidence } from "./evidence.js";
+import { groupingIntent } from "./grouping-intent.js";
 import { localForms } from "./variants.js";
 import { conceptGroups } from "./plan.js";
 
@@ -13,6 +14,7 @@ const weak =
 // it. Contact names corroborate explicit participants, never identities.
 export function comparisons(query: string) {
   const q = foldText(query);
+  const intent = groupingIntent(query);
   const groups = conceptGroups(query);
   const proper = new Set((query.match(/\b\p{Lu}\p{Ll}{2,}\b/gu) ?? []).map(foldText));
   const named = new Set<number>(),
@@ -106,7 +108,7 @@ export function comparisons(query: string) {
     ) {
       return "matching_text";
     }
-    if (separate || !compound || x.literal === y.literal) return;
+    if (separate || !compound || x.literal === y.literal || !intent.compatible(a, b)) return;
     // A requested subject must be present in both bodies, accompanied by
     // different details from the question. A mention in a greeting alone
     // cannot connect documents about different subjects.
