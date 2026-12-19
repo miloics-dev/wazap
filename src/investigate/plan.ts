@@ -1,3 +1,4 @@
+import { localForms } from "./variants.js";
 import { inflectionForms, isFirstName } from "../db/names.js";
 import { foldText } from "../db/fold.js";
 import { QUERY_STOPWORDS } from "../db/vectors.js";
@@ -220,12 +221,19 @@ export function conceptGroups(query: string) {
   const groups: string[][] = [];
   const seen = new Set<string>();
   for (const token of tokens) {
-    const bare = token.replace(/-(?:ul|ului|urile|urilor)$/iu, "");
+    const bare = token.replace(/-(?:ul|ului|uri|urile|urilor)$/iu, "");
     const word = foldText(bare);
     if (seen.has(word)) continue;
-    const forms = [word, ...(family(bare) ?? []).map(foldText)];
+    const forms = localForms(bare);
+    if (/^\p{L}{3,}-\p{L}{3,}$/u.test(bare)) forms.push(...word.split("-"));
     if (word === "mie" && tokens.includes("1000")) forms.push("1000");
-    if (title.test(bare)) forms.push(nameBase(bare), word + "s");
+    if (title.test(bare)) {
+      forms.push(nameBase(bare), word + "s");
+      // A genitive spelling is a retrieval hint, never a contact mapping.
+      if (word.length >= 6 && word.endsWith("ei")) forms.push(word.slice(0, -2) + "a");
+      if (word.length >= 6 && word.endsWith("ai")) forms.push(word.slice(0, -1));
+    }
+    if (seen.has(forms[0])) continue;
     const part = [...new Set(forms)].filter((x) => /^[\p{L}\p{N}]{1,40}$/u.test(x) && !seen.has(x)).slice(0, 16);
     if (part.length) groups.push(part);
     for (const f of part) seen.add(f);
@@ -239,9 +247,10 @@ export function conceptGroups(query: string) {
 export function relevance(query: string) {
   const keys = keywordsFor(query.replace(/(\d)\.(?=\d{3}\b)/gu, "$1"));
   const wanted = new Set<string | string[]>();
-  const extra = new Map<string, string>();
+  const extra = new Map<string, string | string[]>();
   for (const [first, ...rest] of conceptGroups(query)) {
-    for (const word of [first, ...rest]) extra.set(word, first);
+    const representative = family(first) ?? first;
+    for (const word of [first, ...rest]) extra.set(word, representative);
   }
   // A case ending or a missing apostrophe can change the spelling of a
   // requested name. Use variants only for scoring, never identity resolution.
@@ -263,7 +272,7 @@ export function relevance(query: string) {
     for (const n of text.match(/\b\d{1,2}\b/gu) ?? []) if (extra.has(n)) tokens.push(n);
     if (short) tokens.push(...(text.match(/(?<![\p{L}\p{N}])\p{L}{2}(?![\p{L}\p{N}])/gu) ?? []));
     for (const t of tokens) {
-      const word = t.replace(/-(?:ul|ului|urile|urilor)$/iu, "");
+      const word = t.replace(/-(?:ul|ului|uri|urile|urilor)$/iu, "");
       const k = family(word) ?? inflected.get(foldText(word)) ?? foldText(word);
       if (wanted.has(k)) matches.add(k);
       else if (extra.has(foldText(word))) matches.add(extra.get(foldText(word))!);

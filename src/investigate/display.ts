@@ -3,6 +3,11 @@ import type { Source } from "./evidence.js";
 
 const platforms: Record<Source, string> = { whatsapp: "WhatsApp", mezzenger: "Messenger" };
 const reasons = {
+  matching_text: "același text în cele două conversații, verifică destinatarii",
+  subject_details: "același nume și detalii complementare, identitatea trebuie verificată",
+  named_updates: "detalii din discuțiile cu interlocutorii menționați, legătura trebuie verificată",
+  parallel_updates: "aceleași detalii comunicate la interval scurt",
+  travel_progress: "etape compatibile ale unei deplasări, verifică ora și destinația",
   pickup_destination: "preluarea și destinația au repere și cod poștal comune",
   forwarded_contact: "aceeași fișă de contact primită și apoi trimisă",
   named_roster: "mai multe nume cerute apar împreună",

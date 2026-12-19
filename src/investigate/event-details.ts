@@ -30,57 +30,113 @@ function clean(raw: string) {
     .replace(/\s+/gu, " ");
 }
 
-// Comparing destinations is a different question from inferring a trip.
-// Require the whole street-to-postcode block, including building or flat.
-// Deliberately ignore names and telephone numbers outside that block.
+// A postal comparison may span separate trips. Compare the whole block,
+// including any building or flat, and never use telephone numbers as keys.
 export function repeatedAddress(query: string) {
   const q = clean(query);
-  if (
-    !/\b(?:adresa|adrese|address|addresses)\b/u.test(q) ||
-    !/\b(?:aceeasi adresa|adresa (?:comuna|(?:e |este |era )?aceeasi)|repet\w*|(?:doua|2) ori|same (?:postal )?address|address (?:is |was )?the same|repeated|twice)\b/u.test(
+  const apartment = /\b(?:acelasi apartament|apartamentul (?:e |este |era )?acelasi|same (?:apartment|flat))\b/u.test(
+    q
+  );
+  const destination =
+    /\b(?:aceeasi destinatie|destinatia (?:e |este |era )?aceeasi|repet\w*(?: in [a-z]+)? destinatia|(?:same|repeated) destination)\b/u.test(
       q
-    )
-  )
-    return;
+    );
+  // The repeated thing must be the place. A repeated trip or booking
+  // with an incidental address still needs the ordinary event checks.
+  const address =
+    /\b(?:aceeasi adresa|adresa (?:comuna|(?:e |este |era )?aceeasi)|repet\w*(?: in [a-z]+)? adres[ae]|adres[ae](?: [a-z-]+){0,5} (?:se repeta|(?:doua|2) ori))\b/u.test(
+      q
+    ) ||
+    /\b(?:(?:same|repeated) (?:postal )?address(?:es)?|address(?:es)? (?:is |was )?(?:the same|repeated)|address(?:es)?(?: [a-z-]+){0,5} twice)\b/u.test(
+      q
+    );
+  if (!apartment && !destination && !address) return;
   const street = /\b(?:street|st|road|rd|lane|avenue|drive|crescent|close|calea|strada|str|bulevardul|aleea)\b/u;
+  const frenchStreet = /^\d{1,5}[a-z]?(?: bis| ter)? (?:rue|route|chemin|boulevard|impasse|avenue|place|allee) [a-z]/u;
+  const subjects = apartment || destination ? q.match(/\b([a-z]{3,}) (?:si|and) ([a-z]{3,})\b/u)?.slice(1) : undefined;
+  const flat = /\b(?:unit|flat|apt|apartment|ap|apartament)\.?\s*#?\s*(\d+[a-z]?)\b/u;
+  const requestedUnit = flat.exec(q)?.[1];
+  const locality = /\b(?:langa|near|in) ([a-z]{3,})[.?!]?$/u.exec(q)?.[1];
+  const town = locality && !months.some((m) => m.test(locality)) ? locality : undefined;
   const labels = terms(query)
     .filter((t) => /^\p{Lu}\p{Ll}{2,}$/u.test(t))
     .map(foldText)
-    .filter((t) => !street.test(t) && !/^(?:adrese|adresa|aceeasi|same|address|addresses|which|repeated)$/u.test(t));
+    .filter(
+      (t) =>
+        !subjects?.includes(t) &&
+        !months.some((m) => m.test(t)) &&
+        !street.test(t) &&
+        !/^(?:adrese|adresa|aceeasi|acelasi|apartamentul|destinatia|same|address|addresses|which|repeated|did|does|was|were|destination|apartment|flat)$/u.test(
+          t
+        )
+    );
   const requestedStreet = q.split(" ").find((w, i, words) => labels.includes(w) && street.test(words[i + 1] ?? ""));
   const unit = /^(?:unit|flat|apt|apartment|suite|ap|apartament|bloc|scara)\b/u;
   const postcode = /\b([a-z]{1,2}\d[a-z\d]?\s*\d[a-z]{2}|\d{6})$/u;
   function block(item: Evidence) {
-    const lines = (item.text ?? "").split(/\r?\n/u).map((s) => clean(s).replace(/^(?:adresa|address)\s*:\s*/u, ""));
-    let found: { value: string; county?: string } | undefined;
+    const lines = (item.text ?? "")
+      .replace(/,[ \t]*(?=\r?\n)/gu, "")
+      .split(/\r?\n|,/u)
+      .map((s) => clean(s).replace(/^(?:adresa|address)\s*:\s*/u, ""));
+    const unitAfter = (end: number) => unit.test(lines[end + 1] || lines[end + 2] || "");
+    let found: { value: string; county?: string; subject?: string } | undefined;
     for (let start = 0; start < lines.length; start++) {
-      if (!street.test(lines[start]) || !/\d/u.test(lines[start].replace(postcode, ""))) continue;
+      const french = frenchStreet.test(lines[start]);
+      if (!french && (!street.test(lines[start]) || !/\d/u.test(lines[start].replace(postcode, "")))) continue;
       if (requestedStreet && !terms(lines[start]).includes(requestedStreet)) continue;
       let first = start;
       while (first > 0 && (!lines[first - 1] || unit.test(lines[first - 1]))) first--;
-      // Do not borrow the locality or postcode of the next entry in a list.
-      const tail = lines.slice(start, start + 6);
-      const offset = tail.findIndex((s) => postcode.test(s));
-      if (offset === -1 || tail.slice(1, offset + 1).some((s) => !s || street.test(s))) continue;
-      const end = start + offset;
-      // A unit after a postcode might belong to either entry.
-      if (unit.test(lines[end + 1] ?? "")) continue;
-      const code = postcode.exec(lines[end])![1];
-      const parts = lines
-        .slice(first, end + 1)
-        .join(", ")
-        .slice(0, -code.length)
-        .split(/\s*,\s*/u)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      // Only a labelled county may be absent. Keep all other components,
-      // including unit numbers and unlabelled districts, in the exact key.
-      const county = /^county [a-z'-]+(?: [a-z'-]+){0,2}$/u.test(parts.at(-1) ?? "") ? parts.pop() : undefined;
-      const value = parts.join(" ") + " " + code.replace(/\s/gu, "");
+      let value: string;
+      let county: string | undefined;
+      if (french) {
+        // A five-digit sequence alone is ambiguous. Require an adjacent
+        // locality and country, and normalize hyphenation only in the town.
+        const city = lines[start + 1];
+        if (!/^\d{5} [a-z][a-z '’-]*$/u.test(city ?? "") || lines[start + 2] !== "france" || unitAfter(start + 2))
+          continue;
+        value =
+          lines
+            .slice(first, start + 1)
+            .filter(Boolean)
+            .join(" ") +
+          " " +
+          city.replace(/-/gu, " ") +
+          " france";
+      } else {
+        const tail = lines.slice(start, start + 6);
+        const offset = tail.findIndex((s) => postcode.test(s));
+        if (offset === -1 || tail.slice(1, offset + 1).some((s) => !s || street.test(s) || frenchStreet.test(s)))
+          continue;
+        const end = start + offset;
+        if (unitAfter(end)) continue;
+        const code = postcode.exec(lines[end])![1];
+        const parts = lines.slice(first, end);
+        const suffix = lines[end].slice(0, -code.length).trim();
+        if (suffix) parts.push(suffix);
+        // Keep all but a labelled county, including unlabelled districts.
+        if (/^county [a-z'-]+(?: [a-z'-]+){0,2}$/u.test(parts.at(-1) ?? "")) county = parts.pop();
+        value = parts.filter(Boolean).join(" ") + " " + code.replace(/\s/gu, "");
+      }
+      const number = flat.exec(value)?.[1];
+      if ((apartment && !number) || (requestedUnit && number !== requestedUnit)) continue;
+      // Bind each requested subject to its own block, without borrowing
+      // an unrelated heading or accepting both subjects in the same one.
+      const heading = lines
+        .slice(Math.max(0, first - 3), first)
+        .filter(Boolean)
+        .slice(-2);
+      const matched = subjects?.filter((name) => heading.includes(name));
+      if (matched && matched.length !== 1) continue;
+      const subject = matched?.[0];
       const words = terms(value);
-      if (labels.length && !labels.some((t) => words.includes(t))) continue;
-      if (found && (found.value !== value || found.county !== county)) return;
-      found = { value, county };
+      if (apartment || destination) {
+        const recipient = heading.at(-1) ?? "";
+        if ((town && !words.includes(town)) || /\b(?:not|nu|nici|pas)\b/u.test(recipient)) continue;
+        const names = terms(recipient);
+        if (!labels.every((t) => words.includes(t) || names.includes(t))) continue;
+      } else if (labels.length && !labels.some((t) => words.includes(t))) continue;
+      if (found && (found.value !== value || found.county !== county || found.subject !== subject)) return;
+      found = { value, county, subject };
     }
     return found;
   }
@@ -92,7 +148,13 @@ export function repeatedAddress(query: string) {
   return (a: Evidence, b: Evidence) => {
     const x = key(a),
       y = key(b);
-    return !!x && !!y && x.value === y.value && (!x.county || !y.county || x.county === y.county);
+    return (
+      !!x &&
+      !!y &&
+      (!subjects || x.subject !== y.subject) &&
+      x.value === y.value &&
+      (!x.county || !y.county || x.county === y.county)
+    );
   };
 }
 

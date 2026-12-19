@@ -81,7 +81,36 @@ function timestamp(msg: Row): number {
   return msg.ts_ms;
 }
 
-function excerpt(raw: string, term: string) {
+function excerpt(raw: string, term: string, groups?: string[][]) {
+  // A local search term is the full question. Select one contiguous window
+  // with the most distinct matched concepts. Keep offsets in the original.
+  if (groups?.length) {
+    const words = new Map<string, number>();
+    groups.forEach((g, i) => g.forEach((t) => words.set(t, i)));
+    const hits: { at: number; key: number }[] = [];
+    const counts = new Map<number, number>();
+    let left = 0,
+      best = 0,
+      start = 0;
+    for (const m of raw.slice(0, 100_000).matchAll(/[\p{L}\p{N}]+/gu)) {
+      const key = words.get(foldText(m[0]));
+      if (key === undefined) continue;
+      hits.push({ at: m.index, key });
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      const end = m.index + m[0].length;
+      while (left < hits.length && end - hits[left].at > 800) {
+        const prev = hits[left++].key;
+        const n = counts.get(prev)! - 1;
+        if (n) counts.set(prev, n);
+        else counts.delete(prev);
+      }
+      if (counts.size > best) {
+        best = counts.size;
+        start = Math.max(0, hits[left].at - 180, end - 800);
+      }
+    }
+    if (best) return raw.slice(start, start + 800);
+  }
   const at = foldText(raw.slice(0, 100_000)).indexOf(foldText(term));
   const start = Math.max(0, at - 220);
   return raw.slice(start, start + 800);
@@ -95,7 +124,8 @@ export function readHit(
   match: Evidence["match"],
   term: string,
   anchor?: Evidence,
-  allowGroups = false
+  allowGroups = false,
+  groups?: string[][]
 ): Evidence | undefined {
   const { source, account, since, until } = scope;
   const msg = source === "mezzenger" && !anchor ? hit.message : hit;
@@ -134,7 +164,7 @@ export function readHit(
   for (const field of fields) {
     const raw = msg[field];
     if (typeof raw !== "string" || !raw.trim()) continue;
-    item[field] = raw.length <= 800 ? raw : excerpt(raw, term);
+    item[field] = raw.length <= 800 ? raw : excerpt(raw, term, groups);
     if (raw.length > 800) item.truncated = true;
   }
   if (body(item).trim()) return item;

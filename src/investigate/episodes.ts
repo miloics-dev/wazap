@@ -1,3 +1,4 @@
+import { comparisons } from "./comparisons.js";
 import { relatedDetails } from "./related.js";
 import { eventLinks } from "./event-links.js";
 import { eventDetails, repeatedAddress } from "./event-details.js";
@@ -46,7 +47,9 @@ function anchorKey(item: Evidence) {
 export function organize(ranked: Hit[], query: string, links: Pair[], limit: number) {
   const { words: topics, refs: requested } = concepts(query);
   const linksInText = eventLinks(query);
-  const relatedPair = relatedDetails(query);
+  const specific = relatedDetails(query);
+  const compare = comparisons(query);
+  const relatedPair = (a: Evidence, b: Evidence, delta: number) => specific(a, b, delta) ?? compare(a, b, delta);
   const related = relevance(query);
   const depth = related(query).size;
   const detailed = depth >= 3;
@@ -83,8 +86,8 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   function reason(a: Evidence, b: Evidence) {
     if (a.anchor_id || b.anchor_id || a.chat_kind || b.chat_kind) return;
     const delta = Math.abs(Date.parse(a.timestamp) - Date.parse(b.timestamp));
-    if (delta > 45 * 24 * hour) return;
     if (compareAddress) return compareAddress(a, b) ? "repeated_address" : undefined;
+    if (delta > 45 * 24 * hour) return;
     const x = describe(a),
       y = describe(b);
     if (requested.size >= 2) {
@@ -122,7 +125,18 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     if (association) return association;
     const detail = complementary?.(a, b, delta);
     if (detail) return detail;
-    if (sameCode) return "shared_reference";
+    if (sameCode) {
+      // A repeated postcode on an unrelated booking is not enough when
+      // the question explicitly identifies a subject.
+      if (
+        a.source !== b.source &&
+        subjects.length &&
+        !requested.size &&
+        !subjects.some((t) => x.raw.has(t) || y.raw.has(t))
+      )
+        return;
+      return "shared_reference";
+    }
     if (delta > 7 * 24 * hour) return;
     const same = a.source === b.source && a.chat_id === b.chat_id && a.account_id === b.account_id;
     const linked =
@@ -176,7 +190,10 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   // Prioritize pairs answering both parts of the question over incidental
   // duplicated templates or nearby mentions of a code.
   function bonus(why: NonNullable<ReturnType<typeof reason>>) {
-    if (why === "shared_reference") return 12;
+    if (why === "matching_text") return 48;
+    // A reference the user did not ask for should not outrank a pair
+    // answering a question about several named subjects.
+    if (why === "shared_reference") return subjects.length >= 2 && !requested.size ? 0 : 12;
     if (why === "distinctive_overlap") return 10;
     if (why === "topic_and_time" || why === "same_chat_and_topic" || why === "confirmed_pair_and_topic") return 0;
     return 24;
@@ -197,7 +214,9 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
               (relatedPair(a.item, b.item, Math.abs(Date.parse(a.item.timestamp) - Date.parse(b.item.timestamp)))
                 ? 30
                 : 0) -
-              (a.item.text && a.item.text === b.item.text && a.item.text.length > 140 ? 38 : 0) +
+              (why !== "matching_text" && a.item.text && a.item.text === b.item.text && a.item.text.length > 140
+                ? 38
+                : 0) +
               // Prefer near-simultaneous corroboration over a later copy
               // when the underlying evidence is otherwise comparable.
               (why === "named_roster" ? 14 : 3) /
@@ -276,7 +295,13 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   for (const unit of units) {
     const group = comparison(unit)
       ? undefined
-      : groups.find((g) => !comparison(g) && unit.every((item) => g.every((other) => reason(item, other))));
+      : groups.find(
+          (g) =>
+            !comparison(g) &&
+            unit.every((item) =>
+              g.every((other) => reason(item, other) && (unit.length + g.length === 2 || !comparison([item, other])))
+            )
+        );
     if (group) group.push(...unit);
     else groups.push(unit);
   }

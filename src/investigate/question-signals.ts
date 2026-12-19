@@ -20,6 +20,9 @@ const cues: [RegExp, RegExp, RegExp][] = [
 export function questionSignals(query: string, originals: string[]) {
   const q = foldText(query);
   const anchors = new Set(originals.map(foldText));
+  const forecast = /\b(?:impact\w*|estim\w*|prognoz\w*|predict\w*|estimate\w*)\b/u.test(q);
+  const replacement = /\b(?:in locul|inlocui\w*|instead of|take over|cover for|replace\w*)\b/u.test(q);
+  const concise = /\b(?:scurt\w*|succint\w*|brief|short)\b/u.test(q);
   const active = cues.filter(([request]) => request.test(q));
   const queryWords = new Set(q.match(/[\p{L}\p{N}]+/gu));
   return (item: Evidence, contributions: number) => {
@@ -28,6 +31,20 @@ export function questionSignals(query: string, originals: string[]) {
     const specific = new Set(literal.filter((t) => anchors.has(t)));
     let score = Math.min(7, specific.size * 3) + (raw.length <= 130 && item.match === "keyword" ? 2 : 0);
     if (/^\[missed [a-z]+ call\]$/u.test(raw)) return score - 8;
+    if (
+      contributions >= 2 &&
+      forecast &&
+      /\b\d+(?:[-–]\d+)? (?:days?|hours?|weeks?|months?|zile|ore|luni|saptamani)\b/u.test(raw)
+    )
+      score += 8;
+    if (
+      contributions >= 2 &&
+      replacement &&
+      (/\b(?:instead|replace\w*|take over|cover for|in locul|inlocui\w*)\b/u.test(raw) ||
+        /\b(?:not|won['’]t|ain['’]t|cannot|can['’]t)\b[^.!?]{1,60}[,;]\s*\p{L}+ will\b/u.test(raw))
+    )
+      score += 19;
+    if (contributions && concise) score += raw.length <= 60 ? 12 : raw.length > 320 ? -8 : 0;
     if (contributions && active.some(([, a, b]) => a.test(raw) && b.test(raw))) score += 13;
     if (contributions && (foldText(item.chat_name ?? "").match(/\p{L}{4,}/gu) ?? []).some((t) => queryWords.has(t)))
       score += 4;
@@ -42,6 +59,97 @@ export function questionSignals(query: string, originals: string[]) {
       /\b(?:picture|photo|poza) (?:of|cu) \p{Lu}\p{L}{2,}/u.test(item.text ?? "")
     )
       score += 16;
+    return score;
+  };
+}
+
+// Dates and quantities in natural-language requests are ranking hints. Only
+// explicit since/until parameters may filter the archive. Keep numbers tied
+// to their unit and month to avoid treating every price as a date.
+const months =
+  "ianuarie februarie martie aprilie mai iunie iulie august septembrie octombrie noiembrie decembrie".split(" ");
+const numberWords = new Map(
+  Object.entries({
+    un: 1,
+    o: 1,
+    doi: 2,
+    doua: 2,
+    trei: 3,
+    patru: 4,
+    cinci: 5,
+    sase: 6,
+    sapte: 7,
+    opt: 8,
+    noua: 9,
+    zece: 10,
+  })
+);
+const units = new Map<string, string>();
+for (const group of [
+  "ora ore hour hours hrs",
+  "zi zile day days",
+  "luna luni month months",
+  "saptamana saptamani week weeks",
+  "minute minut min minutes",
+  "kg kilograme kilos",
+]) {
+  const [first, ...rest] = group.split(" ");
+  for (const w of [first, ...rest]) units.set(w, first);
+}
+function quantities(s: string) {
+  const out = new Set<string>();
+  for (const match of s.matchAll(/\b([a-z]+|\d+)\s+(?=([a-z]+)\b)/gu)) {
+    const unit = units.get(match[2]);
+    const n = numberWords.get(match[1]) ?? Number(match[1]);
+    if (unit && n > 0) out.add(n + unit);
+  }
+  return out;
+}
+export function timeSignals(query: string, timezone: string) {
+  const q = foldText(query);
+  const numbers = quantities(q);
+  const hyphens = q.match(/\b[a-z]{3,}-[a-z]{3,}\b/gu) ?? [];
+  const days = [...q.matchAll(/\bpe (\d{1,2})\b/gu)].map((m) => Number(m[1])).filter((n) => n > 0 && n <= 31);
+  const hints = [...q.matchAll(/\b(?:(\d{1,2}|inceput\w*|mijloc\w*|sfarsit\w*) (?:de |lui )?)?([a-z]+)\b/gu)].flatMap(
+    (m) => {
+      const month = months.indexOf(m[2]) + 1;
+      if (!month || (month === 5 && !m[1] && !/\bin mai\b/u.test(q))) return [];
+      return [{ month, when: m[1] }];
+    }
+  );
+  const unqualified = days.filter((n) => !hints.some((h) => Number(h.when) === n));
+  const dates = /\b(?:datele|date|interval|dates)\b/u.test(q);
+  const date = hints.length
+    ? new Intl.DateTimeFormat("en", { timeZone: timezone, day: "numeric", month: "numeric" })
+    : undefined;
+  return (item: Evidence, contributions: number) => {
+    if (item.anchor_id || !item.text || !contributions) return 0;
+    let score = 0;
+    if (numbers.size || hyphens.length || unqualified.length || dates) {
+      const text = foldText(item.text);
+      if (numbers.size && [...quantities(text)].some((n) => numbers.has(n))) score += 11;
+      if (hyphens.some((p) => text.includes(p))) score += 10;
+      if (dates && /\b\d{1,2}(?:st|nd|rd|th)\s*[-/]\s*\d{1,2}(?:st|nd|rd|th)\b/u.test(text)) score += 12;
+      if (unqualified.some((n) => new RegExp("\\b" + n + "(?:st|nd|rd|th)\\b", "u").test(text))) score += 13;
+    }
+    if (date) {
+      const parts = date.formatToParts(new Date(item.timestamp));
+      const month = Number(parts.find((p) => p.type === "month")?.value);
+      const d = Number(parts.find((p) => p.type === "day")?.value);
+      const strength = hints.reduce((v, h) => {
+        if (h.month !== month) return v;
+        if (!h.when) return Math.max(v, 4);
+        if (Number(h.when) === d) return Math.max(v, 14);
+        if (
+          (h.when.startsWith("inceput") && d <= 10) ||
+          (h.when.startsWith("mijloc") && d > 10 && d <= 20) ||
+          (h.when.startsWith("sfarsit") && d > 20)
+        )
+          return Math.max(v, 10);
+        return v;
+      }, 0);
+      score += strength;
+    }
     return score;
   };
 }

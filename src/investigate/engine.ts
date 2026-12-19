@@ -1,4 +1,4 @@
-import { questionSignals } from "./question-signals.js";
+import { questionSignals, timeSignals } from "./question-signals.js";
 import { organize } from "./episodes.js";
 import { requireTimeZone, serverTimeZone } from "../schedule-time.js";
 import { z } from "zod";
@@ -168,6 +168,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
     const evidence = new Map<string, Evidence>();
     const ranks = new Map<Evidence, number>();
     const localRank = new Map<string, number>();
+    const excerpts = new Map<string, Evidence>();
     const admitted = new Set<string>();
     const denied = new Set<string>();
     let person: Person | undefined;
@@ -310,7 +311,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
           (typeof hit.chat_id !== "string" || !admitted.has(hit.chat_id) || (onlyChat && onlyChat !== hit.chat_id))
         )
           continue;
-        const item = readHit(scope, hit, match, term, undefined, allowGroups);
+        const item = readHit(scope, hit, match, term, undefined, allowGroups, concept ? groups : undefined);
         if (!item) {
           issues.add("filtered");
           continue;
@@ -320,9 +321,12 @@ export async function investigate(input: Input, call: Call, options: Options = {
         // A substring of a different reference cannot connect conversations.
         if (match === "clue" && code.test(term) && !clues(body(item)).includes(term)) continue;
         const key = keyOf(item);
-        if (concept) localRank.set(key, rank);
+        if (concept) {
+          localRank.set(key, rank);
+          if (item.truncated && item.text) excerpts.set(key, item);
+        }
         const previous = evidence.get(key);
-        if (!previous || previous.anchor_id) {
+        if (!previous || previous.anchor_id || (previous.match === "concept" && !concept && !secondary)) {
           evidence.set(key, item);
           ranks.set(item, rank);
         }
@@ -399,7 +403,6 @@ export async function investigate(input: Input, call: Call, options: Options = {
       }
       if (person.status !== "resolved") issues.add("person_" + person.status);
     }
-    for (const term of searchPlan.originals.slice(1)) await search(term, "keyword");
     // A native, strictly filtered lexical pass is independent of the broad
     // keyword admission set. Never let it seed a translation or clue.
     if (
@@ -411,6 +414,8 @@ export async function investigate(input: Input, call: Call, options: Options = {
       !signal.aborted
     )
       await search(request.query, "concept");
+    // Reserve the protected pass before extra pages can spend the remaining budget.
+    for (const term of searchPlan.originals.slice(1)) await search(term, "keyword");
     if (admitted.size && !searchPlan.exact) {
       const follow = new Map<string, string>();
       for (const hit of evidence.values()) {
@@ -432,6 +437,22 @@ export async function investigate(input: Input, call: Call, options: Options = {
       for (const [clue, chat] of [...follow].slice(0, 2))
         await search(clue, "clue", code.test(clue) && !request.person ? undefined : chat);
       for (const term of searchPlan.translated) await search(term, "translation");
+    }
+    // After follow-ups only, retain the more informative authorized slice of
+    // the same direct text. It cannot grant access or supply another clue.
+    if (excerpts.size) {
+      const cover = relevance(request.query);
+      for (const [key, hit] of excerpts) {
+        const item = evidence.get(key);
+        if (
+          item?.truncated &&
+          item.text &&
+          item.timestamp === hit.timestamp &&
+          hit.text &&
+          cover(hit.text).size > cover(item.text).size
+        )
+          item.text = hit.text;
+      }
     }
     return { source, calls, issues, person, modes: [...modes], ranks, localRank, evidence: [...evidence.values()] };
   }
@@ -456,6 +477,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
       );
     const focus = searchPlan.focus.map((term) => literalMatcher(term));
     const intent = questionSignals(request.query, searchPlan.originals.slice(1));
+    const calendar = timeSignals(request.query, request.timezone ?? serverTimeZone());
     const ranked = collected
       .flatMap((c) => {
         const target = c.person?.chat_id ?? (c.person?.status === "not_found" ? linked?.[c.source] : undefined);
@@ -486,7 +508,9 @@ export async function investigate(input: Input, call: Call, options: Options = {
           const rank = c.localRank.get(keyOf(item));
           const native = rank === undefined ? 0 : 9 / (1 + rank / 4);
           const score =
+            (matches[index].size >= 2 && !mediaOnly ? 5 : 0) +
             intent(item, matches[index].size) +
+            calendar(item, matches[index].size) +
             native +
             density -
             (text.length > 400 ? Math.min(11, text.length / 75) : 0) +
