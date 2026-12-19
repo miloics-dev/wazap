@@ -4,7 +4,7 @@ import { foldText } from "../db/fold.js";
 import { family } from "../search-vocabulary.js";
 
 const ignore = new Set(
-  "aia ala cui dintr-o odata parca atunci mi-a mi-ai mi-ati ti-a intr-o despre zis zicea zisese spunea scris spusese scria amintesti amintesc aminte conversatia vorbit discutat caut stii facut trebuia vreau gasesti care cand cum unde cat cine despre zis spus fost este era sunt lui cea cele din am avut pentru intr mai sau prin ce pana aici unde asta ceva ala mi te rog cauta gaseste stii putea poti ultimele what when where why who did tell said told the and was about with have for that from find search please were how which this you your der die das wann wer hat mit und von wie pour les une est que quand".split(
+  "aia ala cui intamplat cuvantul expresia mesajul mesajele discutii discutia discutam vorba s-a mi-au ziua aceea dintr-o odata parca atunci mi-a mi-ai mi-ati ti-a intr-o despre zis zicea zisese spunea scris spusese scria amintesti amintesc aminte conversatia vorbit discutat caut stii facut trebuia vreau gasesti care cand cum unde cat cine despre zis spus fost este era sunt lui cea cele din am avut pentru intr mai sau prin ce pana aici unde asta ceva ala mi te rog cauta gaseste stii putea poti ultimele what when where why who did tell said told the and was about with have for that from find search please were how which this you your der die das wann wer hat mit und von wie pour les une est que quand".split(
     " "
   )
 );
@@ -15,13 +15,20 @@ export function terms(text: string): string[] {
   );
 }
 
-export const code = /^[A-Z]{2,8}[-_]?[0-9]{2,12}$/;
+export const code =
+  /^(?!(?:EUR|RON|USD|GBP|LEI|CHF|CAD|AUD|PLN|HUF|CZK|SEK|NOK|DKK|BGN|MDL)[-_]?[0-9])[A-Z]{2,8}[-_]?[0-9]{2,12}$/;
 const title = /^\p{Lu}\p{Ll}{2,}$/u;
 
 export function plan(query: string, person?: string) {
-  const quoted = /^(?:"([^"]+)"|“([^”]+)”|«([^»]+)»)$/u.exec(query);
+  const quoted = /^(?:"([^"]+)"|“([^”]+)”|„([^“”]+)[“”]|«([^»]+)»)$/u.exec(query);
   if (quoted || /^(?:https?:\/\/\S+|\S+@\S+|(?=\S*\d)\S+)$/iu.test(query)) {
-    return { originals: [quoted?.slice(1).find(Boolean) ?? query], translated: [], name: person, exact: true };
+    return {
+      originals: [quoted?.slice(1).find(Boolean) ?? query],
+      translated: [],
+      focus: [],
+      name: person,
+      exact: true,
+    };
   }
   const keywords = [...new Set(terms(query))];
   const cue = /(?:^|\s)(?:zis|spus|zicea|spunea|scris|cu|lui|from|with|by)\s+(\p{L}{3,30})\b/iu.exec(query)?.[1];
@@ -42,7 +49,17 @@ export function plan(query: string, person?: string) {
     (a, b) =>
       Number(code.test(b)) - Number(code.test(a)) || Number(!!family(b)) - Number(!!family(a)) || b.length - a.length
   );
-  const originals = [...new Set([query, ...topics, ...(name && !person ? [name] : [])])].slice(0, 4);
+  // Keep the user's quoted phrase, proper nouns (including place names
+  // mistaken for people) and last keyword ahead of generic question words.
+  const quotedPart = /["„“«]([^"“”»]{1,100})["“”»]/u.exec(query)?.[1]?.trim();
+  const labels = keywords.filter((t) => t !== person && (/^\p{Lu}/u.test(t) || code.test(t)));
+  const originals = [
+    ...new Set(
+      [query, quotedPart, ...labels, topics[0], keywords.at(-1), ...topics, ...(!person ? [name] : [])].filter(
+        (term): term is string => !!term && (term !== person || term === query)
+      )
+    ),
+  ].slice(0, 7);
   const used = new Set(originals.map(foldText));
   const alternatives = topics
     .map(family)
@@ -52,7 +69,8 @@ export function plan(query: string, person?: string) {
     );
   const translated = new Set<string>();
   for (let i = 0; i < 4; i++) for (const forms of alternatives) if (forms[i]) translated.add(forms[i]);
-  return { originals, translated: [...translated].slice(0, 4), name, exact: false };
+  const focus = originals.filter((term) => term === quotedPart || labels.includes(term));
+  return { originals, translated: [...translated].slice(0, 4), focus, name, exact: false };
 }
 
 /** A single hop, only a short reference or a name following an attribution.

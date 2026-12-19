@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { mkdtemp, lstat, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -47,6 +48,7 @@ export async function local(input: Input, signal?: AbortSignal) {
   if (file && (!isAbsolute(file) || !(await stat(file)).isFile())) throw new Error("Invalid link file");
   const config = file ? configSchema.parse(JSON.parse(await readFile(file, "utf8"))) : undefined;
   if (config && (config.account_id !== account || config.mezzenger_db !== db)) throw new Error("Link scope mismatch");
+  const readOnly = process.env.INVESTIGATE_MEZZENGER_READ_ONLY === "1";
   let dir: string | undefined;
   let opening: Promise<unknown> | undefined;
   let http: StreamableHTTPClientTransport | undefined;
@@ -68,6 +70,24 @@ export async function local(input: Input, signal?: AbortSignal) {
       )
         throw new SourceError("missing_archive");
       abort.throwIfAborted();
+      if (readOnly) {
+        if (
+          process.env.INVESTIGATE_MEZZENGER_EMBED_URL ||
+          process.env.INVESTIGATE_MEZZENGER_EMBED_MODEL ||
+          !(await lstat(bin)).isFile() ||
+          !(await lstat(db)).isFile()
+        )
+          throw new SourceError("backend_error");
+        abort.throwIfAborted();
+        const reader = new StdioClientTransport({
+          command: bin,
+          args: ["serve", "-archive-only", "-read-only", "-db", db],
+          env: { MEZZENGER_ANSWER_FORMAT: "full", MEZZENGER_ALLOW_SEND: "0", MEZZENGER_EMBED: "off" },
+          stderr: "ignore",
+        });
+        await client.connect(reader, { signal: abort });
+        return client;
+      }
       const pending = (async () => {
         dir = await mkdtemp(join(tmpdir(), "investigate-"));
         return archive(bin, db, dir, input.query, abort);
@@ -89,7 +109,7 @@ export async function local(input: Input, signal?: AbortSignal) {
       args.match === "auto" &&
       (source === "whatsapp"
         ? process.env.INVESTIGATE_WAZAP_LOCAL_RECALL !== "1"
-        : !process.env.INVESTIGATE_MEZZENGER_EMBED_URL)
+        : !readOnly && !process.env.INVESTIGATE_MEZZENGER_EMBED_URL)
     )
       args.match = "words";
     const response = await client.callTool({ name, arguments: args }, undefined, { signal: abort });

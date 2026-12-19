@@ -459,3 +459,220 @@ test("groups require an opt-in and filtered backend, never fan out or become ide
   assert.deepEqual(r.shared_references, []);
   assert.deepEqual((await investigate({ ...requested, person: "Mara" }, emulate(true))).timeline, []);
 });
+
+test("corroborating media survives truncation and uses chronological indices without claiming identity", async () => {
+  const filler = Array.from({ length: 15 }, (_, i) => msg(String(i), "rezervare", { chat_id: "222@lid" }));
+  const result = await investigate({ query: "rezervare", limit: 2 }, async (s) =>
+    s === wa
+      ? wazap([...filler, msg("w", undefined, { transcript: "rezervare NX-123", timestamp: "2025-03-31T12:00:00Z" })])
+      : archive([hit("m", undefined, { ocr_text: "confirmation NX-123" })])
+  );
+  assert.equal(result.assessment, "possible_connection");
+  assert.deepEqual(
+    result.timeline.map((i) => i.message_id),
+    ["m", "w"]
+  );
+  assert.deepEqual(result.confirmed_links, []);
+  assert.equal(result.episodes.length, 1);
+  assert.deepEqual(result.episodes[0].indices, [0, 1]);
+  assert.deepEqual(result.episodes[0].reasons, ["shared_reference"]);
+  assert.equal(result.episodes[0].from, result.timeline[0].timestamp);
+  assert.equal(result.episodes[0].until, result.timeline[1].timestamp);
+});
+
+test("shared greetings, personal names, amounts, URLs or conflicting references do not establish an event", async () => {
+  for (const [q, a, b] of [
+    ["contract", "contract sorry thanks Maria 17 EUR", "contract sorry thanks Maria 17 EUR"],
+    ["contract", "contract https://test.invalid/AB-100", "contract https://test.invalid/AB-100"],
+    ["contract factură", "contract factură AB-100", "contract factură AB-1000"],
+    ["Maria", "Maria", "Maria"],
+  ]) {
+    const result = await investigate({ query: q }, async (s, n) =>
+      n === "find_contact" ? who(s) : s === wa ? wazap([msg("w", a)]) : archive([hit("m", b)])
+    );
+    assert.equal(result.assessment, "separate_evidence", q);
+    assert.equal(result.episodes.length, 2);
+  }
+});
+
+test("no transitive bridge, context stays with its own source even with colliding IDs", async () => {
+  const result = await investigate({ query: "concert pian vioara" }, async (s) =>
+    s === wa
+      ? wazap([msg("x", "concert pian"), msg("z", "concert vioara", { chat_id: "222@lid" })], {
+          contexts: [{ bounded: true, anchor_id: "x", chat_id: chat, messages: [msg("a", "concert vioara KG-782")] }],
+        })
+      : archive([hit("x", "concert pian vioara"), hit("y", "KG-782")])
+  );
+  const { timeline, episodes } = result;
+  assert.equal(timeline.length, 5);
+  assert.deepEqual(episodes.flatMap((e) => e.indices).sort(), [0, 1, 2, 3, 4]);
+  const context = episodes.find((e) => e.context_indices.length);
+  assert.equal(timeline[context.context_indices[0]].message_id, "a");
+  assert.ok(context.indices.some((i) => timeline[i].source === wa && timeline[i].message_id === "x"));
+  assert.ok(!context.indices.some((i) => ["y", "z"].includes(timeline[i].message_id)));
+  assert.equal(episodes.filter((e) => e.sources.length === 2).length, 1);
+});
+
+test("old repeated topics and distant codes stay separate even for confirmed contacts", async () => {
+  for (const text of ["festival vioara", "festival vioara GI-009"]) {
+    const result = await investigate(
+      { query: "festival vioara" },
+      async (s) =>
+        s === wa ? wazap([msg("w", text, { timestamp: "2024-12-01T10:00:00Z" })]) : archive([hit("m", text)]),
+      { links, account }
+    );
+    assert.equal(result.episodes.length, 2);
+    assert.deepEqual(result.confirmed_links, links);
+  }
+});
+
+test("place names and quoted terms are independent probes, repeated words in translations count once", async () => {
+  const calls = [];
+  const result = await investigate(
+    { query: "Ce adresă avea magazinul din Winterthur cu expresia „lampă”?" },
+    async (s, name, args) => {
+      if (name === "find_contact") return s === wa ? { status: "not_found", account_id: account } : archive();
+      calls.push(args.query);
+      return s === wa ? wazap([msg("w", "shop magazin")]) : archive([hit("m", "shop magazin")]);
+    }
+  );
+  assert.ok(calls.includes("Winterthur") && calls.includes("lampă"));
+  assert.equal(result.episodes.length, 2);
+  const exact = await investigate({ query: "„lampă verde”" }, async (s) =>
+    s === wa ? wazap([msg("w", "lampă roșie")]) : archive()
+  );
+  assert.equal(exact.assessment, "no_evidence");
+});
+
+test("no evidence survives a new search after a privacy change, groups never join direct evidence", async () => {
+  let hidden = false;
+  const call = async (s) =>
+    s === wa
+      ? wazap([msg("grp", "concert NX-123", { chat_id: "1@g.us" }), msg("w", "concert NX-123", { private: hidden })], {
+          private_authors_filtered: true,
+        })
+      : archive([hit("m", "concert NX-123")]);
+  const first = await investigate({ query: "concert", include_groups: true }, call);
+  assert.equal(first.episodes.length, 2);
+  assert.equal(first.assessment, "possible_connection");
+  const grouped = first.episodes.find((e) => e.sources.length === 2);
+  assert.equal(grouped.indices.length, 2);
+  hidden = true;
+  const second = await investigate({ query: "concert" }, call);
+  assert.deepEqual(
+    second.timeline.map((i) => i.message_id),
+    ["m"]
+  );
+  assert.equal(second.assessment, "separate_evidence");
+  assert.deepEqual(second.shared_references, []);
+});
+
+test("ordinary names and a single topic need a confirmed pair to group, context needs a selected anchor", async () => {
+  const call = async (s) =>
+    s === wa
+      ? wazap([msg("w", "concert")], {
+          contexts: [{ bounded: true, anchor_id: "w", messages: [msg("c", "concert pian vioara rezervare")] }],
+        })
+      : archive([hit("m", "concert")]);
+  const query = "concert pian vioara rezervare";
+  const one = await investigate({ query, limit: 1 }, call);
+  assert.equal(one.timeline.length, 1);
+  assert.ok(!one.timeline[0].anchor_id);
+  const independent = await investigate({ query }, call);
+  assert.equal(independent.assessment, "separate_evidence");
+  const paired = await investigate({ query }, call, { links, account });
+  assert.deepEqual(paired.episodes[0].reasons, ["confirmed_pair_and_topic"]);
+  assert.equal(paired.episodes[0].context_indices.length, 1);
+});
+
+test("promoted replies cannot open a chat, start a clue lookup or link to another platform", async () => {
+  const follow = [];
+  const result = await investigate({ query: "concert" }, async (s, n, args) => {
+    if (s === wa) return wazap([msg("w", "concert AB-456")]);
+    if (args.query === "AB-456") follow.push(s);
+    return archive(
+      [
+        hit("q", "concert"),
+        { ...hit("r", "AB-456"), matched: "context" },
+        { ...hit("skip", "AB-456"), matched: "later" },
+      ],
+      { contexts: [{ bounded: true, anchor_id: "q", chat_id: mc, messages: [hit("r", "AB-456").message] }] }
+    );
+  });
+  assert.equal(result.assessment, "separate_evidence");
+  assert.deepEqual(result.shared_references, []);
+  assert.deepEqual(follow, []);
+  assert.equal(result.timeline.find((i) => i.message_id === "r")?.anchor_id, "q");
+  assert.ok(!result.timeline.some((i) => i.message_id === "skip"));
+});
+
+test("amounts with currency prefixes are never reference codes, literal requests still find the amount", async () => {
+  for (const amount of ["EUR100", "RON-1200", "GBP_350", "USD222"]) {
+    const lookups = [];
+    const call = async (s, n, args) => {
+      lookups.push(args.query);
+      return s === wa ? wazap([msg("w", "concert " + amount)]) : archive([hit("m", "concert " + amount)]);
+    };
+    const result = await investigate({ query: "concert" }, call);
+    assert.deepEqual(result.shared_references, []);
+    assert.ok(!lookups.includes(amount));
+    assert.equal(result.episodes.length, 2);
+    const exact = await investigate({ query: amount }, call);
+    assert.equal(exact.timeline.length, 2);
+  }
+});
+test("whole Romanian quotes with either closing mark remain literal", async () => {
+  for (const query of ["„concert verde”", "„concert verde“"]) {
+    const result = await investigate({ query, sources: [wa] }, async () => wazap([msg("w", "concert roșu")]));
+    assert.equal(result.calls, 1);
+    assert.deepEqual(result.timeline, []);
+  }
+});
+
+test("focus on user-supplied labels beyond a busy first page, report stale sync without repeating status metadata", async () => {
+  const noisy = Array.from({ length: 25 }, (_, i) => msg(String(i), "Winterthur", { chat_id: "222@lid" }));
+  const result = await investigate({ query: "Ce adresă avea sediul din Winterthur?", limit: 4 }, async (s, n, args) => {
+    if (n === "find_contact") return s === wa ? { status: "not_found", account_id: account } : archive();
+    const label = args.query === "Winterthur";
+    if (label) assert.equal(args.limit, 50);
+    return s === wa
+      ? wazap(label ? [...noisy, msg("w", "Winterthur sediul festivalului")] : [], {
+          freshness: { stale: true, chat: { chat_id: "hidden" } },
+        })
+      : archive([hit("m", "Winterthur sediul festivalului")]);
+  });
+  assert.equal(result.episodes[0].association, "possible_cross_source");
+  assert.ok(result.timeline.some((i) => i.message_id === "w"));
+  assert.ok(result.coverage[0].issues.includes("sync_incomplete"));
+  assert.ok(!JSON.stringify(result).includes("hidden"));
+});
+
+test("one older WhatsApp page for document-heavy focused hits, never follow an unverified cursor", async () => {
+  for (const cursor of ["doc49", "hidden"]) {
+    const calls = [];
+    const result = await investigate(
+      { query: "Ce adresă avea sediul din Winterthur?", limit: 4 },
+      async (s, n, args) => {
+        if (n === "find_contact") return s === wa ? { status: "not_found", account_id: account } : archive();
+        if (s === me) {
+          assert.ok(!args.before);
+          return archive([hit("m", "Winterthur sediul festivalului")]);
+        }
+        if (args.query !== "Winterthur") return wazap();
+        calls.push(args);
+        if (args.before) return wazap([msg("old", "Winterthur sediul festivalului")], { next_before: "old" });
+        const docs = Array.from({ length: 50 }, (_, i) =>
+          msg("doc" + i, "anexă", { doc_text: "Winterthur", chat_id: "222@lid" })
+        );
+        return wazap(docs, { next_before: cursor });
+      }
+    );
+    if (cursor === "doc49") {
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1].before, cursor);
+      assert.equal(calls[1].account_id, account);
+      assert.equal(result.episodes[0].association, "possible_cross_source");
+      assert.ok(result.timeline.some((i) => i.message_id === "old"));
+    } else assert.equal(calls.length, 1);
+  }
+});

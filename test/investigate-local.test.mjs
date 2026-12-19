@@ -1,9 +1,11 @@
+import { display } from "../dist/investigate/display.js";
+import { investigate } from "../dist/investigate/engine.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, symlinkSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -242,4 +244,77 @@ test("links are bound to an exact local archive and account before lookup", asyn
   await assert.rejects(local({ query: "test" }), /scope mismatch/);
   process.env.INVESTIGATE_MEZZENGER_DB = db;
   assert.equal((await local({ query: "test" })).partial, true);
+});
+
+test("direct archive uses an explicitly read-only child, fails closed on incompatible options or symlinks", (t) => {
+  const { dir, vars } = scratch(t);
+  const db = join(dir, "live.db");
+  const bin = join(dir, "reader.mjs");
+  writeFileSync(db, "unchanged");
+  writeFileSync(
+    bin,
+    [
+      "#!/usr/bin/env node",
+      "import { createInterface } from 'node:readline';",
+      "const env=process.env;",
+      "if (JSON.stringify(process.argv.slice(2))!==" +
+        JSON.stringify(JSON.stringify(["serve", "-archive-only", "-read-only", "-db", db])) +
+        " || env.MEZZENGER_EMBED!=='off' || env.MEZZENGER_ALLOW_SEND!=='0' || env.MEZZENGER_EMBED_URL || env.HTTPS_PROXY) process.exit(1);",
+      "for await(const line of createInterface({input:process.stdin})) {",
+      " const {id,method,params}=JSON.parse(line); if(id===undefined)continue;",
+      " const result=method==='initialize'?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'mock',version:'1'}}:{content:[],structuredContent:{mode:'words',matches:[]}};",
+      " console.log(JSON.stringify({jsonrpc:'2.0',id,result}));",
+      "}",
+    ].join("\n"),
+    { mode: 0o700 }
+  );
+  const env = {
+    ...vars,
+    INVESTIGATE_MEZZENGER_BIN: bin,
+    INVESTIGATE_MEZZENGER_DB: db,
+    INVESTIGATE_MEZZENGER_READ_ONLY: "1",
+    MEZZENGER_EMBED_URL: "invalid",
+    HTTPS_PROXY: "invalid",
+  };
+  const run = (extra = {}) => {
+    const child = spawnSync(process.execPath, [entry, "--json"], {
+      env: { ...env, ...extra },
+      encoding: "utf8",
+      input: JSON.stringify({ query: "quartz", sources: ["mezzenger"] }),
+      timeout: 5000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout).coverage[0];
+  };
+  assert.deepEqual(run().modes, ["words"]);
+  assert.deepEqual(run({ INVESTIGATE_MEZZENGER_EMBED_URL: address }).issues, ["backend_error"]);
+  symlinkSync(bin, bin + ".link");
+  symlinkSync(db, db + ".link");
+  assert.deepEqual(run({ INVESTIGATE_MEZZENGER_BIN: bin + ".link" }).issues, ["backend_error"]);
+  assert.deepEqual(run({ INVESTIGATE_MEZZENGER_DB: db + ".link" }).issues, ["backend_error"]);
+  assert.equal(readFileSync(db, "utf8"), "unchanged");
+  assert.ok(!readdirSync(dir).some((f) => f.startsWith("investigate-")));
+});
+
+test("Romanian reader marks missing sources and strips controls from untrusted citations", async (t) => {
+  const result = await investigate({ query: "concert", sources: ["whatsapp"] }, async () => ({
+    account_id: "a",
+    messages: [
+      {
+        chat_id: "1@lid",
+        chat_name: "abc\u202e",
+        timestamp: "2025-04-01T10:00:00Z",
+        message_id: "x\u001b[0m",
+        transcript: "concert\n\u001b]8;;bad\u0007",
+      },
+    ],
+  }));
+  const shown = display(result);
+  assert.match(shown, /Voce · «concert/);
+  for (const char of "\u001b\u202e\u0007") assert.ok(!shown.includes(char));
+  const { vars } = scratch(t);
+  const child = spawnSync(process.execPath, [entry, "--ask"], { env: vars, encoding: "utf8", input: "secret\n" });
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /sursă indisponibilă/);
+  assert.doesNotMatch(child.stdout, /secret/);
 });

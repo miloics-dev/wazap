@@ -1,3 +1,4 @@
+import { organize } from "./episodes.js";
 import { requireTimeZone, serverTimeZone } from "../schedule-time.js";
 import { z } from "zod";
 import { literalMatcher } from "../search-query.js";
@@ -192,6 +193,11 @@ export async function investigate(input: Input, call: Call, options: Options = {
           scope.account = String(result.account_id);
         }
         if (name === "search") {
+          if (
+            result.sync === "in_progress" ||
+            (isRow(result.freshness) && (result.freshness.stale === true || result.freshness.sync === "in_progress"))
+          )
+            issues.add("sync_incomplete");
           if (result.mode === "hybrid" || result.mode === "words" || result.mode === "keyword_fallback")
             modes.add(result.mode);
           if (result.mode === "keyword_fallback" || result.pending || result.recall_unavailable)
@@ -226,17 +232,20 @@ export async function investigate(input: Input, call: Call, options: Options = {
     }
 
     const searched = new Set<string>();
-    async function search(term: string, match: Evidence["match"], onlyChat?: string) {
+    async function search(term: string, match: Evidence["match"], onlyChat?: string, before?: string): Promise<void> {
       const secondary = match === "clue" || match === "translation";
       const folded = foldText(term);
-      if (searched.has(folded)) return;
+      if (!before && searched.has(folded)) return;
       searched.add(folded);
+      // A focused label can have many incidental mentions in one thread.
+      const window = searchPlan.focus.includes(term) ? 50 : 25;
       const result = await ask("search", {
         query: term,
         match: match === "query" && !searchPlan.exact ? "auto" : "words",
         include_context: !secondary,
         full_text: true,
-        limit: 25,
+        limit: window,
+        ...(before ? { before } : {}),
         ...(request.since ? { since: new Date(since).toISOString() } : {}),
         ...(request.until ? { until: new Date(until).toISOString() } : {}),
       });
@@ -247,12 +256,15 @@ export async function investigate(input: Input, call: Call, options: Options = {
         stopped = true;
         return;
       }
-      if (hits.length > 25) issues.add("limited_coverage");
+      if (hits.length > window) issues.add("limited_coverage");
       const anchors = new Map<string, Evidence>();
       const requestGroups = request.include_groups === true && !request.person && match === "query";
       const allowGroups = requestGroups && result.private_authors_filtered === true;
       if (requestGroups && !allowGroups) issues.add("group_filter_unavailable");
-      for (const [rank, hit] of rows(hits, 25).entries()) {
+      for (const [rank, hit] of rows(hits, window).entries()) {
+        // Some backends also promote replies into the main hit list.
+        // Admit them only through the bounded, same-chat context below.
+        if (hit.matched === "context" || hit.matched === "later") continue;
         // Both backends let query words relax #no-catchup. Never expand
         // access with translated words or names learned from the archive.
         if (typeof hit.chat_id === "string" && denied.has(hit.chat_id)) continue;
@@ -282,6 +294,23 @@ export async function investigate(input: Input, call: Call, options: Options = {
         }
       }
       if (secondary) return;
+      // A repeated footer can fill the page. Follow at most one cursor
+      // belonging to an admitted hit, under the same source and call cap.
+      if (
+        wa &&
+        !before &&
+        window === 50 &&
+        hits.length === window &&
+        typeof result.next_before === "string" &&
+        calls < cap
+      ) {
+        const page = [...anchors.values()];
+        if (
+          page.some((a) => a.message_id === result.next_before) &&
+          page.filter((a) => a.doc_text || a.ocr_text).length > window / 2
+        )
+          await search(term, match, onlyChat, result.next_before);
+      }
       for (const context of rows(result.contexts, 5)) {
         if (
           context.bounded !== true ||
@@ -355,6 +384,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
     const linked = links.find((pair) => resolved.length && resolved.every((p) => pair[p.source] === p.chat_id));
     if (resolved.length > 1 && !linked) issues.add("unconfirmed_identity");
     const scoreTerms = relevance(request.query);
+    const focus = searchPlan.focus.map((term) => literalMatcher(term));
     const ranked = collected
       .flatMap((c) => {
         const target = c.person?.chat_id ?? (c.person?.status === "not_found" ? linked?.[c.source] : undefined);
@@ -365,6 +395,11 @@ export async function investigate(input: Input, call: Call, options: Options = {
             const score =
               { query: 7, keyword: 3, clue: 4, translation: 3, context: 0, later: 4 }[item.match] +
               Math.min(3, scoreTerms(text)) * 5 +
+              (!item.anchor_id && focus.some((matches) => matches(text))
+                ? focus.some((matches) => matches([item.text, item.transcript].join("\n")))
+                  ? 18
+                  : 12
+                : 0) +
               (item.match === "query" && (c.ranks.get(item) ?? 25) < 3 && limit >= 6 ? 9 : 0) +
               (!item.chat_kind && item.chat_id === target ? 9 : 0) +
               2 / (1 + (c.ranks.get(item) ?? 25));
@@ -373,22 +408,8 @@ export async function investigate(input: Input, call: Call, options: Options = {
       })
       .sort((a, b) => b.score - a.score || b.item.timestamp.localeCompare(a.item.timestamp));
 
-    // Do not let a large single thread drown out a second conversation.
-    const counts = new Map<string, number>();
-    const multiple = ranked.some(
-      ({ item }) => item.source !== ranked[0]!.item.source || item.chat_id !== ranked[0]!.item.chat_id
-    );
-    const timeline: Evidence[] = [];
-    for (const { item } of ranked) {
-      const bucket = JSON.stringify([item.source, item.chat_id]);
-      const count = counts.get(bucket) ?? 0;
-      if (multiple && count >= Math.max(3, Math.ceil(limit / 2))) continue;
-      counts.set(bucket, count + 1);
-      timeline.push(item);
-      if (timeline.length >= limit) break;
-    }
+    const { timeline, episodes } = organize(ranked, request.query, links, limit);
     if (timeline.length < ranked.length) issues.add("result_limit");
-    timeline.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     if (!timeline.length) issues.add("no_evidence");
     if (timeline.some((item) => item.truncated)) issues.add("truncated");
     const confirmed_links = links.filter((pair) =>
@@ -403,7 +424,7 @@ export async function investigate(input: Input, call: Call, options: Options = {
     // names nor codes can prove that two accounts have the same owner.
     const references = new Map<string, number[]>();
     for (const [index, item] of timeline.entries()) {
-      if (item.chat_kind) continue;
+      if (item.chat_kind || item.anchor_id) continue;
       for (const ref of clues(body(item)).filter((term) => code.test(term))) {
         const indices = references.get(ref) ?? [];
         indices.push(index);
@@ -431,6 +452,12 @@ export async function investigate(input: Input, call: Call, options: Options = {
     }));
     return {
       timeline,
+      episodes,
+      assessment: !timeline.length
+        ? "no_evidence"
+        : episodes.some((e) => e.sources.length > 1)
+          ? "possible_connection"
+          : "separate_evidence",
       people,
       confirmed_links,
       shared_references,

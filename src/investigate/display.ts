@@ -1,0 +1,108 @@
+import type { investigate } from "./engine.js";
+import type { Source } from "./evidence.js";
+
+const platforms: Record<Source, string> = { whatsapp: "WhatsApp", mezzenger: "Messenger" };
+const reasons = {
+  same_chat_and_topic: "același subiect în aceeași conversație",
+  shared_reference: "același cod de referință",
+  confirmed_pair_and_topic: "contact confirmat și subiect comun",
+  topic_and_time: "detalii comune apropiate în timp",
+  distinctive_overlap: "mai multe detalii comune",
+};
+
+// Excerpts and contact names are untrusted even when the archive is local.
+function line(text: string) {
+  return text
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+export function display(result: Awaited<ReturnType<typeof investigate>>) {
+  const format = new Intl.DateTimeFormat("ro-RO", { dateStyle: "medium", timeStyle: "short" });
+  const lines = [
+    "Memorie locală · " + format.resolvedOptions().timeZone,
+    "Caut în arhivele deja sincronizate. Mesajele recente pot lipsi.",
+  ];
+  for (const c of result.coverage) {
+    const failed = c.issues.some((issue) =>
+      [
+        "missing_daemon",
+        "missing_archive",
+        "structured_required",
+        "backend_error",
+        "timeout",
+        "cancelled",
+        "account_mismatch",
+        "invalid_result",
+      ].includes(issue)
+    );
+    const count = result.timeline.filter((item) => item.source === c.source).length;
+    lines.push(
+      platforms[c.source] +
+        " · " +
+        count +
+        (count === 1 ? " fragment" : " fragmente") +
+        (c.issues.includes("sync_incomplete") ? " · sincronizare incompletă sau întârziată" : "") +
+        (failed ? " · sursă indisponibilă sau întreruptă" : c.issues.length ? " · căutare parțială" : "")
+    );
+  }
+  if (result.uncertainties.includes("unconfirmed_identity"))
+    lines.push("Identitatea contactului nu e confirmată între aplicații.");
+  if (!result.timeline.length) lines.push("Nu am găsit dovezi suficiente în datele disponibile.");
+  else if (result.assessment === "possible_connection")
+    lines.push("Legăturile sunt posibile. Verifică mesajele originale înainte de a trage concluzii.");
+  else lines.push("Nu am găsit o legătură suficient de clară între cele două aplicații.");
+  if (result.uncertainties.includes("result_limit")) lines.push("Selecție limitată la cele mai relevante rezultate.");
+  for (const [n, e] of result.episodes.entries()) {
+    const title =
+      e.sources.length > 1
+        ? "Posibil episod comun"
+        : e.association === "single"
+          ? "Rezultat separat"
+          : "Posibil episod";
+    lines.push(
+      "",
+      String(n + 1) + ". " + title + (e.reasons.length ? " · " + e.reasons.map((r) => reasons[r]).join(", ") : "")
+    );
+    for (const i of e.indices) {
+      const row = result.timeline[i];
+      const where = line(row.chat_name || row.chat_id);
+      const note = row.match === "later" ? " · mesaj ulterior" : row.anchor_id ? " · context" : "";
+      lines.push(
+        "  [" +
+          (i + 1) +
+          "] " +
+          format.format(Date.parse(row.timestamp)) +
+          " · " +
+          platforms[row.source] +
+          " · " +
+          where +
+          (row.from_me ? " · eu" : "") +
+          note
+      );
+      for (const [label, value] of [
+        ["", row.text],
+        ["Voce", row.transcript],
+        ["Imagine", row.ocr_text],
+        ["Document", row.doc_text],
+        ["Hartă", row.map_text],
+      ]) {
+        if (!value) continue;
+        const text = line(value);
+        lines.push(
+          "      " +
+            (label ? label + " · " : "") +
+            "«" +
+            text.slice(0, 320) +
+            (text.length > 320 || row.truncated ? "…" : "") +
+            "»"
+        );
+      }
+      lines.push("      ID " + line(row.message_id));
+    }
+  }
+  for (const change of result.contradictions)
+    lines.push("Verifică o posibilă corecție între [" + (change.earlier + 1) + "] și [" + (change.later + 1) + "].");
+  return lines.join("\n") + "\n";
+}
