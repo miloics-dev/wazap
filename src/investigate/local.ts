@@ -1,4 +1,5 @@
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { mkdtemp, lstat, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -66,6 +67,7 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
   let dir: string | undefined;
   let opening: Promise<unknown> | undefined;
   let pinnedFile: string | undefined;
+  let pinnedFd: number | undefined;
   let replaced = false;
   async function archiveIdentity() {
     const file = await lstat(db!, { bigint: true });
@@ -108,7 +110,14 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
         )
           throw new SourceError("backend_error");
         abort.throwIfAborted();
-        pinnedFile = await archiveIdentity();
+        // Keep the original file alive so the filesystem cannot reuse its
+        // inode after rapid replacements between calls.
+        pinnedFd = openSync(db, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const original = fstatSync(pinnedFd, { bigint: true });
+        if (!original.isFile()) throw new SourceError("backend_error");
+        pinnedFile = original.dev + "/" + original.ino;
+        await assertArchive();
+        abort.throwIfAborted();
         const reader = new StdioClientTransport({
           command: bin,
           args: ["serve", "-archive-only", "-read-only", "-db", db],
@@ -172,6 +181,7 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
       return seq ? seq.extend(source, result, direct, args.concepts as string[][]) : result;
     }
     const response = await client.callTool({ name, arguments: args }, undefined, { signal: abort });
+    if (source === "mezzenger") await assertArchive();
     if (response.isError) throw new SourceError("backend_error");
     if (!isRow(response.structuredContent)) throw new SourceError("structured_required");
     if (
@@ -183,7 +193,6 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
       !response.structuredContent.isError
     ) {
       try {
-        await assertArchive();
         const { entries, capped } = await messengerRows(settings, range.since, range.until, abort);
         await assertArchive();
         abort.throwIfAborted();
@@ -230,6 +239,7 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
       },
     };
   } finally {
+    if (pinnedFd !== undefined) closeSync(pinnedFd);
     await http?.terminateSession().catch(() => {});
     await Promise.allSettled([...clients.values()].map((client) => client.close()));
     await opening?.catch(() => {});

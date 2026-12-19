@@ -173,13 +173,21 @@ test("An atomic Messenger archive replacement during a read-only search fails cl
     bin,
     `#!${process.execPath}
 import {createInterface} from "node:readline";
-import {writeFileSync,renameSync} from "node:fs";
+import {existsSync,writeFileSync,renameSync} from "node:fs";
 for await (const line of createInterface({input:process.stdin})) {
  const {id,method,params}=JSON.parse(line);
  if(id===undefined)continue;
  if(method==="tools/call" && process.argv.at(-1).endsWith("plain.db")) {
    const file=process.argv.at(-1);
    writeFileSync(file+".new","replacement");renameSync(file+".new",file);
+ }
+ if(method==="tools/call" && process.argv.at(-1).endsWith("restore.db")) {
+   const file=process.argv.at(-1);
+   if(existsSync(file+".saved")) renameSync(file+".saved",file);
+   else {
+     renameSync(file,file+".saved");
+     writeFileSync(file,"replacement");
+   }
  }
  const result=method==="initialize"?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"mock",version:"1"}}:{content:[],structuredContent:{mode:"words",matches:[]}};
  console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
@@ -211,9 +219,13 @@ console.log(JSON.stringify({rows:[],capped:false}));`,
   // A second search has only the MCP reader. Its archive can also be
   // replaced between calls, even with no local memory configured.
   delete process.env.INVESTIGATE_MEMORY_READER;
-  process.env.INVESTIGATE_MEZZENGER_DB = join(dir, "plain.db");
-  writeFileSync(process.env.INVESTIGATE_MEZZENGER_DB, "original");
-  await assert.rejects(local({ query: "fleet office", sources: ["mezzenger"], max_calls: 4 }), /backend_error/);
+  // Check a permanent replacement and an alternating swap that restores
+  // the original inode after each pair of requests.
+  for (const name of ["plain.db", "restore.db"]) {
+    process.env.INVESTIGATE_MEZZENGER_DB = join(dir, name);
+    writeFileSync(process.env.INVESTIGATE_MEZZENGER_DB, "original");
+    await assert.rejects(local({ query: "fleet office", sources: ["mezzenger"], max_calls: 4 }), /backend_error/);
+  }
 });
 
 test("Cutting a window never leaves half of a supplementary character in the JSON", async () => {
