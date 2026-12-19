@@ -1,15 +1,16 @@
+import { eventDetails, repeatedAddress } from "./event-details.js";
 import { foldText } from "../db/fold.js";
 import { isFirstName } from "../db/names.js";
 import { QUERY_STOPWORDS } from "../db/vectors.js";
 import { family } from "../search-vocabulary.js";
 import { body, keyOf, type Evidence, type Source } from "./evidence.js";
-import { code, terms } from "./plan.js";
+import { code, terms, dateOptions, numericDates } from "./plan.js";
 
 type Pair = Record<Source, string>;
 type Hit = { item: Evidence; score: number };
 const hour = 3600000;
 const generic = new Set(
-  "azi ieri maine weekend luni marti miercuri joi vineri sambata duminica acum atunci acolo bine salut multumesc merci euro eur lei ron ora timp today tomorrow yesterday hello thanks thank sorry please need should could would everything really think good great morning evening night".split(
+  "buna ziua aveti luna lunile data date available disponibil disponibile azi ieri maine weekend luni marti miercuri joi vineri sambata duminica acum atunci acolo bine salut multumesc merci euro eur lei ron ora timp today tomorrow yesterday hello thanks thank sorry please need should could would everything really think good great morning evening night".split(
     " "
   )
 );
@@ -23,13 +24,15 @@ function concepts(text: string) {
   );
   const refs = new Set(tokens.filter((t) => code.test(t)));
   const words = new Set<string>();
+  const raw = new Set<string>();
   for (const token of tokens) {
     const word = foldText(token);
+    raw.add(word.replace(/-ul$/u, ""));
     if (!/^\p{L}{3,}$/u.test(word) || QUERY_STOPWORDS.has(word) || generic.has(word) || isFirstName(word)) continue;
     // Normalize the common Romanian definite article on borrowed nouns.
     words.add(family(word)?.[0] ?? word.replace(/^(\p{L}{4,})ul$/u, "$1"));
   }
-  return { refs, words };
+  return { refs, words, raw };
 }
 
 function anchorKey(item: Evidence) {
@@ -39,24 +42,59 @@ function anchorKey(item: Evidence) {
 // Operate exclusively on admitted, redacted excerpts. Never issue a lookup
 // with evidence from a different conversation or infer a contact mapping.
 export function organize(ranked: Hit[], query: string, links: Pair[], limit: number) {
-  const topics = concepts(query).words;
+  const { words: topics, refs: requested } = concepts(query);
+  const compareAddress = repeatedAddress(query);
+  const dates = dateOptions(query);
+  const calendars = new Map<Evidence, Set<string>>();
+  function calendar(item: Evidence) {
+    if (!calendars.has(item)) calendars.set(item, numericDates(body(item)));
+    return calendars.get(item)!;
+  }
+  const complementary = eventDetails(
+    query,
+    ranked.map((h) => h.item).filter((i) => !i.chat_kind && !i.anchor_id)
+  );
+  // Repeated letterheads, legal text and tax IDs can be identical across
+  // unrelated forms. Require a requested subject before pairing media.
+  const subjects = terms(query)
+    .filter((t) => (/^\p{Lu}\p{Ll}{2,}$/u.test(t) && !family(t) && !generic.has(foldText(t))) || /-ul$/iu.test(t))
+    .map((t) => foldText(t).replace(/-ul$/u, ""));
   const pinned = new Map(links.map((l) => [l.whatsapp, l.mezzenger]));
   const features = new Map<Evidence, ReturnType<typeof concepts>>();
   function describe(item: Evidence) {
     if (!features.has(item)) features.set(item, concepts(body(item)));
     return features.get(item)!;
   }
+  function matchingReference(x: ReturnType<typeof concepts>, y: ReturnType<typeof concepts>) {
+    return x.refs.size === 1 && y.refs.size === 1 && [...x.refs].some((ref) => y.refs.has(ref));
+  }
   function reason(a: Evidence, b: Evidence) {
     if (a.anchor_id || b.anchor_id || a.chat_kind || b.chat_kind) return;
     const delta = Math.abs(Date.parse(a.timestamp) - Date.parse(b.timestamp));
     if (delta > 45 * 24 * hour) return;
+    if (compareAddress) return compareAddress(a, b) ? "repeated_address" : undefined;
     const x = describe(a),
       y = describe(b);
-    if (x.refs.size && y.refs.size) {
-      if (x.refs.size === 1 && y.refs.size === 1 && [...x.refs].some((ref) => y.refs.has(ref)))
-        return "shared_reference";
+    if (requested.size >= 2) {
+      if ([...requested].every((ref) => x.refs.has(ref) && y.refs.has(ref))) return "requested_references";
       return;
     }
+    if (
+      subjects.length &&
+      a.source !== b.source &&
+      (a.doc_text || a.ocr_text || b.doc_text || b.ocr_text) &&
+      !subjects.some((t) => x.raw.has(t) && y.raw.has(t))
+    )
+      return;
+    const sameCode = matchingReference(x, y);
+    if (x.refs.size && y.refs.size && !sameCode) return;
+    if (dates.length) {
+      if (delta <= 48 * hour && dates.every((d) => calendar(a).has(d) && calendar(b).has(d))) return "date_options";
+      return;
+    }
+    const detail = complementary?.(a, b, delta);
+    if (detail) return detail;
+    if (sameCode) return "shared_reference";
     if (delta > 7 * 24 * hour) return;
     const same = a.source === b.source && a.chat_id === b.chat_id && a.account_id === b.account_id;
     const linked =
@@ -87,6 +125,14 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     const list = pools[hit.item.source];
     if (!hit.item.anchor_id && !hit.item.chat_kind && list.length < 64) list.push(hit);
   }
+  // Prioritize pairs answering both parts of the question over incidental
+  // duplicated templates or nearby mentions of a code.
+  function bonus(why: NonNullable<ReturnType<typeof reason>>) {
+    if (why === "shared_reference") return 12;
+    if (why === "distinctive_overlap") return 10;
+    if (why === "topic_and_time" || why === "same_chat_and_topic" || why === "confirmed_pair_and_topic") return 0;
+    return 24;
+  }
   const pairs = [];
   if (limit >= 2)
     for (const a of pools.whatsapp)
@@ -96,7 +142,11 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
           pairs.push({
             a,
             b,
-            score: a.score + b.score + (why === "shared_reference" ? 12 : why === "distinctive_overlap" ? 10 : 0),
+            score:
+              a.score +
+              b.score +
+              bonus(why) +
+              (why !== "shared_reference" && matchingReference(describe(a.item), describe(b.item)) ? 12 : 0),
           });
       }
   pairs.sort((a, b) => b.score - a.score);
@@ -115,10 +165,14 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
     counts.set(bucket, n + 1);
   }
   // Reserve at most half the normal budget for corroborating pairs.
+  // Keep each chosen pair together so an earlier group cannot consume
+  // only one side of another independently supported episode.
+  const units: Evidence[][] = [];
   for (const { a, b } of pairs) {
     if (chosen.has(keyOf(a.item)) || chosen.has(keyOf(b.item))) continue;
     add(a.item);
     add(b.item);
+    units.push([a.item, b.item]);
     if (chosen.size + 2 > Math.floor(limit / 2)) break;
   }
   for (const { item } of ranked) {
@@ -130,11 +184,11 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
   // Complete-link clustering: no bridge message can merge two unrelated
   // episodes. Neighbours are attached only after all primary decisions.
   const groups: Evidence[][] = [];
-  for (const item of selected) {
-    if (item.anchor_id) continue;
-    const group = groups.find((g) => g.every((other) => reason(item, other)));
-    if (group) group.push(item);
-    else groups.push([item]);
+  for (const item of selected.slice(units.length * 2)) if (!item.anchor_id) units.push([item]);
+  for (const unit of units) {
+    const group = groups.find((g) => unit.every((item) => g.every((other) => reason(item, other))));
+    if (group) group.push(...unit);
+    else groups.push(unit);
   }
   const timeline = [...selected].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
   const episodes = groups.map((group) => {
@@ -147,7 +201,13 @@ export function organize(ranked: Hit[], query: string, links: Pair[], limit: num
       sources,
       reasons,
       context_indices: indices.filter((i) => timeline[i].anchor_id),
-      association: sources.length > 1 ? "possible_cross_source" : group.length > 1 ? "possible" : "single",
+      association: reasons.includes("repeated_address")
+        ? "shared_location"
+        : sources.length > 1
+          ? "possible_cross_source"
+          : group.length > 1
+            ? "possible"
+            : "single",
       from: timeline[indices[0]].timestamp,
       until: timeline[indices.at(-1)!].timestamp,
     };

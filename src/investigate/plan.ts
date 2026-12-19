@@ -19,6 +19,27 @@ export const code =
   /^(?!(?:EUR|RON|USD|GBP|LEI|CHF|CAD|AUD|PLN|HUF|CZK|SEK|NOK|DKK|BGN|MDL)[-_]?[0-9])[A-Z]{2,8}[-_]?[0-9]{2,12}$/;
 const title = /^\p{Lu}\p{Ll}{2,}$/u;
 
+// The normal word tokenizer drops two-digit components of calendar dates.
+// Preserve explicit alternatives only in questions about dates or bookings.
+export function numericDates(text: string) {
+  const clean = foldText(text).replace(/\S*(?:\/[a-z]|https?:|@)\S*/gu, " ");
+  return new Set(
+    clean.match(
+      /(?<![\p{L}\d./])(?:0[1-9]|[12]\d|3[01])[./](?:0[1-9]|1[0-2])(?![\p{L}\d]|[./]\d|\s*(?:eur|ron|usd|gbp|lei|€|\$))/gu
+    ) ?? []
+  );
+}
+export function dateOptions(query: string) {
+  if (
+    !/\b(?:curse\w*|cursa|transport\w*|locuri|pleca\w*|rezerv\w*|booking\w*|seats|runs|trips|dates|datele|programar\w*)\b/u.test(
+      foldText(query)
+    )
+  )
+    return [];
+  const dates = [...numericDates(query)];
+  return dates.length >= 2 && dates.length <= 4 ? dates : [];
+}
+
 export function plan(query: string, person?: string) {
   const quoted = /^(?:"([^"]+)"|“([^”]+)”|„([^“”]+)[“”]|«([^»]+)»)$/u.exec(query);
   if (quoted || /^(?:https?:\/\/\S+|\S+@\S+|(?=\S*\d)\S+)$/iu.test(query)) {
@@ -52,7 +73,10 @@ export function plan(query: string, person?: string) {
   // Keep the user's quoted phrase, proper nouns (including place names
   // mistaken for people) and last keyword ahead of generic question words.
   const quotedPart = /["„“«]([^"“”»]{1,100})["“”»]/u.exec(query)?.[1]?.trim();
-  const labels = keywords.filter((t) => t !== person && (/^\p{Lu}/u.test(t) || code.test(t)));
+  const labels = [
+    ...dateOptions(query),
+    ...keywords.filter((t) => t !== person && (/^\p{Lu}/u.test(t) || code.test(t))),
+  ];
   const originals = [
     ...new Set(
       [query, quotedPart, ...labels, topics[0], keywords.at(-1), ...topics, ...(!person ? [name] : [])].filter(

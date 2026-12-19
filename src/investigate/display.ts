@@ -3,6 +3,16 @@ import type { Source } from "./evidence.js";
 
 const platforms: Record<Source, string> = { whatsapp: "WhatsApp", mezzenger: "Messenger" };
 const reasons = {
+  date_options: "aceleași variante de dată în ambele mesaje",
+  incident_detail: "semnalarea unei probleme și explicația apropiată în timp",
+  repeated_address: "aceeași adresă poștală, posibil în situații diferite",
+  requested_references: "toate codurile cerute apar în ambele mesaje",
+  departure_date: "aceeași plecare posibilă, cu luna și ziua precizate",
+  delivery_instructions: "instrucțiuni de predare și de acces pentru același subiect",
+  roster_details: "numele apare într-o listă și într-o solicitare de detalii",
+  pickup_address: "adresa și preluarea menționează același loc",
+  meeting_handoff: "ora întâlnirii și obiectul de predat apar lângă același nume",
+  document_followup: "pregătirea actelor și o verificare ulterioară pentru același nume",
   same_chat_and_topic: "același subiect în aceeași conversație",
   shared_reference: "același cod de referință",
   confirmed_pair_and_topic: "contact confirmat și subiect comun",
@@ -64,11 +74,13 @@ export function display(result: Awaited<ReturnType<typeof investigate>>) {
   }
   for (const [n, e] of result.episodes.entries()) {
     const title =
-      e.sources.length > 1
-        ? "Posibil episod comun"
-        : e.association === "single"
-          ? "Rezultat separat"
-          : "Posibil episod";
+      e.association === "shared_location"
+        ? "Adresă repetată"
+        : e.sources.length > 1
+          ? "Posibil episod comun"
+          : e.association === "single"
+            ? "Rezultat separat"
+            : "Posibil episod";
     lines.push(
       "",
       String(n + 1) + ". " + title + (e.reasons.length ? " · " + e.reasons.map((r) => reasons[r]).join(", ") : "")

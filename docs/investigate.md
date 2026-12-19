@@ -83,7 +83,22 @@ Keep these pairs current when replacing an archive or relinking an account. No p
 
 When a label or quoted phrase from the question occurs across separate results, `shared_mentions` lists its exact occurrences by platform as zero-based timeline indices. These word matches do not establish that the messages concern the same person, location or event. They never affect ranking or trigger another search.
 
-The search gives priority to quoted phrases, place names and other terms from the question. A page dominated by documents or OCR can trigger one older WhatsApp page for that term within the same call budget. At most 64 admitted primary candidates per source enter cross-source ranking before the result cap. Shared references can span up to 45 days, substantial overlap up to a week and ordinary topical matches up to two days. Every pair of primary messages in an episode must qualify. A single shared name, date or price is insufficient. Repeated templates can still look related, and a conversation that changes language or subject may remain split.
+The search gives priority to quoted phrases, place names and other terms from the question. A page dominated by documents or OCR can trigger one older WhatsApp page for that term within the same call budget. At most 64 admitted primary candidates per source enter cross-source ranking before the result cap. Shared references can span up to 45 days, substantial overlap up to a week and ordinary topical matches up to two days. When the question contains several reference codes, the pair must contain all of them. A repeated header or identifier in a form needs a common subject if the question names one.
+
+Some questions ask for details that naturally occur in different messages. The following rules match complementary evidence across platforms. They apply only to admitted direct hits and never use neighbouring context as a bridge. The time windows measure the gap between messages, not the date of the event.
+
+| Reason | Evidence required | Maximum gap |
+| --- | --- | --- |
+| `pickup_address` | A pickup naming the requested subject and place plus a street address or postcode for that place. Competing addresses in that source remain separate. | 12 hours |
+| `meeting_handoff` | A timed meeting or arrival and a named recipient of an object | 6 hours |
+| `document_followup` | Preparation or sending of paperwork followed by verification or a receipt question for the same named subject | 14 days |
+| `delivery_instructions` | A reminder involving an item or handoff and access instructions for the same subject | 6 hours |
+| `roster_details` | An entry in a short list and a request for details about that entry | 14 days |
+| `departure_date` | Travel in the requested month for the same subject, with a specific day in at least one message | 24 hours |
+| `repeated_address` | When explicitly comparing addresses, the same written street, building and locality through the postcode. The `shared_location` association makes no claim about trips or people. | 45 days |
+| `date_options` | Both messages mention all numeric dates requested for a trip or booking | 48 hours |\n| `incident_detail` | A short alert and an explanation referring to the same subject and an additional term in the question | 15 minutes |\n| `requested_references` | Every requested code occurs independently on both sides | 45 days |
+
+A corroborated pair is considered as a unit during grouping. Every pair of primary messages in an episode must qualify. A single shared name, date or price is insufficient. These language rules use Romanian and English wording and can miss paraphrases or confuse similar events. Check the original citations before concluding that a particular address, recipient or date is correct.
 
 ## Group results
 
