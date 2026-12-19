@@ -126,16 +126,14 @@ export function contextRows(
   // source still has to be visible, in the same chat and inside explicit dates.
   if (message.quotedSid !== null) {
     const quoted = db.messages.get(message.quotedSid, light ? { light: true } : undefined);
-    if (
-      quoted !== null &&
-      quoted.chatJid === message.chatJid &&
-      !rows.some((row) => row.id === quoted.id) &&
-      quoted.ts >= (opts.sinceMs ?? 0) &&
-      quoted.ts <= (opts.untilMs ?? Number.MAX_SAFE_INTEGER)
-    )
-      rows.push(quoted);
+    if (quoted !== null && quoted.chatJid === message.chatJid && !rows.some((row) => row.id === quoted.id)) rows.push(quoted);
   }
-  const visible = (row: StoredMessage) => allowedContext(row, people, authorIds);
+  // IDs order a second by insertion, so an older ID can still be after
+  // a millisecond cutoff. Recheck both bounds on every extension.
+  const visible = (row: StoredMessage) =>
+    row.ts >= (opts.sinceMs ?? 0) &&
+    row.ts <= (opts.untilMs ?? Number.MAX_SAFE_INTEGER) &&
+    allowedContext(row, people, authorIds);
   const local = rows.filter(visible);
   const ids = new Set(local.map((row) => row.id));
   const add = (row: StoredMessage) => {

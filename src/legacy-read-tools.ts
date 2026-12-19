@@ -227,7 +227,7 @@ export function legacyReadTools(current: readonly ToolDef[]): ToolDef[] {
     return result({ query: args.query, mode, count: shown.length, messages: shown, accounts, assessment,
       ...(named === undefined ? {} : { chat_id: chatId, resolved: { from: named.asked, name: named.name, kind: named.kind } }),
       ...(args.include_context === false ? {} : { contexts: contexts.filter((c) => top.has(`${c.account_id}:${c.anchor_id}`)) }),
-      next_before: mode !== "hybrid" && accounts.length === 1 && shown.length === args.limit ? shown.at(-1)!.message_id : null,
+      next_before: accounts.length === 1 && shown.length === args.limit ? accounts[0]!.next_before ?? null : null,
       partial: changed || accounts.some((entry) => entry.scan_capped === true) || (accounts.length > 1 && messages.length >= (args.limit as number)),
       ...(changed ? { changed_during_read: true } : {}),
       notes: [...new Set([...accounts.flatMap((entry) => entry.notes ?? []), ...(changed ? [SEARCH_CHANGED] : [])])],

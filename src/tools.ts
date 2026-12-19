@@ -1268,7 +1268,12 @@ const TOOLS: readonly ToolDef[] = [
       }
 
       const found = fallback ?? await wa.searchMessages(plan.query, chat_id, limit, filters);
-      const { fresh, final } = await finalizeSearchHits(ctx, owner, chat_id, scoped, broad, filters, plan.query, found.data, found.contexts, (identified) => identified);
+      const { fresh, final } = await finalizeSearchHits(
+        ctx, owner, chat_id, scoped, broad, filters, plan.query, found.data, found.contexts,
+        (identified) => lexical === undefined
+          ? identified
+          : lexical.hits.map(({ matched }, i) => ({ ...identified[i]!, matched }))
+      );
       const contexts = zonedContexts(final.contexts, zone);
       const messages = withChatNames(wa, zonedMessages(final.messages, zone));
       const assessment = assessSearch(query, messages, plan.match === "words");

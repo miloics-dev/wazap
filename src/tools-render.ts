@@ -395,6 +395,7 @@ export function renderMessages(
     const tags = [
       labels.get(m.message_id) ?? null,
       typeTag(m),
+      "matched" in m && m.matched === "context" ? "context" : null,
       m.forwarded ? "forwarded" : null,
       m.edited ? "edited" : null,
       m.deleted ? "deleted" : null,
@@ -460,6 +461,7 @@ export function renderVisualSearch(
     lines.push(
       `- ${m.timestamp} ${senderLabel(m, introduced)} [${scoreBits}] · in ${chatRef(m)}: ${body}${ocr} · ${m.message_id}`
     );
+    if (m.map_text) lines.push(`  Maps: ${compactExtraText(m.map_text, textCap)}`);
   }
   for (const note of notes) {
     if (note !== null && note !== "") lines.push(`Note: ${note}`);

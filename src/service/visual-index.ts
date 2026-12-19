@@ -37,7 +37,7 @@ import type {
 import type { AccountIdentity } from "./identity.js";
 import { CONTEXT_SHOWN, contextRows, renderContexts } from "./search-context.js";
 import { pageLimit } from "./util.js";
-import type { MessageViews } from "./views.js";
+import { withMapText, type MessageViews } from "./views.js";
 
 const KEPT_NAME = /^\d+-[0-9a-f]{8}\.[a-z0-9]{1,16}$/i;
 const PREVIEW_NAME = /^[A-Za-z0-9_@+-][A-Za-z0-9_.@+-]{2,239}$/;
@@ -470,7 +470,7 @@ export class AccountVisualIndex {
       const renderedViews = this.views
         .viewsOfStored(kept.map((hit) => hit.message))
         // As search does: a quote by another #private person keeps no words, even when `from` names one of them.
-        .map((view) => (people === null ? view : withoutPrivateQuote(view, people, author)));
+        .map((view, i) => withMapText(people === null ? view : withoutPrivateQuote(view, people, author), kept[i]!.message));
       const messages: VisualHit[] = kept.map((hit, i) => ({
         message: renderedViews[i]!,
         match_kind: hit.matchKind,

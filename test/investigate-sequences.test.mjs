@@ -156,7 +156,7 @@ test("Shared subjects cannot bridge group messages, unrelated chat text, or nega
   assert.equal(check(a, b, 65 * 86400000), undefined);
 });
 
-test("An atomic Messenger archive replacement between authorized readers fails closed", async (t) => {
+test("An atomic Messenger archive replacement during a read-only search fails closed with or without memory", async (t) => {
   const { writeFileSync } = await import("node:fs");
   const { local } = await import("../dist/investigate/local.js");
   const dir = mkdtempSync(join(tmpdir(), "investigate-swap-"));
@@ -173,9 +173,14 @@ test("An atomic Messenger archive replacement between authorized readers fails c
     bin,
     `#!${process.execPath}
 import {createInterface} from "node:readline";
+import {writeFileSync,renameSync} from "node:fs";
 for await (const line of createInterface({input:process.stdin})) {
  const {id,method,params}=JSON.parse(line);
  if(id===undefined)continue;
+ if(method==="tools/call" && process.argv.at(-1).endsWith("plain.db")) {
+   const file=process.argv.at(-1);
+   writeFileSync(file+".new","replacement");renameSync(file+".new",file);
+ }
  const result=method==="initialize"?{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:"mock",version:"1"}}:{content:[],structuredContent:{mode:"words",matches:[]}};
  console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
 }`,
@@ -201,6 +206,13 @@ console.log(JSON.stringify({rows:[],capped:false}));`,
     INVESTIGATE_MEZZENGER_READ_ONLY: "1",
     INVESTIGATE_MEMORY_READER: helper,
   };
+  await assert.rejects(local({ query: "fleet office", sources: ["mezzenger"], max_calls: 4 }), /backend_error/);
+
+  // A second search has only the MCP reader. Its archive can also be
+  // replaced between calls, even with no local memory configured.
+  delete process.env.INVESTIGATE_MEMORY_READER;
+  process.env.INVESTIGATE_MEZZENGER_DB = join(dir, "plain.db");
+  writeFileSync(process.env.INVESTIGATE_MEZZENGER_DB, "original");
   await assert.rejects(local({ query: "fleet office", sources: ["mezzenger"], max_calls: 4 }), /backend_error/);
 });
 

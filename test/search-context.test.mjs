@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { WhatsAppService } from "../dist/whatsapp.js";
 import { assessSearch, planSearch } from "../dist/search-query.js";
 import { startEmbedStub } from "../scripts/eval/embed-stub.mjs";
-import { contextExcerpt } from "../dist/service/search-context.js";
+import { contextExcerpt, contextRows } from "../dist/service/search-context.js";
 import { connectedService, schemaCheckedTools } from "./helpers.mjs";
 import { openTemp, textMessage, PEER, PEER_LID, T0, sid } from "./db-fixtures.mjs";
 
@@ -150,6 +150,20 @@ test("context obeys explicit dates, bounds its size and exposes truncation", asy
   assert.equal(plain.structuredContent.contexts, undefined);
 });
 
+test("album expansion respects both time bounds for out-of-order imports in the same second", (t) => {
+  const { db } = openTemp();
+  t.after(() => db.close());
+  for (const [key, ms] of [["late", 900], ["anchor", 500], ["early", 100]]) {
+    db.messages.upsert(textMessage(PEER, key, T0 + ms, key, { type: "image" }));
+  }
+  const anchor = db.messages.get(sid(false, PEER, "anchor"));
+  const window = { sinceMs: T0 + 300, untilMs: T0 + 600 };
+  for (const light of [false, true]) {
+    const rows = contextRows(db, anchor, window, null, undefined, light);
+    assert.deepEqual(rows.map((m) => m.keyId), ["anchor"]);
+  }
+});
+
 test("a quoted source outside the nearby window is read only when visible and within explicit dates", async (t) => {
   const f = await setup(t, false);
   const now = Math.floor(Date.now() / 1000);
@@ -176,6 +190,31 @@ test("a quoted source outside the nearby window is read only when visible and wi
   f.sock.ev.emit("messages.delete", { keys: [{ remoteJid: PEER, fromMe: false, id: original.split("_").pop() }] });
   const after = await f.call("search", { query: "Confirm transportul", match: "words" });
   assert.doesNotMatch(JSON.stringify(after), /Iasomiei/);
+});
+
+test("finalizing a search cannot restore a quote erased while reading metadata", async (t) => {
+  const f = await setup(t, false);
+  const original = f.arrive(PEER, "Retracted private detail");
+  f.arrive(PEER, {
+    extendedTextMessage: {
+      text: "Confirm transportul de vineri",
+      contextInfo: {
+        stanzaId: original.split("_").pop(),
+        participant: PEER,
+        quotedMessage: { conversation: "Retracted private detail" },
+      },
+    },
+  });
+  const search = f.svc.searchMessages.bind(f.svc);
+  f.svc.searchMessages = async (...args) => {
+    const found = await search(...args);
+    assert.equal(found.data[0].quoted.text, "Retracted private detail");
+    f.svc.db.messages.delete(original);
+    return found;
+  };
+  const result = await f.call("search", { query: "Confirm transportul", match: "words" });
+  assert.equal(result.structuredContent.count, 1);
+  assert.doesNotMatch(JSON.stringify(result), /Retracted private detail/);
 });
 
 test("private neighbours and their quotes never leak; a named private author authorizes only that author", async (t) => {
@@ -520,12 +559,34 @@ test("a question surfaces its direct reply without widening sender, word or date
   const query = "Care este codul dulapului de la recepție?";
   const question = f.arrive(PEER, query, { key: { fromMe: true }, messageTimestamp: ts });
   const reply = f.arrive(PEER, "Maro 7230.", { messageTimestamp: ts + 60 });
+  for (const name of ["search", "search_messages"]) {
+    const result = await f.call(name, { query, limit: 2 });
+    assert.equal(result.structuredContent.messages[1].matched, "context");
+    if (name === "search") assert.match(result.content[0].text, /\[context\]/);
+  }
   const ids = async (args) =>
     (await f.call("search", { query, limit: 2, ...args })).structuredContent.messages.map((m) => m.message_id);
   assert.deepEqual(await ids({}), [question, reply]);
   assert.deepEqual(await ids({ from: "me" }), [question]);
   assert.deepEqual(await ids({ match: "words" }), [question]);
   assert.deepEqual(await ids({ until: new Date((ts + 30) * 1000).toISOString() }), [question]);
+});
+
+test("a context-only reply loses its rank if the matching question was removed during lookup", async (t) => {
+  const f = await setup(t, false);
+  const query = "Care este codul dulapului de la recepție?";
+  const question = f.arrive(PEER, query, { key: { fromMe: true } });
+  f.arrive(PEER, "Maro 7230.");
+  const recall = f.svc.recall.bind(f.svc);
+  f.svc.recall = async (...args) => {
+    const found = await recall(...args);
+    assert.equal(found.data.hits[1].matched, "context");
+    f.svc.db.messages.delete(question);
+    return found;
+  };
+  const result = await f.call("search", { query });
+  assert.equal(result.structuredContent.count, 0);
+  assert.doesNotMatch(JSON.stringify(result), /Maro 7230/);
 });
 
 test("an album reference bridges a busy chat in both directions inside the requested dates", async (t) => {
@@ -598,6 +659,19 @@ test("everyday paraphrases retrieve answers that omit the wording of the questio
   }
   const exact = await f.call("search", { query: '"refacturarea"' });
   assert.equal(exact.structuredContent.count, 0);
+});
+
+test("cached search never pages ranked fallback as if it were chronological", async (t) => {
+  const f = await setup(t, false);
+  f.arrive(PEER, "Pentru rezervare este necesar un avans de 120 euro.");
+  for (const name of ["search", "search_messages"]) {
+    const ranked = (await f.call(name, { query: "Câți bani au cerut dinainte ca să ținem pensiunea?", limit: 1 })).structuredContent;
+    assert.equal(ranked.mode, "keyword_fallback");
+    assert.equal(ranked.count, 1);
+    assert.equal(ranked.next_before, null);
+    const literal = (await f.call(name, { query: "rezervare", limit: 1 })).structuredContent;
+    assert.equal(literal.next_before, literal.messages[0].message_id);
+  }
 });
 
 test("a general query cannot promote an answer from an excluded conversation", async (t) => {
@@ -673,6 +747,20 @@ test("dates, quantities and names have separate answer cues", async () => {
   const number = answerSignals("How many subscribers?");
   for (const s of ["https://example.test/3383/abc", "@12345678 hello"]) assert.equal(number(s, s), 0);
   assert.ok(number("approximately 125 people", "") > 0);
+});
+
+test("offline search checks a translated candidate against visible context before discarding it", async (t) => {
+  const f = await setup(t, false);
+  const query = "summer concert tickets";
+  const id = f.arrive(GROUP, "Am cumpărat bilete.", { key: { participant: PEER } });
+  const find = async (filters = {}) =>
+    (await f.call("search", { query, ...filters })).structuredContent.messages.map((m) => m.message_id);
+  assert.deepEqual(await find(), []);
+  f.arrive(GROUP, "Pentru concert.", { key: { participant: OTHER } });
+  assert.ok((await find()).includes(id));
+  assert.deepEqual(await find({ include_context: false }), []);
+  f.svc.db.identity.updateFields(OTHER, { addTags: ["private"] });
+  assert.deepEqual(await find(), []);
 });
 
 test("one translated word needs a second visible topic or independent meaning", async () => {

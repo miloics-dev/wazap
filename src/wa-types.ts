@@ -700,7 +700,9 @@ export interface SearchRefresh {
   contexts?: SearchContext[];
   dropped: number;
 }
-export type SearchSource = Pick<MessageView, "message_id" | "text" | "transcript" | "ocr_text" | "doc_text" | "map_text">;
+export type SearchSource = Pick<MessageView, "message_id" | "text" | "transcript" | "ocr_text" | "doc_text" | "map_text"> & {
+  matched?: RecallHit["matched"];
+};
 
 export interface HandledResult {
   chat_id: string;

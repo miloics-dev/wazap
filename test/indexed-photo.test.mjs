@@ -85,6 +85,20 @@ test("indexed and compatible image search preserve filters, limits and zoned con
   }
 });
 
+test("a photo caption with a Maps link survives the final visibility check on both image routes", async (t) => {
+  const { call, id, svc } = setup(t);
+  const text = "Meet here https://maps.google.com/?q=Riverside";
+  svc.db.messages.upsert({
+    chatJid: peer, keyId: "COPY", ts: Date.parse("2024-11-03T06:30:00Z"),
+    type: "image", fromMe: false, text, editedAt: Date.now(),
+  });
+  for (const [tool, arg] of [["search_by_image", { message_id: id }], ["search", { query: "image:" + id }]]) {
+    const result = await call(tool, { ...arg, ...window });
+    assert.deepEqual(result.structuredContent.messages.map((m) => m.text), [text]);
+    assert.match(result.structuredContent.messages[0].map_text, /Riverside/);
+  }
+});
+
 test("private, muted and deleted query photos fail like unknown photos outside an explicit source chat", async (t) => {
   const { call, id, privateId, mutedId, svc } = setup(t);
   svc.db.messages.delete(id, Date.now());

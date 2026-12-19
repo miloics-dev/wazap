@@ -108,7 +108,7 @@ export async function local(request: z.input<typeof localSchema>, signal?: Abort
         )
           throw new SourceError("backend_error");
         abort.throwIfAborted();
-        if (settings) pinnedFile = await archiveIdentity();
+        pinnedFile = await archiveIdentity();
         const reader = new StdioClientTransport({
           command: bin,
           args: ["serve", "-archive-only", "-read-only", "-db", db],

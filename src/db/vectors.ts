@@ -1602,7 +1602,10 @@ export class Vectors {
       // Keep verbatim hits and short replies intact. Cap the length penalty.
       if (content > 1 && !verbatim) score *= lengthWeight(rawText.length);
       scores.set(row.id, score);
-      if (effectiveMatched < required && !verbatim) weak.add(row.id);
+      // A lone translation admitted for context is checked in
+      // scoreAndFilterContexts, after filtering its neighbours for privacy.
+      // The generic weak-hit gate would discard it here without a vector.
+      if (effectiveMatched < required && !verbatim && !loneTranslation) weak.add(row.id);
       else if (!contactTopic && content > 1 && content < LEXICAL_PAIR_FROM && effectiveMatched < content && !verbatim)
         loose.add(row.id);
     }

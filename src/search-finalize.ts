@@ -22,6 +22,22 @@ export function checkSearchSource(hub: AccountSource, accountId: string, wa: Wha
 export const SEARCH_CHANGED =
   "Some search sources changed or became unavailable during the read and were omitted. Retry for updated candidates.";
 
+// Only ranking and identity enrichment survive from the first pass. A fresh
+// view omits fields outright when a quote, reaction or sender note is removed.
+const HIT_FIELDS = new Set([
+  "account_id", "account_rank", "chat_name", "score", "rank_score", "similarity", "matched", "from_index",
+  "match_kind", "full_similarity", "animal_similarity", "hamming", "source_kind",
+]);
+const SENDER_FIELDS = new Set(["phone", "contact_name", "pushname", "is_saved", "name_source"]);
+
+function refreshed<T extends object, U extends object>(previous: T, current: U, fields: ReadonlySet<string>) {
+  const result = { ...previous, ...current };
+  for (const key of Object.keys(previous)) {
+    if (!Object.hasOwn(current, key) && !fields.has(key)) Reflect.deleteProperty(result, key);
+  }
+  return result;
+}
+
 export function finalizeSearch<T extends SearchSource & { sender: object }>(
   wa: WhatsAppApi,
   messages: readonly T[],
@@ -36,7 +52,10 @@ export function finalizeSearch<T extends SearchSource & { sender: object }>(
   return {
     messages: fresh.rows.map(({ source_id, message }) => {
       const previous = byId.get(source_id)!;
-      return { ...previous, ...message, sender: { ...previous.sender, ...message.sender } };
+      return {
+        ...refreshed(previous, message, HIT_FIELDS),
+        sender: refreshed(previous.sender, message.sender, SENDER_FIELDS),
+      };
     }),
     contexts: fresh.contexts,
     changed: fresh.dropped > 0,

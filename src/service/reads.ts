@@ -951,6 +951,9 @@ export class AccountReads {
     const unchanged: StoredMessage[] = [];
     for (const message of stored) {
       const source = sources.get(message.id)!;
+      // Only the top hit can promote an otherwise unrelated reply. A
+      // retracted or changed anchor takes that reply out of the ranking.
+      if (source.matched === "context" && rows[0]?.source_id !== messages[0]?.message_id) continue;
       const fresh = withMapText(this.views.viewOfStored(message, lookups), message);
       // An edit has invalidated the rank: leave it for a fresh search rather
       // than attaching yesterday's semantic score to today's words.
