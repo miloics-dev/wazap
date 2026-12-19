@@ -3,7 +3,7 @@
   "manifest_version": "0.3",
   "name": "wazap",
   "display_name": "wazap · WhatsApp",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "description": "WhatsApp for your agent: chats, messages, media, contacts and groups behind MCP tools.",
   "long_description": "Links your own WhatsApp account as a linked device and exposes it to Claude: read the inbox, catch up on a group, find the invoice someone sent, and send a message once you have approved it. Built on Baileys, over the WhatsApp multi-device protocol. Link the account once from a terminal with `npx wazap-mcp login`; this bundle then talks to that session.",
   "author": {

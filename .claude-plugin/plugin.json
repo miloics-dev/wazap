@@ -1,6 +1,6 @@
 {
   "name": "wazap",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "description": "WhatsApp for your AI agent: the wazap MCP server plus skills for inbox triage, recall, group catch-up and safe sending.",
   "author": {
     "name": "Răzvan Girgiz"

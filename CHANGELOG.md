@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.0
+
+- **Continue a local investigation.** Follow the next page of independent leads, optionally filtering by words in the evidence. Each page rechecks the current source permissions.
+- **Check the sender and possible replies.** The [local investigation tool](https://github.com/razvangirgiz/wazap/blob/v1.13.0/docs/investigate.md) flags possible author mix-ups, follows eligible replies up to 48 hours later and improves ranking for sparse clues. Verify the actual words before relying on a suggested connection.
+- **Optional local evaluation.** A one-month, opt-in trial can count search signals and explicit feedback without logging query or message text. No new AI service is required. The default WhatsApp server and database schema are unchanged.
+
 ## 1.12.0
 
 - **Search across local archives.** Run the optional [investigation tool](https://github.com/razvangirgiz/wazap/blob/v1.12.0/docs/investigate.md) to compare authorized WhatsApp and Messenger evidence. The timeline cites individual messages and marks possible connections separately. Check the original messages before treating a connection as fact.
