@@ -7,9 +7,13 @@
  * now report (the phone one). An agent holding raw identifiers — a lid and a
  * stanza id — or an id a view reported before the pairing must still reach it:
  * unresolved identity is not a reason to refuse a read.
+ *
+ * Read tools resolve a bare stanza id separately, only when exactly one
+ * eligible stored message holds it. Write tools require a full message id.
  */
 import type { AccountBinding, AccountSource } from "./account-hub.js";
-import { asWazapError } from "./errors.js";
+import { asWazapError, WazapError } from "./errors.js";
+import { BARE_KEY_ID } from "./ids.js";
 import type { MessageView, WhatsAppApi } from "./wa-types.js";
 
 export interface MessageRef {
@@ -29,6 +33,22 @@ export function parseMessageRef(id: string): MessageRef | null {
   const bare = BARE_REF.exec(id);
   if (bare) return { fromMe: null, chat: bare[1]!, stanza: bare[2]! };
   return null;
+}
+
+/** Resolve a bare stanza id only for reads, counting matches across eligible accounts. */
+export function resolveBareRead(bindings: AccountBinding[], messageId: string): { binding: AccountBinding; sid: string } | null {
+  if (!BARE_KEY_ID.test(messageId)) return null;
+  const matches = bindings.flatMap((binding) => {
+    if (binding.wa.findBareMessageIds === undefined) throw new WazapError("SERVICE_ERROR", "Cannot check bare message ids on every account.", "Pass account_id");
+    try {
+      return binding.wa.findBareMessageIds(messageId).map((sid) => ({ binding, sid }));
+    } catch (err) {
+      const error = asWazapError(err);
+      throw new WazapError(error.code, error.message, "Pass account_id", error.details);
+    }
+  });
+  if (matches.length > 1) throw new WazapError("AMBIGUOUS_ACCOUNT", `More than one message has stanza id ${messageId}.`, "Pass the full message id");
+  return matches[0] ?? null;
 }
 
 /**

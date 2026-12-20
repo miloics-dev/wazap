@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 import { AccountHub } from "../dist/account-hub.js";
 import { AccountRegistry } from "../dist/accounts.js";
-import { ERROR_GUIDE } from "../dist/errors.js";
+import { ERROR_GUIDE, WazapError } from "../dist/errors.js";
 import { anyAccountAllowsWrites, registerTools } from "../dist/tools.js";
 import { WhatsAppService } from "../dist/whatsapp.js";
 import { asToolSource, connectedService, fakeSocket, offlineConfig } from "./helpers.mjs";
@@ -513,4 +513,76 @@ test("write tools register when any account allows writes; beginWrite names the 
   assert.equal(refused.structuredContent.error, "READ_ONLY");
   assert.match(refused.structuredContent.message, /work/);
   assert.equal(refused.structuredContent.account_id, "work");
+});
+
+test("bare message reads count every match and fail closed when a database is unavailable", async (t) => {
+  const { hub, work, homeSock, workSock } = twoAccountHub();
+  t.after(async () => hub.stop());
+  homeSock.ev.emit("messages.upsert", { type: "notify", messages: [message(ANA, "one", { id: "DUP001" }), message(DAN, "two", { id: "DUP001" }), message(ANA, "unique", { id: "UNIQUE1" })] });
+  workSock.ev.emit("messages.upsert", { type: "notify", messages: [message(DAN, "three", { id: "DUP001" })] });
+  const tools = toolsOf(hub);
+  const call = (name, args) => tools.get(name).handler(args);
+  assert.equal(answer(await call("get_message", { message_id: "DUP001" })).error, "AMBIGUOUS_ACCOUNT");
+  assert.equal(answer(await call("get_message", { message_id: "DUP001", account_id: "default" })).error, "AMBIGUOUS_ACCOUNT");
+  assert.equal((await call("get_message", { message_id: "DUP001", account_id: "work" })).structuredContent.text, "three");
+  work.findBareMessageIds = () => { throw new WazapError("SERVICE_ERROR", "The account database is not open."); };
+  const unavailable = answer(await call("get_message", { message_id: "UNIQUE1" }));
+  assert.equal(unavailable.error, "SERVICE_ERROR");
+  assert.match(unavailable.fix, /Pass account_id/);
+  assert.equal((await call("get_message", { message_id: "UNIQUE1", account_id: "default" })).structuredContent.text, "unique");
+  work.findBareMessageIds = undefined;
+  assert.match(answer(await call("get_message", { message_id: "UNIQUE1" })).fix, /Pass account_id/);
+});
+
+test("every write tool refuses bare message fields before account selection or changes", async (t) => {
+  const { hub, home, work, homeSock, workSock } = twoAccountHub();
+  t.after(async () => hub.stop());
+  homeSock.ev.emit("messages.upsert", { type: "notify", messages: [message(ANA, "one", { id: "UNIQUE1" })] });
+  workSock.ev.emit("messages.upsert", { type: "notify", messages: [message(DAN, "two", { id: "UNIQUE1" })] });
+  const tools = toolsOf(hub);
+  let socketCalls = 0;
+  for (const sock of [homeSock, workSock]) {
+    for (const method of ["sendMessage", "chatModify", "groupAcceptInvite"]) sock[method] = async () => { socketCalls++; };
+  }
+  const rows = () => [home, work].map((wa) => wa.storage.db.connection.all("SELECT * FROM messages ORDER BY id"));
+  const before = rows();
+  const cases = [
+    ["delete_message", "message_id", { for_everyone: false }],
+    ["delete_message", "message_id", { for_everyone: false, account_id: "nope" }],
+    ["edit_message", "message_id", { text: "changed" }],
+    ["react_to_message", "message_id", { emoji: "👍" }],
+    ["manage_chat", "message_id", { chat_id: ANA, action: "star_message" }],
+    ["manage_group", "message_id", { action: "join" }],
+    ["send_message", "reply_to", { chat_id: ANA, text: "hello" }],
+    ["send_message", "forward", { chat_id: ANA }],
+  ];
+  for (const [name, field, args] of cases) {
+    const result = answer(await tools.get(name).handler({ ...args, [field]: "UNIQUE1" }));
+    assert.equal(result.error, "INVALID_ID", `${name} ${field}`);
+    assert.match(result.message, new RegExp(field));
+    assert.match(result.fix, /full message id/i);
+    assert.equal(socketCalls, 0);
+    assert.deepEqual(rows(), before);
+  }
+});
+
+test("bare batch media resolves each item across eligible accounts", async (t) => {
+  const { hub, home, work, homeSock, workSock } = twoAccountHub();
+  t.after(async () => hub.stop());
+  const doc = (chat, id, filename) => ({ key: { remoteJid: chat, fromMe: false, id }, message: { documentMessage: { mimetype: "text/plain", fileName: filename, fileLength: 4 } }, messageTimestamp: Math.floor(Date.now() / 1000) });
+  homeSock.ev.emit("messages.upsert", { type: "notify", messages: [doc(ANA, "DUP001", "home.txt"), doc(ANA, "ONLY01", "unique.txt"), doc(ANA, "FULL01", "full.txt")] });
+  workSock.ev.emit("messages.upsert", { type: "notify", messages: [doc(DAN, "DUP001", "work.txt")] });
+  let fetches = 0;
+  home.mediaBuffer = work.mediaBuffer = async () => { fetches++; return Buffer.from("text"); };
+  const tools = toolsOf(hub);
+  const call = (args) => tools.get("get_media").handler(args);
+  let result = await call({ message_ids: ["DUP001"] });
+  assert.equal(result.structuredContent.items[0].error.code, "AMBIGUOUS_ACCOUNT");
+  assert.equal(fetches, 0);
+  result = await call({ message_ids: ["DUP001"], account_id: "work" });
+  assert.equal(result.structuredContent.items[0].original_filename, "work.txt");
+  result = await call({ message_ids: ["DUP001", `false_${ANA}_FULL01`, "ONLY01"] });
+  assert.equal(result.structuredContent.items[0].error.code, "AMBIGUOUS_ACCOUNT");
+  assert.equal(result.structuredContent.items[1].original_filename, "full.txt");
+  assert.equal(result.structuredContent.items[2].original_filename, "unique.txt");
 });

@@ -7,6 +7,7 @@ import type { AccountBinding, AccountSource } from "./account-hub.js";
 import { ownerNumber, type AccountRecord } from "./accounts.js";
 import { WazapError } from "./errors.js";
 import { historyFreshness, historyLine } from "./freshness.js";
+import { BARE_KEY_ID } from "./ids.js";
 import { transcriptionStatusLine } from "./transcribe-status.js";
 import { maskNumber } from "./ui.js";
 import { statusSummaryOf, type AccountStatusSummary, type ListedAccount, type StatusInfo } from "./wa-types.js";
@@ -101,6 +102,14 @@ export function resolveToolAccount(
   args: Record<string, unknown>,
   tool: ResolveTool
 ): AccountBinding {
+  if (tool.write) {
+    for (const field of ["message_id", "reply_to", "forward"]) {
+      const id = stringArg(args, field);
+      if (id !== undefined && BARE_KEY_ID.test(id)) {
+        throw new WazapError("INVALID_ID", `${field}: bare stanza ids are read-only.`, "Pass the full message id from get_message or list_messages");
+      }
+    }
+  }
   const requested = stringArg(args, "account_id");
   if (requested !== undefined) return resolveGivenId(hub, requested, tool.name);
 

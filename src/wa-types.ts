@@ -1198,6 +1198,7 @@ export interface WhatsAppApi {
   /** Each chat's name as views show it, by id: a group's subject, a person's name. Local, never asks WhatsApp; optional, so a stand-in need not name. */
   chatNames?(chatIds: readonly string[]): Record<string, string>;
   hasMessage(id: string): boolean;
+  findBareMessageIds?(id: string): string[];
   /** What search ran across by words; optional, so a stand-in need not count. */
   searchCoverage?(chatId: string | undefined, opts?: { sinceMs?: number; untilMs?: number; tag?: string; chatIds?: readonly string[] }): SearchCoverage | null;
   hasDraft(id: string): boolean;

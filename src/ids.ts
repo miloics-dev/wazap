@@ -1,5 +1,8 @@
 import { WazapError } from "./errors.js";
 
+/** A stanza id without a chat or direction. */
+export const BARE_KEY_ID = /^[A-Za-z0-9]{1,64}$/;
+
 const PHONE_EXAMPLE = "Use international format, e.g. +15550100";
 
 /** Digits of a phone number in international format, or INVALID_PHONE. */

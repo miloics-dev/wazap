@@ -141,7 +141,10 @@ function readArchive<T>(root: string, account: string, pin: string, action: (db:
     const initial = version();
     db.exec("BEGIN");
     const v = db.prepare("PRAGMA user_version").get()?.user_version;
-    if ((v !== 12 && v !== 13) || db.prepare("SELECT value FROM meta WHERE key='owner'").get()?.value !== expected)
+    if (
+      (v !== 12 && v !== 13 && v !== 14) ||
+      db.prepare("SELECT value FROM meta WHERE key='owner'").get()?.value !== expected
+    )
       throw new Error("Unsupported archive or account mismatch");
     const result = action(db);
     db.exec("COMMIT");

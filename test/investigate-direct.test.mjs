@@ -73,6 +73,8 @@ test("single-account lexical reader filters before ranking and keeps message ide
   assert.equal(read().messages.length, 0);
   db.exec("PRAGMA user_version=13; DELETE FROM contact_notes WHERE contact_id=1;");
   assert.equal(read(1001, 1002).messages.length, 1);
+  db.exec("PRAGMA user_version=14");
+  assert.equal(read(1001, 1002).messages.length, 1);
   assert.throws(() => read(0, 2000, AbortSignal.abort()));
   assert.throws(() => read(0, 2000, undefined, performance.now() - 1));
 });
@@ -105,8 +107,10 @@ test("deny unpinned, disabled, additional, replaced, and redirected archive owne
     assert.throws(() => read());
   }
   configure();
-  db.exec("PRAGMA user_version=11");
-  assert.throws(() => read());
+  for (const version of [11, 15]) {
+    db.exec(`PRAGMA user_version=${version}`);
+    assert.throws(() => read(), /Unsupported archive/);
+  }
   db.exec("PRAGMA user_version=12;UPDATE meta SET value='101@s.whatsapp.net'");
   assert.throws(() => read());
   db.exec("UPDATE meta SET value='100@s.whatsapp.net'");

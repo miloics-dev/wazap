@@ -31,6 +31,12 @@ code. The [README](../README.md#the-23-tools) has the one-line table.
 | `scheduled_messages` | write | The account's scheduled messages: `list` (waiting ones soonest first, then the week's sent, missed, failed and cancelled ones) or `cancel` one by `schedule_id` before it goes. Not registered in a session without writes. See [Scheduling a message](#scheduling-a-message). |
 | `reminder` | local | A reminder about a chat, kept on this machine and posted to the user's webhook when due: `create` (`chat_id`, `note`, `after_hours` or `due_at`, `condition` `always` or `no_reply`), `list`, `cancel`. Nothing is sent on WhatsApp. See [Reminders](#reminders). |
 
+`get_message` and `get_media` accept a bare stanza id such as `3EB00005` for reads.
+Without `account_id`, exactly one stored message across all eligible accounts must match.
+With `account_id`, exactly one message in that account must match.
+Batch media reports ambiguity for each affected item.
+For writes, including replies and forwards, pass the full message id.
+
 ### What an answer carries
 
 **`new_since`** (read, off by default): every message, in every chat but stories,

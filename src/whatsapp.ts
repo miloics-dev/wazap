@@ -1007,6 +1007,11 @@ export class WhatsAppService implements WhatsAppApi {
     }
   }
 
+  findBareMessageIds(id: string): string[] {
+    if (this.stopped) throw new WazapError("NOT_CONNECTED", "The account is stopping.", "Call get_status, wait, retry");
+    return this.storage.db.identity.findByKeyId(id).map((row) => row.sid);
+  }
+
   hasDraft(id: string): boolean {
     const db = this.storage.readyDb();
     if (db === null) return false;

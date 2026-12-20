@@ -6,7 +6,7 @@ import { assessSearch, parseMoment, windowTimezone } from "./search-query.js";
 import { checkSearchSource, finalizeSearch, searchOwner, SEARCH_CHANGED } from "./search-finalize.js";
 import { resolveToolAccount } from "./account-resolve.js";
 import { chatByName } from "./chat-name.js";
-import { resolveMessageId, resolveMessageIdAcross } from "./message-ref.js";
+import { resolveBareRead, resolveMessageId, resolveMessageIdAcross } from "./message-ref.js";
 import { privateRule, searchRules } from "./catchup.js";
 import { compactRecent } from "./recent-compact.js";
 import { WazapError } from "./errors.js";
@@ -256,9 +256,10 @@ export function legacyReadTools(current: readonly ToolDef[]): ToolDef[] {
   download.handler = async (args, ctx) => {
     const messageId = args.message_id as string;
     const resolved = { id: ctx.accountId, wa: ctx.wa };
-    const found = args.account_id === undefined
-      ? await resolveMessageIdAcross(ctx.hub, resolved, messageId)
-      : { binding: resolved, sid: await resolveMessageId(ctx.wa, messageId) };
+    const found = resolveBareRead(args.account_id === undefined ? ctx.hub.bindings() : [resolved], messageId) ??
+      (args.account_id === undefined
+        ? await resolveMessageIdAcross(ctx.hub, resolved, messageId)
+        : { binding: resolved, sid: await resolveMessageId(ctx.wa, messageId) });
     // The file as get_media opens it, never a transcript: a remote session gets what it can see, and no path.
     // detail and pages are get_media's, which this alias's schema inherits: they are honoured, not dropped.
     const saveTo = args.save_to as string | undefined;

@@ -1354,6 +1354,12 @@ INSERT INTO meta(key, value) VALUES ('map_backfill', 'pending');
 `;
 // ---- end v13 ---------------------------------------------------------------
 
+// ---- v14: look up a bare stanza id across chats -----------------------------
+// The existing messages_key index starts with chat_id.
+const V14 = `
+CREATE INDEX IF NOT EXISTS messages_key_id ON messages(key_id);
+`;
+
 /** Every migration, in order. The schema version a build knows is the last one's. */
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, sql: V1 },
@@ -1369,6 +1375,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 11, sql: V11 },
   { version: 12, sql: V12 },
   { version: 13, sql: V13 },
+  { version: 14, sql: V14 },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

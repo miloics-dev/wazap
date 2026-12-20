@@ -10,6 +10,7 @@
  * lid answering for it. The canonical jid of a direct chat or contact is the
  * number once a pairing names one, the lid until then.
  */
+import { BARE_KEY_ID } from "../ids.js";
 import { sqlLimit, type Connection } from "./connection.js";
 import { StorageError } from "./errors.js";
 import { chatFromRow, contactFromRow, type ChatRow, type ContactRow } from "./rows.js";
@@ -104,7 +105,6 @@ function chatMetaFromRow(row: ChatMetaRow): ChatMeta {
     hasProto: row.has_proto === 1,
   };
 }
-
 /** The columns every write decision about an existing message needs, and no content. */
 export interface MessageKey {
   id: number;
@@ -672,6 +672,20 @@ export class Identity {
     if (parsed.fromMe !== null) return this.findByKey(chat, parsed.fromMe, parsed.keyId);
     const family = this.chatIdsOf(chat);
     return this.findByKey(chat, true, parsed.keyId, family) ?? this.findByKey(chat, false, parsed.keyId, family);
+  }
+
+  /** Return up to two stored matches for a bare stanza id. */
+  findByKeyId(keyId: string): MessageKey[] {
+    if (!BARE_KEY_ID.test(keyId)) return [];
+    const rows = this.c.all<Omit<MessageKey, "chat" | "sid"> & { merged_into: number | null }>(
+      `SELECT ${KEY_COLUMNS}, c.merged_into FROM messages m JOIN chats c ON c.id = m.chat_id
+       WHERE m.key_id = ? GROUP BY coalesce(c.merged_into, c.id), m.from_me LIMIT 2`,
+      keyId
+    );
+    return rows.flatMap(({ merged_into: mergedInto, ...row }) => {
+      const chat = this.chatMetaById(mergedInto ?? row.chat_id);
+      return chat === null ? [] : [{ ...row, chat, sid: sidOf(row.from_me === 1, chat.jid, keyId) }];
+    });
   }
 
   notes(jid: string): ContactNotes | null {

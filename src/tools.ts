@@ -30,7 +30,7 @@ import { freshnessNote, readFreshness } from "./freshness.js";
 import { mediaCaptionOf } from "./media-details.js";
 import { kilobytes, mediaAnswer, oneLine, parsePages, UNTRUSTED_TEXT_NOTE } from "./media-answer.js";
 import { captionTravels, mimeOfSource } from "./outgoing-media.js";
-import { getMessageView, getMessageViewAcross, resolveMessageId, resolveMessageIdAcross } from "./message-ref.js";
+import { getMessageView, getMessageViewAcross, resolveBareRead, resolveMessageId, resolveMessageIdAcross } from "./message-ref.js";
 import { vcardForText } from "./message-details.js";
 import { clockLabel, isoWithOffset } from "./format.js";
 import { MAX_ID_SECOND } from "./db/ids.js";
@@ -1459,8 +1459,10 @@ const TOOLS: readonly ToolDef[] = [
     write: false,
     handler: async ({ message_id, account_id }, { wa, hub, accountId }) => {
       const resolved = { id: accountId, wa };
-      const { binding, message } =
-        account_id === undefined
+      const bare = resolveBareRead(account_id === undefined ? hub.bindings() : [resolved], message_id);
+      const { binding, message } = bare !== null
+        ? { binding: bare.binding, message: await getMessageView(bare.binding.wa, bare.sid) }
+        : account_id === undefined
           ? await getMessageViewAcross(hub, resolved, message_id)
           : { binding: resolved, message: await getMessageView(wa, message_id) };
       const [identified] = await withSenderIdentity(binding.wa, [message]);
@@ -1985,10 +1987,10 @@ async function mediaOf(message_id: string, { save_to, language, detail, maxImage
   // A remote session cannot open a file on this machine: nothing is written for it, and no path is named.
   const remote = localFiles === false;
   const resolved = { id: accountId, wa };
-  const found =
-    account_id === undefined
+  const found = resolveBareRead(account_id === undefined ? hub.bindings() : [resolved], message_id) ??
+    (account_id === undefined
       ? await resolveMessageIdAcross(hub, resolved, message_id)
-      : { binding: resolved, sid: await resolveMessageId(wa, message_id) };
+      : { binding: resolved, sid: await resolveMessageId(wa, message_id) });
   const source = found.binding.wa;
   // The envelope's type, caption, filename and sender live on the message, not the file.
   const view = await getMessageView(source, found.sid).catch(() => undefined);
