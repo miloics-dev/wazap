@@ -263,17 +263,28 @@ export async function asGifMedia(media: LoadedMedia, asGif: boolean): Promise<Lo
   );
 }
 
-/** With `asSticker`, only a WebP image can go: WhatsApp stickers are WebP, and a JPEG or PNG sent as one never renders. */
-export function assertStickerMedia(media: LoadedMedia, asSticker: boolean): void {
-  if (!asSticker) return;
-  const type = media.mimetype.split(";")[0]!.trim().toLowerCase();
-  if (type !== "image/webp") {
-    throw new WazapError(
-      "MEDIA_UNAVAILABLE",
-      `as: "sticker" needs a WebP image, not ${media.mimetype}.`,
-      'Convert the image to a .webp sticker and pass as: "sticker"'
-    );
+/** After the RIFF/WEBP signature, find the first image without decoding untrusted pixels. */
+function webpFrame(buffer: Buffer): "still" | "animated" | null {
+  let end = buffer.readUInt32LE(4) + 8;
+  if (end > buffer.length) return null;
+  let at = 12;
+  let frame: "still" | "animated" = "still";
+  while (at + 8 <= end) {
+    const kind = buffer.toString("latin1", at, at + 4);
+    const size = buffer.readUInt32LE(at + 4);
+    const data = at + 8;
+    at = data + size + (size % 2); // RIFF pads odd chunks to an even length.
+    if (at > end) return null;
+    // Both stills and animation frames carry a VP8 key frame or a lossless VP8L image.
+    if (kind === "VP8 ") return size > 10 && buffer.readUIntBE(data + 3, 3) === 0x9d012a ? frame : null;
+    if (kind === "VP8L") return size > 5 && buffer[data] === 0x2f ? frame : null;
+    if (kind === "ANMF" && frame === "still") {
+      frame = "animated";
+      at = data + 16; // The frame's own chunks follow its 16-byte header.
+      end = data + size;
+    }
   }
+  return null;
 }
 
 /** Whether WhatsApp shows a caption on media sent this way: never on a voice note, a plain audio file or a sticker. */
@@ -320,7 +331,19 @@ export function mediaContent(
   const { buffer, mimetype, filename } = media;
   if (opts.asVoice) return { audio: buffer, mimetype: "audio/ogg; codecs=opus", ptt: true };
   if (opts.asGif) return { video: buffer, gifPlayback: true, caption: opts.caption };
-  if (opts.asSticker) return { sticker: buffer };
+  if (opts.asSticker) {
+    // A filename or a declared MIME type alone must never turn arbitrary bytes into a sticker.
+    const type = magicMime(buffer);
+    const frame = type === "image/webp" ? webpFrame(buffer) : null;
+    if (frame === null) {
+      throw new WazapError(
+        "MEDIA_UNAVAILABLE",
+        type === null || type === "image/webp" ? 'as: "sticker" needs a complete WebP image.' : `as: "sticker" needs a WebP image, not ${type}.`,
+        'Convert the image to a .webp sticker and pass as: "sticker"'
+      );
+    }
+    return frame === "animated" ? { sticker: buffer, isAnimated: true } : { sticker: buffer };
+  }
   if (opts.asDocument) return { document: buffer, mimetype, fileName: filename, caption: opts.caption };
   const kind = nativeKind(mimetype);
   if (kind === "image") return { image: buffer, caption: opts.caption };

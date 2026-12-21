@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
+import sharp from "sharp";
 
 import { WhatsAppService } from "../dist/whatsapp.js";
 import { PinnedStore } from "../dist/pinned-media.js";
@@ -78,6 +79,50 @@ function setup(t, routes, { config = {} } = {}) {
 }
 
 const sha = (buffer) => createHash("sha256").update(buffer).digest("hex");
+
+test("a local sticker follows the bytes at confirmation, even when its extension says otherwise", async (t) => {
+  const { svc, dataDir, uploaded, sent } = setup(t, {});
+  const { call } = schemaCheckedTools(svc);
+  const image = sharp({ create: { width: 512, height: 512, channels: 4, background: "#00776688" } });
+  const sticker = async (name, bytes) => {
+    const file = join(dataDir, name);
+    writeFileSync(file, bytes);
+    const draft = await call("send_message", { chat_id: PEER, text: "", file_path: file, as: "sticker" });
+    assert.match(draft.structuredContent.preview, /\[sticker\]/);
+    return call("confirm_send", { draft_id: draft.structuredContent.draft_id });
+  };
+
+  const refused = textError(await sticker("wrong.webp", await image.png().toBuffer()));
+  assert.equal(refused.error, "MEDIA_UNAVAILABLE");
+  assert.match(refused.message, /image\/png/);
+  assert.equal(uploaded.length, 0);
+  assert.equal(sent.length, 0);
+
+  const webp = await image.webp().toBuffer();
+  const receipt = await sticker("real.png", webp);
+  assert.equal(receipt.structuredContent.text, "[image/webp]");
+  assert.equal(sent.length, 1);
+  const native = sent[0].message.stickerMessage;
+  assert.equal(native.mimetype, "image/webp");
+  assert.equal(Buffer.from(native.fileSha256).toString("hex"), sha(webp));
+});
+
+test("neither a URL nor inline data can declare non-image bytes to be a WebP sticker", async (t) => {
+  const body = Buffer.from("not an image");
+  const { svc, server, uploaded, sent } = setup(t, { "/fake.webp": { body, type: "image/webp" } });
+  const { call } = schemaCheckedTools(svc);
+  for (const source of [
+    { url: "https://example.com/fake.webp" },
+    { data_base64: body.toString("base64"), filename: "fake.webp", mime: "image/webp" },
+  ]) {
+    const draft = await call("send_message", { chat_id: PEER, text: "", as: "sticker", ...source });
+    const refused = textError(await call("confirm_send", { draft_id: draft.structuredContent.draft_id }));
+    assert.equal(refused.error, "MEDIA_UNAVAILABLE");
+  }
+  assert.deepEqual(server.fetched, ["/fake.webp"]);
+  assert.equal(uploaded.length, 0);
+  assert.equal(sent.length, 0);
+});
 
 test("after a redirect the preview names the host the file came from, and the one asked", async (t) => {
   const pdf = pdfOf([["Factura 12"]]);

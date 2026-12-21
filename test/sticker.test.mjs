@@ -4,30 +4,41 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import sharp from "sharp";
 
-import { assertStickerMedia, captionTravels, mediaContent } from "../dist/outgoing-media.js";
+import { captionTravels, mediaContent } from "../dist/outgoing-media.js";
 import { draftStub } from "./helpers.mjs";
 
 const flags = { asDocument: false, asVoice: false, asGif: false, asSticker: true };
+const frame = (background) => sharp({ create: { width: 512, height: 512, channels: 3, background } });
+const webp = (buffer) => ({ buffer, mimetype: "image/webp", filename: "sticker.webp" });
 
-test("as_sticker sends a WebP as a native sticker and never with a caption", () => {
-  const webp = { buffer: Buffer.from("RIFF....WEBP"), mimetype: "image/webp", filename: "13-hermes.webp" };
-  assert.deepEqual(mediaContent(webp, { ...flags, caption: "not sent" }), { sticker: webp.buffer });
+test("a WebP remains an image unless sent as a sticker, which carries no caption", async () => {
+  for (const lossless of [false, true]) {
+    const bytes = await frame("#007766").webp({ lossless }).toBuffer();
+    assert.deepEqual(mediaContent(webp(bytes), { ...flags, caption: "not sent" }), { sticker: bytes });
+    assert.deepEqual(mediaContent(webp(bytes), { ...flags, asSticker: false, caption: "photo" }), { image: bytes, caption: "photo" });
+  }
   assert.equal(captionTravels("image/webp", flags), false);
 });
 
-test("only a WebP can be a sticker; anything else is refused in the words send_message takes", () => {
-  const webp = { buffer: Buffer.from("RIFF....WEBP"), mimetype: "image/webp", filename: "13-hermes.webp" };
-  assert.doesNotThrow(() => assertStickerMedia(webp, true));
-  const png = { buffer: Buffer.from("PNG"), mimetype: "image/png", filename: "a.png" };
-  assert.throws(
-    () => assertStickerMedia(png, true),
-    (err) => {
-      assert.equal(err.code, "MEDIA_UNAVAILABLE");
-      assert.match(err.message, /^as: "sticker" needs a WebP image, not image\/png/);
-      return true;
+test("a WebP animation is marked as an animated sticker", async () => {
+  const frames = await Promise.all(["red", "green"].map((color) => frame(color).png().toBuffer()));
+  const bytes = await sharp(frames, { join: { animated: true } }).webp().toBuffer();
+  assert.deepEqual(mediaContent(webp(bytes), flags), { sticker: bytes, isAnimated: true });
+  // Keep the frame header but remove its image.
+  bytes.fill(0, bytes.indexOf("ANMF") + 8 + 16);
+  assert.throws(() => mediaContent(webp(bytes), flags), { code: "MEDIA_UNAVAILABLE" });
+});
+
+test("a WebP signature alone, a truncated file or an empty image cannot be a sticker", async () => {
+  for (const lossless of [false, true]) {
+    const bytes = await frame("blue").webp({ lossless }).toBuffer();
+    const empty = Buffer.from(bytes).fill(0, 20); // Keep the RIFF and VP8 or VP8L chunk headers and both lengths.
+    for (const buffer of [Buffer.from("RIFF....WEBP"), bytes.subarray(0, -1), empty]) {
+      assert.throws(() => mediaContent(webp(buffer), flags), { code: "MEDIA_UNAVAILABLE", message: /^as: "sticker" needs/ });
     }
-  );
+  }
 });
 
 test("the draft preview says sticker", () => {

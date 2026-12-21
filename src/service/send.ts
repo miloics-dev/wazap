@@ -37,7 +37,7 @@ import { asWazapError, WazapError } from "../errors.js";
 import { isGroupId } from "../ids.js";
 import { logError } from "../logger.js";
 import { isoWithOffset, messageIdFor, messageText, messageTimestampMs } from "../messages.js";
-import { asGifMedia, assertMediaSource, assertStickerMedia, captionTravels, describe, loadMedia, mediaContent, type LoadedMedia } from "../outgoing-media.js";
+import { asGifMedia, assertMediaSource, captionTravels, describe, loadMedia, mediaContent, type LoadedMedia } from "../outgoing-media.js";
 import type { PinnedMedia, PinnedStore } from "../pinned-media.js";
 import type { MediaNetwork } from "../safe-media.js";
 import { videoFrame } from "../previews.js";
@@ -443,7 +443,6 @@ export class AccountSends {
         );
       }
       const media = await asGifMedia(loaded, opts.asGif);
-      assertStickerMedia(media, opts.asSticker);
       const content = mediaContent(media, opts);
       if ("video" in content) {
         // Do not fall back to Baileys's unrestricted, shell-spawned ffmpeg.
@@ -453,7 +452,8 @@ export class AccountSends {
       const sent = await this.dispatch(sock, jid, content, {}, attempt);
       // The receipt names the caption only when it went: audio (a URL that named no type) carries none.
       const caption = (content as { caption?: string }).caption;
-      return this.sentResult(sent, jid, caption ?? `[${media.mimetype}]`);
+      const mime = "sticker" in content ? "image/webp" : media.mimetype;
+      return this.sentResult(sent, jid, caption ?? `[${mime}]`);
     });
   }
 
