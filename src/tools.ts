@@ -1620,7 +1620,7 @@ const TOOLS: readonly ToolDef[] = [
       // Their lengths are checked by inlineMedia: the catalogue's budget is spent on what an agent needs to read.
       filename: z.string().optional().describe("With data_base64"),
       mime: z.string().optional(),
-      as: z.enum(["document", "voice", "gif"]).optional().describe("Media: send as a document, voice note or GIF"),
+      as: z.enum(["document", "voice", "gif", "sticker"]).optional().describe("Media: send as a document, voice note or GIF; as: \"sticker\" sends a WebP as a native sticker, no caption"),
       options: z.array(z.string().min(1).max(100)).min(2).max(12).optional().describe("Poll answers"),
       multi_select: z.boolean().optional().describe("Poll: several answers allowed"),
       latitude: z.number().min(-90).max(90).optional(),
@@ -2381,7 +2381,7 @@ interface SendArgs {
   data_base64?: string;
   filename?: string;
   mime?: string;
-  as?: "document" | "voice" | "gif";
+  as?: "document" | "voice" | "gif" | "sticker";
   options?: string[];
   multi_select?: boolean;
   latitude?: number;
@@ -2425,12 +2425,12 @@ function sendPayload(args: SendArgs): DraftPayload {
     if (args.text.length > 1024) throw new WazapError("TEXT_TOO_LONG", "A caption holds at most 1024 characters.", "Shorten the caption, or send the rest as a text");
     const source: MediaSource =
       args.data_base64 === undefined ? { file_path: args.file_path, url: args.url } : { inline: inlineMedia(args.data_base64, args.filename, args.mime) };
-    const as = { asDocument: args.as === "document", asVoice: args.as === "voice", asGif: args.as === "gif" };
+    const as = { asDocument: args.as === "document", asVoice: args.as === "voice", asGif: args.as === "gif", asSticker: args.as === "sticker" };
     // A caption WhatsApp would not show is refused, not dropped: the user would approve words nobody receives.
     if (args.text !== "" && !captionTravels(mimeOfSource(source), as)) {
       refuse(
-        `text does not apply to ${as.asVoice ? "a voice note" : "an audio file"}: WhatsApp shows no caption on it.`,
-        "A voice note or audio file carries no caption; send the words as their own send_message"
+        `text does not apply to ${as.asVoice ? "a voice note" : as.asSticker ? "a sticker" : "an audio file"}: WhatsApp shows no caption on it.`,
+        "A voice note, audio file or sticker carries no caption; send the words as their own send_message"
       );
     }
     return { kind: "media", chatId, source, ...(args.text === "" ? {} : { caption: args.text }), ...as };

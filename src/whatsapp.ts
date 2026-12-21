@@ -1485,7 +1485,7 @@ export class WhatsAppService implements WhatsAppApi {
   sendMedia(
     chatId: string,
     source: MediaSource,
-    opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean },
+    opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean; asSticker: boolean },
     attempt?: SendAttempt
   ): Promise<SentMessage> {
     return this.sends.sendMedia(chatId, source, opts, attempt);

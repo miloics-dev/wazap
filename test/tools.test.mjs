@@ -553,6 +553,7 @@ test("send_message drafts one kind at a time and refuses what does not belong to
     asDocument: false,
     asVoice: false,
     asGif: true,
+    asSticker: false,
   });
   await send({ text: "Notar", latitude: 44.4, longitude: 26.1 });
   assert.deepEqual(drafted.at(-1), { kind: "location", chatId: "+40722123456", latitude: 44.4, longitude: 26.1, name: "Notar" });
@@ -560,6 +561,29 @@ test("send_message drafts one kind at a time and refuses what does not belong to
   assert.deepEqual(drafted.at(-1), { kind: "forward", chatId: "+40722123456", messageId: "false_1@s.whatsapp.net_X" });
   await send({ text: "Joi la 10.", reply_to: "false_1@s.whatsapp.net_X" });
   assert.deepEqual(drafted.at(-1), { kind: "text", chatId: "+40722123456", text: "Joi la 10.", replyTo: "false_1@s.whatsapp.net_X", mentionIds: undefined });
+});
+
+test("send_message drafts a WebP as a native sticker and refuses text as its caption", async () => {
+  const server = fakeServer();
+  const drafted = [];
+  const wa = { ...draftApi(), draft: async (payload) => (drafted.push(payload), draftApi().draft(payload)) };
+  registerTools(server, asToolSource(wa), { allowWrite: true });
+  const send = (args) => server.tools.get("send_message").handler({ chat_id: "+40722123456", ...args });
+  const withText = await send({ text: "Olá, Hermes na Obra", file_path: "/tmp/13-hermes.webp", as: "sticker" });
+  assert.equal(withText.structuredContent.error, "INVALID_ID");
+  assert.match(withText.structuredContent.message, /a sticker: WhatsApp shows no caption/);
+  assert.equal(drafted.length, 0, "a sticker with words is refused, never sent without them");
+  const ok = await send({ text: "", file_path: "/tmp/13-hermes.webp", as: "sticker" });
+  assert.equal(ok.structuredContent.status, "draft");
+  assert.deepEqual(drafted.at(-1), {
+    kind: "media",
+    chatId: "+40722123456",
+    source: { file_path: "/tmp/13-hermes.webp", url: undefined },
+    asDocument: false,
+    asVoice: false,
+    asGif: false,
+    asSticker: true,
+  });
 });
 
 test("a voice note or an audio file drafted with text is refused: WhatsApp shows no caption on it", async () => {

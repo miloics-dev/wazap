@@ -169,7 +169,7 @@ test("a URL may go later: scheduled, its pinned bytes go at their time, and a ca
   svc.schedule.now = () => clock.now;
   svc.enableSchedule(() => ({ ...RECORD }));
   const at = Date.now() + 5 * MINUTE;
-  const media = (url) => ({ kind: "media", chatId: PEER, source: { url }, asDocument: true, asVoice: false, asGif: false });
+  const media = (url) => ({ kind: "media", chatId: PEER, source: { url }, asDocument: true, asVoice: false, asGif: false, asSticker: false });
 
   const later = await svc.draft(media("https://example.com/c.pdf"), OWNER, { at, zone: "UTC" });
   assert.match(later.preview, /Scheduled: .*\n\[document\] c\.pdf \(application\/pdf/);

@@ -596,7 +596,7 @@ test("a file for later is pinned by its hash: a changed file is not sent", async
   writeFileSync(same, "factura 1");
   writeFileSync(changed, "factura 2");
   const at = Date.now() + 5 * MINUTE;
-  const media = (source) => ({ kind: "media", chatId: PEER, source, asDocument: true, asVoice: false, asGif: false });
+  const media = (source) => ({ kind: "media", chatId: PEER, source, asDocument: true, asVoice: false, asGif: false, asSticker: false });
   const keep = await svc.confirmSchedule((await svc.draft(media({ file_path: same }), OWNER, { at, zone: "UTC" })).draft_id, OWNER);
   const swap = await svc.confirmSchedule((await svc.draft(media({ file_path: changed }), OWNER, { at, zone: "UTC" })).draft_id, OWNER);
   writeFileSync(changed, "altceva");

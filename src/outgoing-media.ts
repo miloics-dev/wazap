@@ -263,9 +263,22 @@ export async function asGifMedia(media: LoadedMedia, asGif: boolean): Promise<Lo
   );
 }
 
-/** Whether WhatsApp shows a caption on media sent this way: never on a voice note, nor on a plain audio file. */
-export function captionTravels(mime: string, opts: { asDocument: boolean; asVoice: boolean; asGif: boolean }): boolean {
-  if (opts.asVoice) return false;
+/** With `asSticker`, only a WebP image can go: WhatsApp stickers are WebP, and a JPEG or PNG sent as one never renders. */
+export function assertStickerMedia(media: LoadedMedia, asSticker: boolean): void {
+  if (!asSticker) return;
+  const type = media.mimetype.split(";")[0]!.trim().toLowerCase();
+  if (type !== "image/webp") {
+    throw new WazapError(
+      "MEDIA_UNAVAILABLE",
+      `as: "sticker" needs a WebP image, not ${media.mimetype}.`,
+      'Convert the image to a .webp sticker and pass as: "sticker"'
+    );
+  }
+}
+
+/** Whether WhatsApp shows a caption on media sent this way: never on a voice note, a plain audio file or a sticker. */
+export function captionTravels(mime: string, opts: { asDocument: boolean; asVoice: boolean; asGif: boolean; asSticker: boolean }): boolean {
+  if (opts.asVoice || opts.asSticker) return false;
   return opts.asGif || opts.asDocument || nativeKind(mime) !== "audio";
 }
 
@@ -302,11 +315,12 @@ export function mimeOfSource(source: MediaSource): string {
 
 export function mediaContent(
   media: LoadedMedia,
-  opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean }
+  opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean; asSticker: boolean }
 ): AnyMessageContent {
   const { buffer, mimetype, filename } = media;
   if (opts.asVoice) return { audio: buffer, mimetype: "audio/ogg; codecs=opus", ptt: true };
   if (opts.asGif) return { video: buffer, gifPlayback: true, caption: opts.caption };
+  if (opts.asSticker) return { sticker: buffer };
   if (opts.asDocument) return { document: buffer, mimetype, fileName: filename, caption: opts.caption };
   const kind = nativeKind(mimetype);
   if (kind === "image") return { image: buffer, caption: opts.caption };

@@ -20,12 +20,12 @@ const ffmpeg = which("ffmpeg");
 
 test("as_gif sends a video with gifPlayback, and nothing else changes", () => {
   const mp4 = { buffer: Buffer.from("mp4"), mimetype: "video/mp4", filename: "dance.mp4" };
-  assert.deepEqual(mediaContent(mp4, { asDocument: false, asVoice: false, asGif: true, caption: "haha" }), {
+  assert.deepEqual(mediaContent(mp4, { asDocument: false, asVoice: false, asGif: true, asSticker: false, caption: "haha" }), {
     video: mp4.buffer,
     gifPlayback: true,
     caption: "haha",
   });
-  assert.deepEqual(mediaContent(mp4, { asDocument: false, asVoice: false, asGif: false }), {
+  assert.deepEqual(mediaContent(mp4, { asDocument: false, asVoice: false, asGif: false, asSticker: false }), {
     video: mp4.buffer,
     caption: undefined,
   });
@@ -52,6 +52,7 @@ test("the draft preview says gif", () => {
       asDocument: false,
       asVoice: false,
       asGif: true,
+      asSticker: false,
     })
   );
   assert.match(view.preview, /\[gif\] dance\.gif/);

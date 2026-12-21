@@ -263,7 +263,7 @@ test("a failure while the message is built, before the relay, leaves the draft u
   const file = join(dataDir, "contract.pdf");
   writeFileSync(file, "%PDF-1.4 synthetic");
   const view = await svc.draft(
-    { kind: "media", chatId: PEER, source: { file_path: file }, caption: "actele", asDocument: true, asVoice: false, asGif: false },
+    { kind: "media", chatId: PEER, source: { file_path: file }, caption: "actele", asDocument: true, asVoice: false, asGif: false, asSticker: false },
     OWNER
   );
   const upload = sock.waUploadToServer;
@@ -297,7 +297,7 @@ test("an audio draft with a caption shows no caption, and its receipt names none
   // A caption can reach the service on a draft whose type the tool could not tell (a URL without an extension).
   for (const asVoice of [true, false]) {
     const view = await svc.draft(
-      { kind: "media", chatId: PEER, source: { file_path: file }, caption: "Ascultă până la capăt", asDocument: false, asVoice, asGif: false },
+      { kind: "media", chatId: PEER, source: { file_path: file }, caption: "Ascultă până la capăt", asDocument: false, asVoice, asGif: false, asSticker: false },
       OWNER
     );
     assert.doesNotMatch(view.preview, /Ascultă/, "the preview the user approves shows no words that will not go");
@@ -335,7 +335,7 @@ test("a media draft is confirmed after a restart as it was frozen: the recipient
   writeFileSync(file, "%PDF-1.4 synthetic");
   const first = serviceOn(t, dataDir);
   const view = await first.svc.draft(
-    { kind: "media", chatId: "+40 700 000 002", source: { file_path: file }, caption: "actele", asDocument: true, asVoice: false, asGif: false },
+    { kind: "media", chatId: "+40 700 000 002", source: { file_path: file }, caption: "actele", asDocument: true, asVoice: false, asGif: false, asSticker: false },
     OWNER
   );
   assert.equal(view.to.chat_id, PEER);

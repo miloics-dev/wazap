@@ -37,7 +37,7 @@ import { asWazapError, WazapError } from "../errors.js";
 import { isGroupId } from "../ids.js";
 import { logError } from "../logger.js";
 import { isoWithOffset, messageIdFor, messageText, messageTimestampMs } from "../messages.js";
-import { asGifMedia, assertMediaSource, captionTravels, describe, loadMedia, mediaContent, type LoadedMedia } from "../outgoing-media.js";
+import { asGifMedia, assertMediaSource, assertStickerMedia, captionTravels, describe, loadMedia, mediaContent, type LoadedMedia } from "../outgoing-media.js";
 import type { PinnedMedia, PinnedStore } from "../pinned-media.js";
 import type { MediaNetwork } from "../safe-media.js";
 import { videoFrame } from "../previews.js";
@@ -425,7 +425,7 @@ export class AccountSends {
   sendMedia(
     chatId: string,
     source: MediaSource,
-    opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean; sha256?: string; pinned?: PinnedMedia },
+    opts: { caption?: string; asDocument: boolean; asVoice: boolean; asGif: boolean; asSticker: boolean; sha256?: string; pinned?: PinnedMedia },
     attempt?: SendAttempt
   ): Promise<SentMessage> {
     return this.host.guarded(async () => {
@@ -443,6 +443,7 @@ export class AccountSends {
         );
       }
       const media = await asGifMedia(loaded, opts.asGif);
+      assertStickerMedia(media, opts.asSticker);
       const content = mediaContent(media, opts);
       if ("video" in content) {
         // Do not fall back to Baileys's unrestricted, shell-spawned ffmpeg.
@@ -567,6 +568,7 @@ export class AccountSends {
             asDocument: payload.asDocument,
             asVoice: payload.asVoice,
             asGif: payload.asGif,
+            asSticker: payload.asSticker === true,
             ...(payload.sha256 === undefined ? {} : { sha256: payload.sha256 }),
             ...(payload.pinned === undefined ? {} : { pinned: payload.pinned }),
           },

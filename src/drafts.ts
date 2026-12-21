@@ -33,6 +33,7 @@ export type DraftPayload =
       asDocument: boolean;
       asVoice: boolean;
       asGif: boolean;
+      asSticker: boolean;
       /** A scheduled media draft: the file's SHA-256 when the user approved it; another file at that path is refused. */
       sha256?: string;
       /** Media from a URL or from the call itself, fetched and kept when drafted: the bytes that leave (src/pinned-media.ts). */
@@ -481,7 +482,7 @@ function mediaBody(payload: Extract<DraftPayload, { kind: "media" }>): string {
   const came = pinned?.fetchedFrom ?? asked;
   const fetched = came === undefined ? "" : `, already fetched from ${came}${asked !== undefined && asked !== came ? ` (via ${asked})` : ""}`;
   const name = pinned === undefined ? mediaLabel(payload) : `${pinned.filename} (${pinned.mime}, ${sizeLabel(pinned.size)})${fetched}`;
-  const tag = payload.asVoice ? "voice" : payload.asDocument ? "document" : payload.asGif ? "gif" : pinned === undefined ? "media" : nativeKind(pinned.mime);
+  const tag = payload.asVoice ? "voice" : payload.asDocument ? "document" : payload.asGif ? "gif" : payload.asSticker ? "sticker" : pinned === undefined ? "media" : nativeKind(pinned.mime);
   const line = `[${tag}] ${name}`;
   // Only a caption that will travel: a voice note or an audio file goes without one.
   const shown = payload.caption && captionTravels(pinned?.mime ?? mimeOfSource(payload.source), payload);

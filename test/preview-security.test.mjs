@@ -97,7 +97,7 @@ test("outgoing video disables Baileys's thumbnail fallback even without ffmpeg",
     assert.equal(encoded.videoMessage.jpegThumbnail.length, 0);
     return { key: { remoteJid: PEER, id: "SENT", fromMe: true } };
   };
-  await svc.sendMedia(PEER, { file_path: file }, { asDocument: false, asVoice: false, asGif: false });
+  await svc.sendMedia(PEER, { file_path: file }, { asDocument: false, asVoice: false, asGif: false, asSticker: false });
   assert.equal(sends, 1);
 });
 
